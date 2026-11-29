@@ -64,7 +64,7 @@ async def test_full_flow_and_cache(ctx):
     cbs = [b.callback_data for row in rich.kwargs["reply_markup"].inline_keyboard for b in row]
     assert cbs[:2] == ["sh:dQw4w9WgXcQ", "dp:dQw4w9WgXcQ"]
     md = bot.send_document.await_args_list[1].args[1].data.decode()
-    assert "## 🔑 Главное" in md and "(https://youtu.be/dQw4w9WgXcQ?t=75)" in md
+    assert "## 💡 Ключевые идеи" in md and "## ⚡ Коротко" in md and "(https://youtu.be/dQw4w9WgXcQ?t=75)" in md
 
     # второй запрос того же видео — из кэша, без YouTube и без LLM
     await tasks.process_youtube(ctx, job_id=2, **kw)
@@ -99,7 +99,20 @@ async def test_rich_rejected_falls_back_to_html(ctx):
     ctx["bot"].send_rich_message.side_effect = TelegramBadRequest(method=MagicMock(), message="RICH_UNSUPPORTED")
     await tasks.process_youtube(ctx, job_id=1, user_id=1, chat_id=10, video_id="dQw4w9WgXcQ", status_message_id=5)
     text = ctx["bot"].send_message.await_args.args[1]
-    assert "<b>🔑 Главное</b>" in text and 'href="https://youtu.be/dQw4w9WgXcQ?t=75"' in text
+    assert "<b>💡 Ключевые идеи</b>" in text and "<blockquote expandable>" in text
+    assert 'href="https://youtu.be/dQw4w9WgXcQ?t=75"' in text
+
+
+async def test_new_summary_resets_old_deep_dives(ctx):
+    from app.db.models import SectionDeepDive
+    async with ctx["sessionmaker"]() as s:
+        s.add(Video(id="dQw4w9WgXcQ", title="Тест", segments=[[0, "hello"], [700, "bye"]], language="en",
+                    is_generated=True, summary='{"v": 2}'))
+        s.add(SectionDeepDive(video_id="dQw4w9WgXcQ", idx=0, data={"old": True}))
+        await s.commit()
+    await tasks.process_youtube(ctx, job_id=1, user_id=1, chat_id=10, video_id="dQw4w9WgXcQ", status_message_id=5)
+    async with ctx["sessionmaker"]() as s:
+        assert await s.get(SectionDeepDive, ("dQw4w9WgXcQ", 0)) is None
 
 
 async def test_deep_dive_cached(ctx):

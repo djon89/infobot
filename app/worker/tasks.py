@@ -9,6 +9,7 @@ import time
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import BufferedInputFile, FSInputFile
+from sqlalchemy import delete
 
 from app.bot import keyboards as kb
 from app.db import repo
@@ -90,6 +91,8 @@ async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video
             async with sm() as db:
                 video = await db.get(Video, video_id)
                 video.summary = json.dumps(summary, ensure_ascii=False)
+                # разборы частей относились к старому оглавлению — сбрасываем
+                await db.execute(delete(SectionDeepDive).where(SectionDeepDive.video_id == video_id))
                 await db.commit()
 
         await bot.send_document(

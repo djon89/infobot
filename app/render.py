@@ -7,6 +7,7 @@ import html
 
 from aiogram.types import (
     InputRichBlockBlockQuotation,
+    InputRichBlockDetails,
     InputRichBlockDivider,
     InputRichBlockFooter,
     InputRichBlockList,
@@ -47,8 +48,9 @@ def _h(text: str, size: int):
     return InputRichBlockSectionHeading(type="heading", text=text, size=size)
 
 
-def _tlink(vid: str, sec: int | None):
-    return [RichTextUrl(type="url", text=f"▶ {ts(sec)}", url=ts_url(vid, sec)), "  "] if sec is not None else []
+def _tail(vid: str, sec: int | None):
+    """Таймкод в конце пункта: сначала смысл, потом ссылка на момент в видео."""
+    return ["  ", RichTextUrl(type="url", text=f"▶ {ts(sec)}", url=ts_url(vid, sec))] if sec is not None else []
 
 
 def _list(items):
@@ -58,7 +60,11 @@ def _list(items):
 
 
 def _points(vid: str, pts) -> InputRichBlockList:
-    return _list([[*_tlink(vid, p.get("t")), p["text"]] for p in pts])
+    return _list([[p["text"], *_tail(vid, p.get("t"))] for p in pts])
+
+
+def _details(summary, blocks, is_open: bool = False):
+    return InputRichBlockDetails(type="details", summary=summary, blocks=blocks, is_open=is_open)
 
 
 def _table(tbl: dict) -> InputRichBlockTable:
@@ -87,44 +93,46 @@ def summary_blocks(meta: VideoMeta, d: dict, transcript_note: str = "", cover_ur
     b = ([cover_block(cover_url)] if cover_url else []) + _header_blocks(meta, d)
     b.append(InputRichBlockBlockQuotation(type="blockquote", blocks=[_p(d["tldr"])]))
 
-    b += [_h("🔑 Главное", 2), _points(vid, d["key_points"])]
-
-    b.append(_h("🧭 По частям", 2))
-    for i, s in enumerate(d["sections"], 1):
-        b.append(_h(f"{i}. {s['title']}", 3))
-        b.append(_p(RichTextUrl(type="url", text=f"▶ {ts(s['start'])}–{ts(s['end'])}", url=ts_url(vid, s["start"]))))
-        b.append(_p(s["summary"]))
-        if s.get("points"):
-            b.append(_points(vid, s["points"]))
+    # Ключевые идеи: суть видна сразу, пояснение и доводы — под раскрывающимся пунктом
+    b.append(_h("💡 Ключевые идеи", 2))
+    for i, idea in enumerate(d["ideas"], 1):
+        inner = [_p([idea["details"], *_tail(vid, idea.get("t"))])]
+        if idea.get("evidence"):
+            inner.append(_points(vid, idea["evidence"]))
+        b.append(_details([RichTextBold(type="bold", text=f"{i}. {idea['title']}"), " — ", idea["essence"]], inner))
 
     if d.get("table"):
         b += [_h("📊 " + (d["table"].get("caption") or "Сводная таблица"), 2), _table(d["table"])]
-
-    if d.get("quotes"):
-        b.append(_h("💬 Цитаты", 2))
-        for q in d["quotes"]:
-            credit = RichTextUrl(type="url", text=f"▶ {ts(q['t'])}", url=ts_url(vid, q["t"])) if q.get("t") is not None else None
-            b.append(InputRichBlockPullQuotation(type="pullquote", text=f"«{q['text']}»", credit=credit))
-
     if d.get("takeaways"):
         b += [_h("✅ Что применить", 2), _list(d["takeaways"])]
+
+    if d.get("quotes"):
+        qb = []
+        for q in d["quotes"]:
+            credit = RichTextUrl(type="url", text=f"▶ {ts(q['t'])}", url=ts_url(vid, q["t"])) if q.get("t") is not None else None
+            qb.append(InputRichBlockPullQuotation(type="pullquote", text=f"«{q['text']}»", credit=credit))
+        b.append(_details(RichTextBold(type="bold", text=f"💬 Цитаты ({len(d['quotes'])})"), qb))
     if d.get("critique"):
-        b += [_h("⚠️ Критический взгляд", 2), _list(d["critique"])]
+        b.append(_details(RichTextBold(type="bold", text="⚠️ Критический взгляд"), [_list(d["critique"])]))
+    if d.get("sections"):
+        b.append(_details(RichTextBold(type="bold", text="🧭 Содержание видео по порядку"), [_list([
+            [RichTextBold(type="bold", text=s["title"]), " — ", s["summary"], *_tail(vid, s["start"])]
+            for s in d["sections"]])]))
 
     b += [_h("🎯 Вывод", 2), _p(d["conclusion"])]
     if d.get("watch_advice"):
-        b.append(_p(RichTextBold(type="bold", text="Смотреть ли целиком: "), d["watch_advice"]))
+        b.append(_p([RichTextBold(type="bold", text="Смотреть ли целиком: "), d["watch_advice"]]))
     b.append(InputRichBlockDivider(type="divider"))
-    b.append(InputRichBlockFooter(type="footer", text=f"Конспект по расшифровке{transcript_note}. Таймкоды ▶ открывают видео на нужном месте."))
+    b.append(InputRichBlockFooter(type="footer", text=f"Конспект по расшифровке{transcript_note}. "
+                                                      "Нажмите на идею, чтобы раскрыть подробности; ▶ — открыть видео на этом месте."))
     return b
 
 
 def short_blocks(meta: VideoMeta, d: dict) -> list:
     b = _header_blocks(meta, d, "⚡ ")
-    b.append(_p(d["tldr"]))
-    b.append(_points(meta.video_id, d["key_points"][:3]))
+    b.append(_list(d["short"]))
     if d.get("watch_advice"):
-        b.append(_p(RichTextBold(type="bold", text="Смотреть ли: "), d["watch_advice"]))
+        b.append(_p([RichTextBold(type="bold", text="Смотреть ли: "), d["watch_advice"]]))
     return b
 
 
@@ -136,9 +144,10 @@ def deep_blocks(meta: VideoMeta, d: dict, sec: dict, idx: int, deep: dict) -> li
          InputRichBlockBlockQuotation(type="blockquote", blocks=[_p(deep["intro"])])]
     for blk in deep["blocks"]:
         b.append(_h(blk["title"], 2))
-        if blk.get("t") is not None:
-            b.append(_p(RichTextUrl(type="url", text=f"▶ {ts(blk['t'])}", url=ts_url(vid, blk["t"]))))
-        b += [_p(p) for p in blk.get("paragraphs") or []]
+        paras = list(blk.get("paragraphs") or [])
+        if paras:
+            b += [_p(p) for p in paras[:-1]]
+            b.append(_p([paras[-1], *_tail(vid, blk.get("t"))]))
         if blk.get("points"):
             b.append(_list(blk["points"]))
     if deep.get("terms"):
@@ -158,22 +167,29 @@ def _hl(vid: str, sec: int | None) -> str:
     return f'<a href="{ts_url(vid, sec)}">▶ {ts(sec)}</a>  ' if sec is not None else ""
 
 
+def _tl(vid: str, sec: int | None) -> str:
+    """Таймкод в конце строки."""
+    return f'  <a href="{ts_url(vid, sec)}">▶ {ts(sec)}</a>' if sec is not None else ""
+
+
 def summary_html(meta: VideoMeta, d: dict) -> str:
     vid = meta.video_id
     out = [f"<b>📝 {_e(d['headline'])}</b>", f'<i><a href="{meta.url}">{_e(meta.title)}</a></i>', "",
-           f"<blockquote>{_e(d['tldr'])}</blockquote>", "", "<b>🔑 Главное</b>"]
-    out += [f"• {_hl(vid, p.get('t'))}{_e(p['text'])}" for p in d["key_points"]]
-    out += ["", "<b>🧭 По частям</b>"]
-    for i, s in enumerate(d["sections"], 1):
-        out += ["", f"<b>{i}. {_e(s['title'])}</b>  {_hl(vid, s['start']).strip()}", _e(s["summary"])]
-        out += [f"  • {_hl(vid, p.get('t'))}{_e(p['text'])}" for p in s.get("points") or []]
+           f"<blockquote>{_e(d['tldr'])}</blockquote>", "", "<b>💡 Ключевые идеи</b>"]
+    for i, idea in enumerate(d["ideas"], 1):
+        out += ["", f"<b>{i}. {_e(idea['title'])}</b> — {_e(idea['essence'])}"]
+        inner = [_e(idea["details"]) + _tl(vid, idea.get("t"))]
+        inner += [f"• {_e(p['text'])}{_tl(vid, p.get('t'))}" for p in idea.get("evidence") or []]
+        out.append("<blockquote expandable>" + "\n".join(inner) + "</blockquote>")
     if d.get("table"):
         t = d["table"]
         out += ["", f"<b>📊 {_e(t.get('caption') or 'Таблица')}</b>"]
         out += [f"• {_e(' | '.join(map(str, r)))}" for r in [t["columns"], *t["rows"]]]
-    for title, key in (("✅ Что применить", "takeaways"), ("⚠️ Критический взгляд", "critique")):
-        if d.get(key):
-            out += ["", f"<b>{title}</b>"] + [f"• {_e(x)}" for x in d[key]]
+    if d.get("takeaways"):
+        out += ["", "<b>✅ Что применить</b>"] + [f"• {_e(x)}" for x in d["takeaways"]]
+    if d.get("critique"):
+        out += ["", "<b>⚠️ Критический взгляд</b>",
+                "<blockquote expandable>" + "\n".join(f"• {_e(x)}" for x in d["critique"]) + "</blockquote>"]
     out += ["", "<b>🎯 Вывод</b>", _e(d["conclusion"])]
     if d.get("watch_advice"):
         out += ["", f"<b>Смотреть ли целиком:</b> {_e(d['watch_advice'])}"]
@@ -181,9 +197,10 @@ def summary_html(meta: VideoMeta, d: dict) -> str:
 
 
 def short_html(meta: VideoMeta, d: dict) -> str:
-    vid = meta.video_id
-    out = [f"<b>⚡ {_e(d['headline'])}</b>", "", _e(d["tldr"]), ""]
-    out += [f"• {_hl(vid, p.get('t'))}{_e(p['text'])}" for p in d["key_points"][:3]]
+    out = [f"<b>⚡ {_e(d['headline'])}</b>", ""]
+    out += [f"• {_e(x)}" for x in d["short"]]
+    if d.get("watch_advice"):
+        out += ["", f"<b>Смотреть ли:</b> {_e(d['watch_advice'])}"]
     return "\n".join(out)
 
 
@@ -191,8 +208,11 @@ def deep_html(meta: VideoMeta, sec: dict, idx: int, deep: dict) -> str:
     vid = meta.video_id
     out = [f"<b>🔍 Часть {idx + 1}. {_e(sec['title'])}</b>", f"<i>{_e(meta.title)}</i>", "", _e(deep["intro"])]
     for blk in deep["blocks"]:
-        out += ["", f"<b>{_e(blk['title'])}</b>  {_hl(vid, blk.get('t')).strip()}"]
-        out += [_e(p) for p in blk.get("paragraphs") or []]
+        out += ["", f"<b>{_e(blk['title'])}</b>"]
+        paras = [_e(p) for p in blk.get("paragraphs") or []]
+        if paras:
+            paras[-1] += _tl(vid, blk.get("t"))
+        out += paras
         out += [f"• {_e(x)}" for x in blk.get("points") or []]
     if deep.get("terms"):
         out += ["", "<b>📖 Термины</b>"] + [f"• <b>{_e(t['term'])}</b> — {_e(t['meaning'])}" for t in deep["terms"]]
@@ -206,24 +226,27 @@ def summary_markdown(meta: VideoMeta, d: dict) -> str:
     vid = meta.video_id
 
     def tl(sec):
-        return f"[{ts(sec)}]({ts_url(vid, sec)}) " if sec is not None else ""
+        return f" [▶ {ts(sec)}]({ts_url(vid, sec)})" if sec is not None else ""
     out = [f"# {d['headline']}", "", f"*[{meta.title}]({meta.url})" + (f" · {meta.author}*" if meta.author else "*"),
-           "", f"> {d['tldr']}", "", "## 🔑 Главное", ""]
-    out += [f"- {tl(p.get('t'))}{p['text']}" for p in d["key_points"]]
-    out += ["", "## 🧭 По частям"]
-    for i, s in enumerate(d["sections"], 1):
-        out += ["", f"### {i}. {s['title']} — {tl(s['start']).strip()}", "", s["summary"], ""]
-        out += [f"- {tl(p.get('t'))}{p['text']}" for p in s.get("points") or []]
+           "", f"> {d['tldr']}", "", "## ⚡ Коротко", ""]
+    out += [f"- {x}" for x in d["short"]]
+    out += ["", "## 💡 Ключевые идеи"]
+    for i, idea in enumerate(d["ideas"], 1):
+        out += ["", f"### {i}. {idea['title']}", "", f"**{idea['essence']}**", "", idea["details"] + tl(idea.get("t")), ""]
+        out += [f"- {p['text']}{tl(p.get('t'))}" for p in idea.get("evidence") or []]
     if d.get("table"):
         t = d["table"]
         out += ["", f"## 📊 {t.get('caption') or 'Таблица'}", "", "| " + " | ".join(t["columns"]) + " |",
                 "|" + "---|" * len(t["columns"])]
         out += ["| " + " | ".join(map(str, r)) + " |" for r in t["rows"]]
     if d.get("quotes"):
-        out += ["", "## 💬 Цитаты", ""] + [f"> «{q['text']}» {tl(q.get('t'))}\n" for q in d["quotes"]]
+        out += ["", "## 💬 Цитаты", ""] + [f"> «{q['text']}»{tl(q.get('t'))}\n" for q in d["quotes"]]
     for title, key in (("✅ Что применить", "takeaways"), ("⚠️ Критический взгляд", "critique")):
         if d.get(key):
             out += ["", f"## {title}", ""] + [f"- {x}" for x in d[key]]
+    if d.get("sections"):
+        out += ["", "## 🧭 Содержание видео", ""]
+        out += [f"- **{s_['title']}** — {s_['summary']}{tl(s_['start'])}" for s_ in d["sections"]]
     out += ["", "## 🎯 Вывод", "", d["conclusion"]]
     if d.get("watch_advice"):
         out += ["", f"**Смотреть ли целиком:** {d['watch_advice']}"]

@@ -9,7 +9,7 @@ from app.services.llm.base import LLMError, LLMProvider
 from app.services.transcript.base import Transcript
 from app.services.youtube import VideoMeta
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _POINT = {
     "type": "object",
@@ -26,19 +26,19 @@ SUMMARY_SCHEMA = {
     "properties": {
         "headline": {"type": "string"},
         "tldr": {"type": "string"},
-        "key_points": {"type": "array", "items": _POINT},
-        "sections": {
+        "short": {"type": "array", "items": {"type": "string"}},
+        "ideas": {
             "type": "array",
             "items": {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string"},
-                    "start": {"type": "integer"},
-                    "end": {"type": "integer"},
-                    "summary": {"type": "string"},
-                    "points": {"type": "array", "items": _POINT},
+                    "essence": {"type": "string"},
+                    "details": {"type": "string"},
+                    "evidence": {"type": "array", "items": _POINT},
+                    "t": {"type": ["integer", "null"]},
                 },
-                "required": ["title", "start", "end", "summary", "points"],
+                "required": ["title", "essence", "details", "evidence", "t"],
                 "additionalProperties": False,
             },
         },
@@ -60,49 +60,79 @@ SUMMARY_SCHEMA = {
         "quotes": {"type": "array", "items": _POINT},
         "takeaways": {"type": "array", "items": {"type": "string"}},
         "critique": {"type": "array", "items": {"type": "string"}},
+        "sections": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "start": {"type": "integer"},
+                    "end": {"type": "integer"},
+                    "summary": {"type": "string"},
+                },
+                "required": ["title", "start", "end", "summary"],
+                "additionalProperties": False,
+            },
+        },
         "conclusion": {"type": "string"},
         "watch_advice": {"type": "string"},
     },
-    "required": ["headline", "tldr", "key_points", "sections", "table", "quotes",
-                 "takeaways", "critique", "conclusion", "watch_advice"],
+    "required": ["headline", "tldr", "short", "ideas", "table", "quotes", "takeaways", "critique",
+                 "sections", "conclusion", "watch_advice"],
     "additionalProperties": False,
 }
 
-SYSTEM = """Ты — редактор, который превращает расшифровку видео в конспект-статью. \
-Читатель хочет за 3–5 минут получить всё ценное из видео и понять, стоит ли смотреть его целиком.
+SYSTEM = """Ты — редактор, который превращает расшифровку видео в конспект. Читатель хочет быстро \
+понять, какие идеи в видео и что из них следует, — а не пересказ «что было на какой минуте».
 
-Язык: всегда русский, даже если видео на другом языке. Имена, названия продуктов и термины \
-оставляй как в оригинале, при первом упоминании поясняй в скобках.
+Главный принцип: конспект строится вокруг СМЫСЛОВ. Выдели ключевые идеи всего видео, собери \
+каждую из всех мест, где она звучит, и упорядочь по важности, а не по времени. Таймкоды — только \
+ссылка-источник, а не основа структуры. Пиши так, чтобы идею можно было понять и пересказать, \
+не смотря видео.
 
-Источник — расшифровка с таймкодами [мм:сс] или [ч:мм:сс]. Она может быть автоматической: \
-исправляй очевидные ошибки распознавания по смыслу, но ничего не выдумывай. Если в видео чего-то нет — \
-не дописывай от себя. Факты, цифры, имена, примеры, рецепты, шаги бери из видео максимально конкретно: \
-«рост на 30% за 2024 год» лучше, чем «значительный рост».
+Язык — всегда русский, даже если видео на другом языке. Имена и термины — как в оригинале, \
+при первом упоминании пояснение в скобках. Расшифровка может быть автоматической: исправляй \
+очевидные ошибки по смыслу, ничего не выдумывай. Конкретика из видео (цифры, имена, примеры, шаги) \
+лучше общих слов. Без воды и фраз вроде «в этом видео автор рассказывает». Без Markdown внутри полей.
 
 Поля ответа:
-• headline — суть видео одной фразой до 90 символов. Не копия названия ролика, а его главная мысль \
-или ответ на вопрос, который ставит видео (кликбейтное название — расшифровывай, что на самом деле внутри).
-• tldr — 2–3 предложения: о чём видео и к какому выводу приходит автор.
-• key_points — 3–7 главных тезисов всего видео, от самого важного. Каждый — законченная мысль \
-в 1–2 предложения с конкретикой, понятная без контекста. Поле t — секунда, где тезис звучит.
-• sections — смысловые части видео по порядку, без пропусков от начала до конца: 3–10 частей \
-(для коротких видео меньше, для лекций больше). start/end — секунды границ части. title — 2–6 слов, \
-по сути, а не «Введение/Часть 2». summary — абзац 2–4 предложения о том, что в этой части говорится \
-и почему это важно. points — 2–5 конкретных деталей части (аргументы, примеры, цифры, шаги) с t.
-• table — только если в видео есть то, что естественно ложится в таблицу: сравнение вариантов, \
-характеристики, цены, цифры по годам, плюсы/минусы, пошаговый план. 2–5 колонок, до 12 строк, ячейки короткие. \
-Иначе null — не выдумывай таблицу ради таблицы.
-• quotes — 0–3 самые яркие или точные формулировки спикера (в переводе на русский, если видео не на русском), с t. \
-Только реальные высказывания из расшифровки.
-• takeaways — 0–5 практических выводов: что читатель может сделать или применить. Пустой список, \
-если видео не про практику (новости, история, развлечение).
-• critique — 0–3 пункта трезвого взгляда: спорные или не подкреплённые утверждения, реклама \
-и интеграции, конфликт интересов, важное, о чём умолчали. Пустой список, если сказать нечего; не придирайся.
-• conclusion — итог в 2–4 предложения: главный вывод и его значение для читателя.
-• watch_advice — одно предложение: стоит ли смотреть целиком, кому, или какие отрезки посмотреть (с [мм:сс]).
+• headline — главная мысль видео одной фразой до 80 символов (не копия названия; кликбейт — расшифруй).
+• tldr — 1–2 предложения: о чём видео и к какому выводу оно приходит.
+• short — короткая версия ВСЕГО видео от начала до конца: 3–5 пунктов по одному предложению, \
+вместе покрывают всё важное. Это отдельный самостоятельный текст, а не первые пункты из ideas.
+• ideas — ключевые идеи видео по убыванию важности. Для каждой:
+  title — 2–6 слов, суть идеи; essence — одно ёмкое предложение: сама мысль (видна сразу);
+  details — пояснение: почему так, как работает, что из этого следует (скрыто под спойлером);
+  evidence — 1–4 конкретных довода, примера или цифры из видео, каждый с t;
+  t — секунда, где идея раскрывается лучше всего.
+• table — только если в видео есть то, что естественно ложится в таблицу (сравнение, цифры, \
+плюсы/минусы, шаги): 2–5 колонок, до 10 строк, короткие ячейки. Иначе null.
+• quotes — самые точные или яркие реальные высказывания (в переводе), с t. Можно пустой список.
+• takeaways — практические выводы: что читателю сделать. Пусто, если видео не про практику.
+• critique — трезвый взгляд: реклама и интеграции, спорные или не подкреплённые утверждения, \
+о чём умолчали. Пусто, если сказать нечего; не придирайся.
+• sections — краткое оглавление видео по порядку, без пропусков: title (2–5 слов), start/end в секундах, \
+summary — одно предложение. Нужно для навигации, поэтому коротко.
+• conclusion — итог в 2–3 предложения: главный вывод и что он значит для читателя.
+• watch_advice — одно предложение: стоит ли смотреть целиком, кому, или какой отрезок (с [мм:сс]).
 
-Тон — нейтральный, плотный, без воды и вводных фраз вроде «в этом видео автор рассказывает». \
-Не используй Markdown-разметку внутри полей: это обычный текст."""
+Соблюдай объём из блока <объём> — он зависит от длины видео."""
+
+
+def length_plan(duration_s: int) -> str:
+    """Объём конспекта по длине видео: короткое видео — коротко, подкаст — подробнее."""
+    m = duration_s / 60
+    if m <= 15:
+        return ("Видео короткое. ideas: 3–4; details: 1–2 предложения; evidence: 1–2. short: 3 пункта. "
+                "sections: 2–4. quotes: 0–1. takeaways и critique: до 3.")
+    if m <= 45:
+        return ("Видео среднее. ideas: 4–6; details: 2–3 предложения; evidence: 1–3. short: 3–4 пункта. "
+                "sections: 3–6. quotes: 0–2. takeaways и critique: до 4.")
+    if m <= 100:
+        return ("Видео длинное. ideas: 6–8; details: 3–4 предложения; evidence: 2–4. short: 4–5 пунктов. "
+                "sections: 5–8. quotes: 1–3. takeaways и critique: до 5.")
+    return ("Видео очень длинное (подкаст/лекция). ideas: 8–10; details: 3–5 предложений; evidence: 2–4. "
+            "short: 5 пунктов. sections: 6–10. quotes: 2–3. takeaways и critique: до 5.")
 
 
 def build_prompt(meta: VideoMeta, t: Transcript) -> str:
@@ -111,26 +141,28 @@ def build_prompt(meta: VideoMeta, t: Transcript) -> str:
     return (
         f"Видео: {meta.title}\n"
         + (f"Канал: {meta.author}\n" if meta.author else "")
-        + f"Длительность: ~{duration // 60} мин ({duration} с)\n"
-        f"Язык расшифровки: {t.language} ({kind})\n\n"
+        + f"Длительность: ~{duration // 60} мин\n"
+        f"Язык расшифровки: {t.language} ({kind})\n"
+        f"<объём>{length_plan(duration)}</объём>\n\n"
         f"<transcript>\n{t.as_timestamped()}\n</transcript>"
     )
 
 
 def _clean(d: dict, duration: int) -> dict:
-    """Подстраховка от мусора: таймкоды в пределах видео, разделы по порядку."""
+    """Подстраховка от мусора: таймкоды в пределах видео, оглавление по порядку."""
     def ok_t(v):
         return v if isinstance(v, int) and 0 <= v <= max(duration, 1) + 5 else None
-    for group in ("key_points", "quotes"):
-        for p in d.get(group) or []:
+    for idea in d.get("ideas") or []:
+        idea["t"] = ok_t(idea.get("t"))
+        for p in idea.get("evidence") or []:
             p["t"] = ok_t(p.get("t"))
+    for p in d.get("quotes") or []:
+        p["t"] = ok_t(p.get("t"))
     secs = [s for s in d.get("sections") or [] if isinstance(s.get("start"), int)]
     secs.sort(key=lambda s: s["start"])
     for s in secs:
         s["start"] = max(0, min(s["start"], duration))
         s["end"] = max(s["start"], min(s.get("end") or duration, duration or s["start"]))
-        for p in s.get("points") or []:
-            p["t"] = ok_t(p.get("t"))
     d["sections"] = secs
     tbl = d.get("table")
     if tbl and (not tbl.get("columns") or not tbl.get("rows")):
@@ -142,13 +174,13 @@ def _clean(d: dict, duration: int) -> dict:
 async def summarize(llm: LLMProvider, meta: VideoMeta, t: Transcript) -> dict:
     duration = int(t.segments[-1].start) if t.segments else 0
     d = await llm.complete_json(SYSTEM, build_prompt(meta, t), SUMMARY_SCHEMA)
-    if not d.get("key_points") or not d.get("sections"):
+    if not d.get("ideas") or not d.get("short"):
         raise LLMError("Модель вернула пустой конспект.")
     return _clean(d, duration)
 
 
 def load_summary(raw: str | None) -> dict | None:
-    """Конспект из БД. Старые текстовые конспекты (до структурного формата) — None, чтобы пересоздать."""
+    """Конспект из БД. Конспекты старых форматов — None, чтобы пересоздать в новом."""
     if not raw or not raw.lstrip().startswith("{"):
         return None
     try:

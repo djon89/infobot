@@ -82,15 +82,38 @@ def test_summary_clean_and_load():
     from app.services.summarizer import _clean, load_summary
     from tests.fixtures_summary import SUMMARY
     d = copy.deepcopy(SUMMARY)
-    d["key_points"][0]["t"] = 99999          # таймкод за пределами видео
+    d["ideas"][0]["t"] = 99999               # таймкод за пределами видео
+    d["ideas"][0]["evidence"][0]["t"] = -5
     d["sections"].reverse()                  # перепутанный порядок
     d["table"] = {"caption": "x", "columns": [], "rows": []}
     out = _clean(d, 600)
-    assert out["key_points"][0]["t"] is None
+    assert out["ideas"][0]["t"] is None and out["ideas"][0]["evidence"][0]["t"] is None
     assert [s["start"] for s in out["sections"]] == [0, 240]
     assert out["table"] is None
     assert load_summary(json.dumps(out)) == out
-    assert load_summary("**markdown**") is None and load_summary(json.dumps({"v": 1})) is None
+    assert load_summary("**markdown**") is None and load_summary(json.dumps({"v": 2})) is None
+
+
+def test_length_plan_scales_with_duration():
+    from app.services.summarizer import length_plan
+    assert "ideas: 3–4" in length_plan(12 * 60)
+    assert "ideas: 4–6" in length_plan(30 * 60)
+    assert "ideas: 6–8" in length_plan(80 * 60)
+    assert "ideas: 8–10" in length_plan(150 * 60)
+
+
+def test_timecode_at_end_and_ideas_collapsible():
+    from app import render
+    from app.services.youtube import VideoMeta
+    from tests.fixtures_summary import SUMMARY
+    blocks = render.summary_blocks(VideoMeta("dQw4w9WgXcQ", "T", None), SUMMARY)
+    details = [b for b in blocks if b.type == "details"]
+    first = details[0]
+    assert first.summary[0].text == "1. Недосып опасен для сердца" and first.summary[2].startswith("Меньше 6 часов")
+    para = first.blocks[0].text
+    assert para[0] == "Исследование 4000 взрослых показало связь." and para[-1].text == "▶ 01:15"  # смысл, потом таймкод
+    titles = [d.summary.text if hasattr(d.summary, "text") else "" for d in details]
+    assert any("Критический взгляд" in t for t in titles) and any("Содержание видео" in t for t in titles)
 
 
 def test_html_fallback_and_markdown_escape():
