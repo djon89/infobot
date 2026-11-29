@@ -11,3 +11,4 @@ def _no_network_thumbnails(monkeypatch):
     async def fake(video_id):
         return f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg"
     monkeypatch.setattr("app.worker.tasks.pick_thumbnail", fake)
+    monkeypatch.setattr("app.bot.handlers.pick_thumbnail", fake)

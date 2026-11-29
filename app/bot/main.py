@@ -31,6 +31,7 @@ async def main():
     dp.callback_query.middleware(AccessMiddleware(s))
     dp.include_router(router)
     await bot.set_my_commands([BotCommand(command="digest", description="Что нового на каналах"),
+                               BotCommand(command="library", description="Мои конспекты"),
                                BotCommand(command="channels", description="За кем я слежу"),
                                BotCommand(command="import", description="Импорт подписок YouTube"),
                                BotCommand(command="settings", description="Настройки"),

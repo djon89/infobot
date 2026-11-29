@@ -128,11 +128,15 @@ def summary_blocks(meta: VideoMeta, d: dict, transcript_note: str = "", cover_ur
     return b
 
 
-def short_blocks(meta: VideoMeta, d: dict) -> list:
-    b = _header_blocks(meta, d, "⚡ ")
-    b.append(_list(d["short"]))
+def short_blocks(meta: VideoMeta, d: dict, cover_url: str | None = None) -> list:
+    sh = d["short"]
+    b = ([cover_block(cover_url)] if cover_url else []) + _header_blocks(meta, d, "⚡ ")
+    b.append(InputRichBlockBlockQuotation(type="blockquote", blocks=[_p(sh["lead"])]))
+    b.append(_list([[RichTextBold(type="bold", text=pt["title"]), " — ", pt["text"]] for pt in sh["points"]]))
+    b += [_h("🎯 Итог", 3), _p(sh["bottom_line"])]
     if d.get("watch_advice"):
-        b.append(_p([RichTextBold(type="bold", text="Смотреть ли: "), d["watch_advice"]]))
+        b.append(_p([RichTextItalic(type="italic", text="Смотреть ли: "), d["watch_advice"]]))
+    b.append(InputRichBlockFooter(type="footer", text="Это короткая версия. Полный конспект с подробностями — в сообщении выше."))
     return b
 
 
@@ -197,10 +201,13 @@ def summary_html(meta: VideoMeta, d: dict) -> str:
 
 
 def short_html(meta: VideoMeta, d: dict) -> str:
-    out = [f"<b>⚡ {_e(d['headline'])}</b>", ""]
-    out += [f"• {_e(x)}" for x in d["short"]]
+    sh = d["short"]
+    out = [f"<b>⚡ {_e(d['headline'])}</b>", f'<i><a href="{meta.url}">{_e(meta.title)}</a></i>', "",
+           f"<blockquote>{_e(sh['lead'])}</blockquote>", ""]
+    out += [f"• <b>{_e(pt['title'])}</b> — {_e(pt['text'])}" for pt in sh["points"]]
+    out += ["", f"<b>🎯 Итог:</b> {_e(sh['bottom_line'])}"]
     if d.get("watch_advice"):
-        out += ["", f"<b>Смотреть ли:</b> {_e(d['watch_advice'])}"]
+        out += ["", f"<i>Смотреть ли:</i> {_e(d['watch_advice'])}"]
     return "\n".join(out)
 
 
@@ -228,8 +235,9 @@ def summary_markdown(meta: VideoMeta, d: dict) -> str:
     def tl(sec):
         return f" [▶ {ts(sec)}]({ts_url(vid, sec)})" if sec is not None else ""
     out = [f"# {d['headline']}", "", f"*[{meta.title}]({meta.url})" + (f" · {meta.author}*" if meta.author else "*"),
-           "", f"> {d['tldr']}", "", "## ⚡ Коротко", ""]
-    out += [f"- {x}" for x in d["short"]]
+           "", f"> {d['tldr']}", "", "## ⚡ Коротко", "", d["short"]["lead"], ""]
+    out += [f"- **{pt['title']}** — {pt['text']}" for pt in d["short"]["points"]]
+    out += ["", f"**Итог:** {d['short']['bottom_line']}"]
     out += ["", "## 💡 Ключевые идеи"]
     for i, idea in enumerate(d["ideas"], 1):
         out += ["", f"### {i}. {idea['title']}", "", f"**{idea['essence']}**", "", idea["details"] + tl(idea.get("t")), ""]

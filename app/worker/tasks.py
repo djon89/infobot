@@ -1,5 +1,6 @@
 import asyncio
 import dataclasses
+import html
 import json
 import logging
 import os
@@ -16,7 +17,7 @@ from app.db import repo
 from app.db.models import DownloadLog, SectionDeepDive, Video, VideoFile
 from app.services.downloader import QUALITY_LABELS, DownloadError, human_size
 from app.services.llm.base import LLMError
-from app import render
+from app import byo_prompt, library, render
 from app.services.summarizer import deep_dive as llm_deep_dive
 from app.services.summarizer import load_summary, summarize
 from app.services.transcript.base import TranscriptError
@@ -38,7 +39,28 @@ async def _download_kb(ctx, user_id: int, video_id: str, summary: bool = False):
     s = ctx["settings"]
     async with ctx["sessionmaker"]() as db:
         us = await repo.get_user_settings(db, user_id, s.default_quality, s.default_audio)
-    return (kb.summary_actions if summary else kb.video_actions)(video_id, us.quality, us.audio)
+        if summary:
+            it = await library.by_video(db, user_id, video_id)
+            return kb.summary_actions(video_id, us.quality, us.audio, read=bool(it and it.read_at))
+    return kb.video_actions(video_id, us.quality, us.audio)
+
+
+async def _send_transcript(bot: Bot, chat_id: int, title: str, data: bytes, filename: str, reply_to: int | None):
+    """Файл расшифровки + инструкция и промпт для своей нейросети (свёрнутая цитата, копируется нажатием)."""
+    caption = byo_prompt.caption_html(title)
+    doc = BufferedInputFile(data, filename=filename)
+    if byo_prompt.fits_caption(caption):
+        try:
+            await bot.send_document(chat_id, doc, caption=caption, reply_to_message_id=reply_to)
+            return
+        except TelegramBadRequest as e:
+            log.warning("transcript caption rejected (%s)", e)
+            doc = BufferedInputFile(data, filename=filename)
+    await bot.send_document(chat_id, doc, caption="📄 Расшифровка", reply_to_message_id=reply_to)
+    try:
+        await bot.send_message(chat_id, caption, disable_web_page_preview=True)
+    except TelegramBadRequest:
+        await bot.send_message(chat_id, byo_prompt.INTRO + "\n\n<pre>" + html.escape(byo_prompt.prompt_for(title)) + "</pre>")
 
 
 async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video_id: str,
@@ -71,13 +93,8 @@ async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video
 
         kind = "авто-субтитры" if transcript.is_generated else "субтитры автора"
         header = f"{meta.title}\n{meta.url}\nЯзык: {transcript.language} ({kind})\n\n"
-        await bot.send_document(
-            chat_id,
-            BufferedInputFile((header + transcript.as_timestamped()).encode(),
-                              filename=safe_filename(meta.title, "расшифровка.txt")),
-            caption="📄 Расшифровка",
-            reply_to_message_id=reply_to,
-        )
+        await _send_transcript(bot, chat_id, meta.title, (header + transcript.as_timestamped()).encode(),
+                               safe_filename(meta.title, "расшифровка.txt"), reply_to)
 
         # 2. Конспект (из кэша или от модели)
         await _status(bot, chat_id, status_message_id, "✍️ Пишу конспект… (1–3 минуты)")
@@ -100,6 +117,9 @@ async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video
             BufferedInputFile(render.summary_markdown(meta, summary).encode(),
                               filename=safe_filename(meta.title, "конспект.md")),
         )
+        async with sm() as db:
+            await library.add(db, user_id, video_id)
+            await db.commit()
         note = " (авто-субтитры)" if transcript.is_generated else ""
         cover = await pick_thumbnail(video_id)
         await send_article(bot, chat_id, render.summary_blocks(meta, summary, note, cover),

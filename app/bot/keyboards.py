@@ -69,12 +69,18 @@ def settings_text(quality: str, audio: str, hour: int | None = None, tz: str = "
 
 
 
-def summary_actions(video_id: str, quality: str, audio: str) -> InlineKeyboardMarkup:
+def read_button(video_id: str, read: bool) -> B:
+    return (B(text="✅ Прочитано · вернуть", callback_data=f"rd:{video_id}:0") if read
+            else B(text="☑️ Отметить прочитанным", callback_data=f"rd:{video_id}:1"))
+
+
+def summary_actions(video_id: str, quality: str, audio: str, read: bool = False) -> InlineKeyboardMarkup:
     dl = video_actions(video_id, quality, audio).inline_keyboard
     return InlineKeyboardMarkup(inline_keyboard=[
         [B(text="⚡ Коротко", callback_data=f"sh:{video_id}"),
          B(text="🔍 Подробнее о части", callback_data=f"dp:{video_id}")],
         *dl,
+        [read_button(video_id, read), B(text="📚 Библиотека", callback_data="lib:u:0")],
     ])
 
 

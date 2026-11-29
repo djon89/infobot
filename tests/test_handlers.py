@@ -87,8 +87,12 @@ async def test_short_and_sections_and_stats(env):
     c.bot = AsyncMock()
     await handlers.short_cb(c, env["sessionmaker"])
     blocks = c.bot.send_rich_message.await_args.kwargs["rich_message"].blocks
+    assert blocks[0].type == "photo"                      # с обложкой
+    blocks = blocks[1:]
     assert blocks[0].text.startswith("⚡")
-    assert [i.blocks[0].text for i in blocks[2].items] == SUMMARY["short"]  # отдельная короткая версия целиком
+    types = [b.type for b in blocks]
+    assert types[:4] == ["heading", "paragraph", "blockquote", "list"] and "heading" in types[4:]
+    assert len(blocks[3].items) == 3 and blocks[3].items[0].blocks[0].text[0].text == "Сердце"
 
     c = cb("dp:dQw4w9WgXcQ")
     await handlers.sections_cb(c, env["sessionmaker"])

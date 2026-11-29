@@ -3,7 +3,7 @@ import json
 
 from aiogram import F, Router
 from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from arq.connections import ArqRedis
 
 from app.bot import keyboards as kb
@@ -11,11 +11,11 @@ from app.config import DOWNLOAD_QUEUE, Settings
 from app import digest as dg
 from app.db import repo
 from app.db import subs_repo as sr
-from app import limits, render
+from app import library, limits, render
 from app import posts as pst
-from app.db.models import Digest, Post, Video
+from app.db.models import Digest, Post, Video, utcnow
 from app.services.summarizer import load_summary
-from app.services.youtube import VideoMeta
+from app.services.youtube import VideoMeta, pick_thumbnail
 from app.stats import build_stats
 from app.telegram_send import send_article, send_or_edit_rich
 from app.services.downloader import AUDIO_DEFAULTS, QUALITY_LABELS
@@ -23,15 +23,18 @@ from app.services.feeds import extract_channel_ref
 from app.services.youtube import extract_video_ids
 
 router = Router()
+MAX_LINKS = 10  # видео за одно сообщение
 
 HELP = (
     "Пришлите ссылку на YouTube-видео — я верну:\n"
     "• 📝 конспект с ключевыми мыслями;\n"
     "• 📄 полную расшифровку файлом;\n"
-    "• ⬇️ кнопку, чтобы скачать само видео или звук.\n\n"
+    "• ⬇️ кнопку, чтобы скачать само видео или звук.\n"
+    "Можно прислать сразу несколько ссылок — до 10 за раз.\n\n"
     "Пришлите ссылку на канал — буду следить за новыми видео (без Shorts) "
     "и раз в день присылать одну сводку.\n\n"
     "/digest — что нового на каналах прямо сейчас\n"
+    "/library — все ваши конспекты, отметки «прочитано»\n"
     "/channels — за кем я слежу\n"
     "/import — взять каналы из подписок вашего YouTube\n"
     "/settings — качество, аудиодорожка, время сводки"
@@ -365,7 +368,8 @@ async def short_cb(c: CallbackQuery, sessionmaker):
         await c.answer("Конспект устарел — пришлите ссылку ещё раз.", show_alert=True)
         return
     await c.answer()
-    await send_article(c.bot, c.message.chat.id, render.short_blocks(meta, d), render.short_html(meta, d),
+    cover = await pick_thumbnail(vid)
+    await send_article(c.bot, c.message.chat.id, render.short_blocks(meta, d, cover), render.short_html(meta, d),
                        reply_to=c.message.message_id)
 
 
@@ -407,6 +411,118 @@ async def stats_cmd(m: Message, settings: Settings, sessionmaker):
         await m.answer(await build_stats(s))
 
 
+# ---------- библиотека конспектов ----------
+
+async def _open_summary(bot, chat_id: int, user, settings: Settings, sessionmaker, video_id: str):
+    async with sessionmaker() as s:
+        v = await s.get(Video, video_id)
+        d = load_summary(v.summary if v else None)
+        it = await library.by_video(s, user.id, video_id)
+        us = await repo.get_user_settings(s, user.id, settings.default_quality, settings.default_audio)
+    if not d:
+        await bot.send_message(chat_id, f"Конспект «{html.escape(v.title if v else video_id)}» сделан в старом формате.",
+                               reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                                   InlineKeyboardButton(text="📝 Сделать заново", callback_data=f"s:{video_id}")]]))
+        return
+    meta = VideoMeta(video_id, v.title, v.author)
+    note = " (авто-субтитры)" if v.is_generated else ""
+    await send_article(bot, chat_id, render.summary_blocks(meta, d, note, await pick_thumbnail(video_id)),
+                       render.summary_html(meta, d),
+                       reply_markup=kb.summary_actions(video_id, us.quality, us.audio, read=bool(it and it.read_at)))
+
+
+async def _library_view(sessionmaker, user_id: int, unread_only: bool, page_no: int):
+    async with sessionmaker() as s:
+        rows, total, unread, page_no, pages = await library.page(s, user_id, unread_only, page_no)
+        if unread_only and unread == 0 and total:
+            rows, total, unread, page_no, pages = await library.page(s, user_id, False, 0)
+            unread_only = False  # всё прочитано — показываем все
+    return library.render(rows, total, unread, unread_only, page_no, pages)
+
+
+@router.message(Command("library"))
+async def library_cmd(m: Message, sessionmaker):
+    async with sessionmaker() as s:
+        await repo.upsert_user(s, m.from_user)
+        await s.commit()
+    text, markup = await _library_view(sessionmaker, m.from_user.id, True, 0)
+    await m.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("lib:"))
+async def library_cb(c: CallbackQuery, sessionmaker):
+    _, f, page_no = c.data.split(":")
+    text, markup = await _library_view(sessionmaker, c.from_user.id, f == "u", int(page_no))
+    await c.answer()
+    if c.message.text and c.message.text.startswith("📚"):
+        try:
+            await c.message.edit_text(text, reply_markup=markup)
+            return
+        except Exception:  # noqa: BLE001 — «не изменилось» и т.п.
+            return
+    await c.message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("lr:"))
+async def library_read_cb(c: CallbackQuery, sessionmaker):
+    _, item_id, f, page_no = c.data.split(":")
+    async with sessionmaker() as s:
+        it = await library.get(s, c.from_user.id, int(item_id))
+        if it:
+            it.read_at = None if it.read_at else utcnow()
+            read = bool(it.read_at)
+            await s.commit()
+    if not it:
+        await c.answer()
+        return
+    text, markup = await _library_view(sessionmaker, c.from_user.id, f == "u", int(page_no))
+    await c.answer("✅ Прочитано" if read else "↩️ Вернул в непрочитанные")
+    try:
+        await c.message.edit_text(text, reply_markup=markup)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@router.callback_query(F.data.startswith("lo:"))
+async def library_open_cb(c: CallbackQuery, settings: Settings, sessionmaker):
+    async with sessionmaker() as s:
+        it = await library.get(s, c.from_user.id, int(c.data.split(":")[1]))
+    if not it:
+        await c.answer("Не нашёл в библиотеке", show_alert=True)
+        return
+    await c.answer("Открываю…")
+    await _open_summary(c.bot, c.message.chat.id, c.from_user, settings, sessionmaker, it.video_id)
+
+
+@router.message(F.text.regexp(r"^/o_\d+(@\w+)?$"))
+async def library_open_cmd(m: Message, settings: Settings, sessionmaker):
+    item_id = int(m.text.split("@")[0][3:])
+    async with sessionmaker() as s:
+        it = await library.get(s, m.from_user.id, item_id)
+    if not it:
+        await m.answer("Не нашёл этот конспект в вашей библиотеке.")
+        return
+    await _open_summary(m.bot, m.chat.id, m.from_user, settings, sessionmaker, it.video_id)
+
+
+@router.callback_query(F.data.startswith("rd:"))
+async def read_toggle_cb(c: CallbackQuery, settings: Settings, sessionmaker):
+    _, vid, val = c.data.split(":")
+    async with sessionmaker() as s:
+        await repo.upsert_user(s, c.from_user)
+        if not await s.get(Video, vid):
+            await c.answer()
+            return
+        await library.set_read(s, c.from_user.id, vid, val == "1")
+        us = await repo.get_user_settings(s, c.from_user.id, settings.default_quality, settings.default_audio)
+        await s.commit()
+    await c.answer("✅ Отмечено прочитанным" if val == "1" else "↩️ Снова в непрочитанных")
+    try:
+        await c.message.edit_reply_markup(reply_markup=kb.summary_actions(vid, us.quality, us.audio, read=val == "1"))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 # ---------- ссылки (последним: ловит любой текст) ----------
 
 @router.message(F.text | F.caption)
@@ -420,20 +536,34 @@ async def on_text(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
             return
         await m.answer("Не нашёл ссылку на YouTube. " + HELP)
         return
-    ids = ids[:3]  # не больше трёх видео за одно сообщение
+    skipped_over_max = max(0, len(ids) - MAX_LINKS)
+    ids = ids[:MAX_LINKS]
     user = m.from_user
 
     async with sessionmaker() as s:
         await repo.upsert_user(s, user)
-        if err := await limits.check(s, settings, user.id, "summary", len(ids)):
+        allowed = len(ids)
+        while allowed > 0 and await limits.check(s, settings, user.id, "summary", allowed):
+            allowed -= 1  # сколько ещё влезает в месячный лимит
+        if allowed == 0:
+            err = await limits.check(s, settings, user.id, "summary")
             await s.commit()
             await m.answer(err)
             return
-        jobs = [await repo.create_job(s, user.id, vid) for vid in ids]
+        jobs = [await repo.create_job(s, user.id, vid) for vid in ids[:allowed]]
         await s.commit()
 
-    for job, vid in zip(jobs, ids):
-        status = await m.reply("⏳ В очереди…")
+    if len(ids) > 1 or skipped_over_max:
+        note = f"📥 Беру в работу {len(jobs)} видео — конспекты придут по мере готовности."
+        if allowed < len(ids):
+            note += f"\n⚠️ Ещё {len(ids) - allowed} не влезли в месячный лимит."
+        if skipped_over_max:
+            note += f"\n⚠️ За раз — не больше {MAX_LINKS} ссылок, остальные {skipped_over_max} пришлите отдельно."
+        await m.reply(note)
+
+    for i, (job, vid) in enumerate(zip(jobs, ids)):
+        status = await m.reply(f"⏳ В очереди: https://youtu.be/{vid}" if len(jobs) > 1 else "⏳ В очереди…",
+                               disable_web_page_preview=True)
         await arq.enqueue_job(
             "process_youtube",
             job_id=job.id, user_id=user.id, chat_id=m.chat.id,

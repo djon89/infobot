@@ -166,3 +166,13 @@ class Post(Base):
     items: Mapped[list] = mapped_column(JSON)      # [{id, title, channel, published, duration, cover}]
     meta: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class LibraryItem(Base):
+    """Библиотека пользователя: конспекты, которые он получал, и отметка «прочитано»."""
+    __tablename__ = "library_items"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), index=True)
+    video_id: Mapped[str] = mapped_column(String(16), ForeignKey("videos.id"), index=True)
+    added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

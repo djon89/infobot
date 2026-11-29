@@ -9,7 +9,7 @@ from app.services.llm.base import LLMError, LLMProvider
 from app.services.transcript.base import Transcript
 from app.services.youtube import VideoMeta
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _POINT = {
     "type": "object",
@@ -26,7 +26,19 @@ SUMMARY_SCHEMA = {
     "properties": {
         "headline": {"type": "string"},
         "tldr": {"type": "string"},
-        "short": {"type": "array", "items": {"type": "string"}},
+        "short": {
+            "type": "object",
+            "properties": {
+                "lead": {"type": "string"},
+                "points": {"type": "array", "items": {
+                    "type": "object",
+                    "properties": {"title": {"type": "string"}, "text": {"type": "string"}},
+                    "required": ["title", "text"], "additionalProperties": False}},
+                "bottom_line": {"type": "string"},
+            },
+            "required": ["lead", "points", "bottom_line"],
+            "additionalProperties": False,
+        },
         "ideas": {
             "type": "array",
             "items": {
@@ -98,8 +110,12 @@ SYSTEM = """Ты — редактор, который превращает ра�
 Поля ответа:
 • headline — главная мысль видео одной фразой до 80 символов (не копия названия; кликбейт — расшифруй).
 • tldr — 1–2 предложения: о чём видео и к какому выводу оно приходит.
-• short — короткая версия ВСЕГО видео от начала до конца: 3–5 пунктов по одному предложению, \
-вместе покрывают всё важное. Это отдельный самостоятельный текст, а не первые пункты из ideas.
+• short — самостоятельная короткая версия всего видео (для тех, у кого есть минута). Прочитав только её, \
+человек должен понять видео целиком: какой вопрос в нём разбирается, как автор рассуждает, к чему приходит. \
+Это не первые пункты из ideas и не оглавление, а связный пересказ смысла:
+  lead — 2–3 предложения: контекст и главный вопрос видео, ответ на него;
+  points — главные мысли, покрывающие всё видео: title — 1–4 слова, text — 1–2 предложения с конкретикой;
+  bottom_line — одно предложение: что из этого следует для читателя.
 • ideas — ключевые идеи видео по убыванию важности. Для каждой:
   title — 2–6 слов, суть идеи; essence — одно ёмкое предложение: сама мысль (видна сразу);
   details — пояснение: почему так, как работает, что из этого следует (скрыто под спойлером);
@@ -123,16 +139,16 @@ def length_plan(duration_s: int) -> str:
     """Объём конспекта по длине видео: короткое видео — коротко, подкаст — подробнее."""
     m = duration_s / 60
     if m <= 15:
-        return ("Видео короткое. ideas: 3–4; details: 1–2 предложения; evidence: 1–2. short: 3 пункта. "
+        return ("Видео короткое. ideas: 3–4; details: 1–2 предложения; evidence: 1–2. short.points: 3. "
                 "sections: 2–4. quotes: 0–1. takeaways и critique: до 3.")
     if m <= 45:
-        return ("Видео среднее. ideas: 4–6; details: 2–3 предложения; evidence: 1–3. short: 3–4 пункта. "
+        return ("Видео среднее. ideas: 4–6; details: 2–3 предложения; evidence: 1–3. short.points: 3–4. "
                 "sections: 3–6. quotes: 0–2. takeaways и critique: до 4.")
     if m <= 100:
-        return ("Видео длинное. ideas: 6–8; details: 3–4 предложения; evidence: 2–4. short: 4–5 пунктов. "
+        return ("Видео длинное. ideas: 6–8; details: 3–4 предложения; evidence: 2–4. short.points: 4–5. "
                 "sections: 5–8. quotes: 1–3. takeaways и critique: до 5.")
     return ("Видео очень длинное (подкаст/лекция). ideas: 8–10; details: 3–5 предложений; evidence: 2–4. "
-            "short: 5 пунктов. sections: 6–10. quotes: 2–3. takeaways и critique: до 5.")
+            "short.points: 5. sections: 6–10. quotes: 2–3. takeaways и critique: до 5.")
 
 
 def build_prompt(meta: VideoMeta, t: Transcript) -> str:
@@ -174,7 +190,7 @@ def _clean(d: dict, duration: int) -> dict:
 async def summarize(llm: LLMProvider, meta: VideoMeta, t: Transcript) -> dict:
     duration = int(t.segments[-1].start) if t.segments else 0
     d = await llm.complete_json(SYSTEM, build_prompt(meta, t), SUMMARY_SCHEMA)
-    if not d.get("ideas") or not d.get("short"):
+    if not d.get("ideas") or not (d.get("short") or {}).get("points"):
         raise LLMError("Модель вернула пустой конспект.")
     return _clean(d, duration)
 

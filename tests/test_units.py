@@ -91,7 +91,7 @@ def test_summary_clean_and_load():
     assert [s["start"] for s in out["sections"]] == [0, 240]
     assert out["table"] is None
     assert load_summary(json.dumps(out)) == out
-    assert load_summary("**markdown**") is None and load_summary(json.dumps({"v": 2})) is None
+    assert load_summary("**markdown**") is None and load_summary(json.dumps({"v": 3})) is None
 
 
 def test_length_plan_scales_with_duration():

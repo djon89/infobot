@@ -63,7 +63,7 @@ class WorkerSettings:
     on_startup = startup
     on_shutdown = shutdown
     redis_settings = RedisSettings.from_dsn(settings.redis_url)
-    max_jobs = 6
+    max_jobs = 8  # несколько конспектов параллельно (пачка ссылок)
     job_timeout = 900
     max_tries = 1
 
