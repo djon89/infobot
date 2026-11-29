@@ -5,12 +5,13 @@ from zoneinfo import ZoneInfo
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app import digest as dg
+from app import plans, runtime, texts
 from app import posts as pst
 from app.db import subs_repo as sr
-from app.db.models import Channel, DigestSettings, GoogleAccount, Post, UserChannel, utcnow
+from app.db.models import Channel, DigestSettings, GoogleAccount, Post, UsageWindow, UserChannel, utcnow
 from app.services.blurbs import make_blurbs
 from app.services.feeds import FeedError, channel_url_for_video
 from app.services.google_yt import GoogleAuthError, GoogleYouTube, Pending
@@ -48,7 +49,9 @@ async def fill_blurbs(ctx, user_id: int, items) -> dict[str, str]:
                for it in norm if it["id"] not in lines][:60]
     if missing:
         try:
-            new = await make_blurbs(ctx["llm"].for_user(user_id), missing)
+            async with sm() as db:
+                plan_key = await plans.plan_key_for(db, ctx["settings"], user_id)
+            new = await make_blurbs(ctx["llm"].for_plan(plan_key), missing)
             async with sm() as db:
                 await sr.save_blurbs(db, new)
                 await db.commit()
@@ -182,8 +185,20 @@ async def follow_channel(ctx, *, user_id: int, chat_id: int, channel_url: str | 
             if not channel_url:
                 channel_url = await channel_url_for_video(video_id, s.generic_proxy_url or None)
             info = await ctx["feeds"].resolve(channel_url)
+        full = None
         async with sm() as db:
-            is_new = await sr.follow(db, user_id, info.id, info.title) if follow else False
+            rt = await runtime.load(db, s)
+            plan = await plans.plan_for(db, s, user_id, rt)
+            already = await sr.is_following(db, user_id, info.id)
+            if follow and not already and await plans.channel_slots(db, plan, user_id) == 0:
+                full = texts.channels_full(plan, rt)
+                if not await db.get(Channel, info.id):  # канал всё равно покажем — ему нужна запись
+                    db.add(Channel(id=info.id, title=info.title))
+                is_new = False
+            else:
+                is_new = await sr.follow(db, user_id, info.id, info.title) if follow else False
+                if follow:  # без этой записи ежедневная сводка не придёт, пока человек сам не откроет /digest
+                    await sr.get_digest_settings(db, user_id, s.default_tz, s.default_digest_hour)
             await db.commit()
     except FeedError as e:
         await _edit(bot, chat_id, status_message_id, f"❌ {e}")
@@ -192,8 +207,11 @@ async def follow_channel(ctx, *, user_id: int, chat_id: int, channel_url: str | 
         log.exception("follow failed")
         await _edit(bot, chat_id, status_message_id, "❌ Не удалось подписаться на канал.")
         return
-    head = ("✅ Слежу за каналом" if is_new else "Вы уже следите за каналом") + f" «{info.title}».\n"
-    head += "Новые полноценные видео (без Shorts) будут приходить в ежедневной сводке. /channels — список."
+    if full:
+        head = f"📺 «{info.title}» — вот последние видео.\n\n{full}"
+    else:
+        head = ("✅ Слежу за каналом" if is_new else "Вы уже следите за каналом") + f" «{info.title}».\n"
+        head += "Новые полноценные видео (без Shorts) будут приходить в ежедневной сводке. /channels — список."
     await show_channel(ctx, user_id=user_id, chat_id=chat_id, channel_id=info.id, message_id=status_message_id,
                        channel_description=info.description, head_text=head)
 
@@ -288,22 +306,34 @@ def _google(ctx) -> GoogleYouTube | None:
     return ctx.get("google") or GoogleYouTube(s.google_client_id, s.google_client_secret)
 
 
-async def _apply_subscriptions(ctx, user_id: int, subs: list[tuple[str, str]]) -> tuple[int, int]:
-    """Добавить новые подписки, убрать те, от которых отписались на YouTube. (added, removed)"""
+async def _apply_subscriptions(ctx, user_id: int, subs: list[tuple[str, str]]) -> tuple[int, int, int]:
+    """Добавить новые подписки (сколько разрешает тариф), убрать те, от которых отписались на YouTube.
+    Возвращает (добавлено, убрано, не поместилось)."""
     sm = ctx["sessionmaker"]
-    added = removed = 0
+    added = removed = skipped = 0
     ids = {cid for cid, _ in subs}
     async with sm() as db:
+        plan = await plans.plan_for(db, ctx["settings"], user_id)
+        slots = await plans.channel_slots(db, plan, user_id)
         for cid, title in subs:
+            if await sr.is_following(db, user_id, cid):
+                continue
+            if slots is not None and slots <= 0:
+                skipped += 1
+                continue
             added += await sr.follow(db, user_id, cid, title, source="youtube")
+            if slots is not None:
+                slots -= 1
         old = (await db.execute(select(UserChannel).where(UserChannel.user_id == user_id,
                                                           UserChannel.source == "youtube"))).scalars()
         for uc in list(old):
             if uc.channel_id not in ids:
                 await db.delete(uc)
                 removed += 1
+        st_ = ctx["settings"]
+        await sr.get_digest_settings(db, user_id, st_.default_tz, st_.default_digest_hour)  # чтобы сводка приходила сама
         await db.commit()
-    return added, removed
+    return added, removed, skipped
 
 
 async def import_youtube(ctx, *, user_id: int, chat_id: int, status_message_id: int):
@@ -344,9 +374,12 @@ async def import_youtube(ctx, *, user_id: int, chat_id: int, status_message_id: 
                 else:
                     db.add(GoogleAccount(user_id=user_id, refresh_token=token["refresh_token"]))
                 await db.commit()
-        added, _ = await _apply_subscriptions(ctx, user_id, subs)
+        added, _, skipped = await _apply_subscriptions(ctx, user_id, subs)
         async with sm() as db:
-            (await db.get(GoogleAccount, user_id)).synced_at = utcnow() if token.get("refresh_token") else None
+            ga = await db.get(GoogleAccount, user_id)
+            if ga:
+                ga.synced_at = utcnow()
+            mine = await sr.channels_to_poll(db, user_id)
             await db.commit()
     except GoogleAuthError as e:
         await _edit(bot, chat_id, status_message_id, f"❌ {e}")
@@ -355,11 +388,13 @@ async def import_youtube(ctx, *, user_id: int, chat_id: int, status_message_id: 
         log.exception("youtube import failed")
         await _edit(bot, chat_id, status_message_id, "❌ Не удалось импортировать подписки.")
         return
-    await _edit(bot, chat_id, status_message_id,
-                f"✅ Подписок на YouTube: {len(subs)}, новых в боте: {added}.\n"
-                "Раз в день бот сам сверяет подписки с YouTube. Новые видео — в ежедневной сводке, "
-                "сейчас — /digest. Список — /channels.")
-    await poll_channels(ctx, [cid for cid, _ in subs])
+    text = (f"✅ Подписок на YouTube: {len(subs)}, новых в боте: {added}.\n"
+            "Раз в день бот сам сверяет подписки с YouTube. Новые видео — в ежедневной сводке, "
+            "сейчас — /digest. Список — /channels.")
+    if skipped:
+        text += f"\n\n⚠️ Ещё {texts.n_channels(skipped)} не поместилось в лимит тарифа — /premium."
+    await _edit(bot, chat_id, status_message_id, text)
+    await poll_channels(ctx, mine)
 
 
 async def sync_youtube_subs(ctx):
@@ -372,10 +407,42 @@ async def sync_youtube_subs(ctx):
     for ga in accounts:
         try:
             subs = await g.subscriptions(await g.refresh(ga.refresh_token))
-            added, removed = await _apply_subscriptions(ctx, ga.user_id, subs)
+            added, removed, _ = await _apply_subscriptions(ctx, ga.user_id, subs)
             async with sm() as db:
                 (await db.get(GoogleAccount, ga.user_id)).synced_at = utcnow()
                 await db.commit()
             log.info("synced youtube subs for %s: +%d -%d", ga.user_id, added, removed)
         except Exception:  # noqa: BLE001
             log.exception("sync youtube subs for %s failed", ga.user_id)
+
+
+# ---------- лимиты обновились ----------
+
+async def notify_limit_resets(ctx):
+    """Окна лимитов, которые закончились: удалить и, если человек упирался в лимит, сообщить ему."""
+    bot, sm, settings = ctx["bot"], ctx["sessionmaker"], ctx["settings"]
+    now = utcnow()
+    async with sm() as db:
+        due = list((await db.execute(select(UsageWindow).where(UsageWindow.ends_at <= now).limit(500))).scalars())
+    for win in due:
+        async with sm() as db:
+            # условие в самом удалении: если человек успел открыть новое окно, его не трогаем
+            res = await db.execute(delete(UsageWindow).where(UsageWindow.user_id == win.user_id,
+                                                             UsageWindow.ends_at <= now))
+            rt = await runtime.load(db, settings)
+            plan = await plans.plan_for(db, settings, win.user_id, rt)
+            await db.commit()
+        if not res.rowcount or not win.notify or plan.summaries is None:
+            continue
+        if rt.access_mode == "allowlist" and win.user_id not in settings.owner_ids \
+                and win.user_id not in settings.allowlist_ids and plan.key != "premium":
+            continue  # бот закрыт — не зовём туда, куда не пустим
+        hour = datetime.now(ZoneInfo(settings.default_tz)).hour
+        try:
+            await bot.send_message(win.user_id, texts.limits_refreshed(plan, rt),
+                                   disable_notification=hour >= 23 or hour < 8)  # ночью — без звука
+        except TelegramForbiddenError:
+            log.info("user %s blocked the bot", win.user_id)
+        except Exception as e:  # noqa: BLE001
+            log.warning("limits notification to %s failed: %s", win.user_id, e)
+        await asyncio.sleep(0.05)  # не упираться в ограничение Telegram на рассылку

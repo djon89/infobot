@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from sqlalchemy import event
 
-from app import alerts, digest as dg, limits
+from app import alerts, digest as dg
 from app.config import Settings
 from app.db import repo
 from app.db import subs_repo as sr
@@ -14,6 +14,7 @@ from app.db.models import Channel, Job, utcnow
 from app.db.session import init_db, make_engine, make_sessionmaker
 from app.services.blurbs import build_prompt, make_blurbs
 from app.worker import subs_tasks as st
+from tests.helpers import FakeRouter
 
 
 @pytest.fixture
@@ -28,23 +29,6 @@ async def sm():
         await s.commit()
     yield sm
     await engine.dispose()
-
-
-async def test_monthly_limits(sm):
-    st_ = Settings(bot_token="1:x", owner_ids=[1], monthly_summaries=3, monthly_downloads=1)
-    async with sm() as s:
-        for kind in ("youtube_summary", "deep_dive", "youtube_summary"):
-            await repo.create_job(s, 2, "x", kind=kind)
-        failed = await repo.create_job(s, 2, "x")
-        failed.status = "failed"                       # неудачные не считаются
-        old = await repo.create_job(s, 2, "x")
-        old.created_at = utcnow() - timedelta(days=31)  # вне окна 30 дней
-        await s.commit()
-        err = await limits.check(s, st_, 2, "summary")
-        assert err and "3 конспектов и разборов" in err and "освободится" in err
-        assert await limits.check(s, st_, 2, "download") is None
-        assert await limits.check(s, st_, 1, "summary", 100) is None  # владелец без лимитов
-        assert "конспектов и разборов 3/3" in await limits.usage_text(s, st_, 2)
 
 
 class FakeLLM:
@@ -69,7 +53,7 @@ async def test_blurbs_cached_and_shown(sm):
         await s.commit()
         items = await sr.latest_for_channel(s, cid)
     llm = FakeLLM()
-    ctx = {"sessionmaker": sm, "llm": MagicMock(for_user=lambda uid: llm)}
+    ctx = {"sessionmaker": sm, "llm": FakeRouter(llm), "settings": Settings(bot_token="1:x")}
     lines = await st.fill_blurbs(ctx, 1, items)
     assert lines == {"vid00000001": "суть vid00000001"} and "Описание про сон" in llm.calls[0]
     await st.fill_blurbs(ctx, 2, items)               # второй пользователь — из кэша
@@ -86,8 +70,8 @@ async def test_blurbs_failure_is_silent(sm):
         await sr.save_entries(s, [FeedEntry("vid00000001", cid, "Видео", utcnow())])
         await s.commit()
         items = await sr.latest_for_channel(s, cid)
-    bad = MagicMock(for_user=MagicMock(side_effect=RuntimeError("нет ключа")))
-    assert await st.fill_blurbs({"sessionmaker": sm, "llm": bad}, 1, items) == {}
+    bad = MagicMock(for_plan=MagicMock(side_effect=RuntimeError("нет ключа")))
+    assert await st.fill_blurbs({"sessionmaker": sm, "llm": bad, "settings": Settings(bot_token="1:x")}, 1, items) == {}
 
 
 def test_blurb_prompt_trims_description():

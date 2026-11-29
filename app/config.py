@@ -17,8 +17,20 @@ class Settings(BaseSettings):
     owner_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)  # безлимит + личный LLM-провайдер
     access_mode: Literal["public", "allowlist"] = "public"
     allowlist_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
-    monthly_summaries: int = 30  # конспектов и разборов за 30 дней на пользователя
-    monthly_downloads: int = 15  # скачиваний за 30 дней
+
+    # Тарифы и лимиты — значения по умолчанию; владелец меняет их в боте командой /set (см. app/runtime.py)
+    window_days: int = 3            # длина окна лимитов
+    free_summaries: int = 3         # конспектов и разборов за окно, бесплатный тариф
+    free_downloads: int = 2         # скачиваний за окно
+    free_quality: str = "360"       # максимум качества скачивания
+    free_channels: int = 5          # каналов под наблюдением
+    premium_summaries: int = 20
+    premium_downloads: int = 10
+    premium_channels: int = 100
+    price_stars: int = 150          # цена Премиума за 30 дней в Telegram Stars
+    price_rub: int = 290            # сколько это примерно в рублях — только для показа
+    support_contact: str | None = None  # @username для вопросов по оплате
+    stars_help: str | None = None       # подсказка «как купить звёзды» в /premium
 
     # Свой сервер Telegram Bot API: файлы до 2 ГБ вместо 50 МБ
     telegram_api_url: str | None = None  # http://telegram-bot-api:8081
@@ -51,6 +63,9 @@ class Settings(BaseSettings):
     llm_provider_public: LLMProviderName = "anthropic"
     anthropic_api_key: str | None = None
     anthropic_model: str = "claude-opus-5-5"
+    # Необязательно: своя модель для каждого тарифа (иначе у всех anthropic_model)
+    anthropic_model_free: str | None = None
+    anthropic_model_premium: str | None = None
     anthropic_effort: Literal["low", "medium", "high"] = "medium"
     claude_cli_model: str = "opus"
     claude_cli_timeout: int = 600

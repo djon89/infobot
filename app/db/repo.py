@@ -40,7 +40,7 @@ async def finish_job(s: AsyncSession, job_id: int, ok: bool, provider: str | Non
     j = await s.get(Job, job_id)
     if j:
         j.status = "done" if ok else "failed"
-        j.llm_provider = provider
+        j.llm_provider = provider[:32] if provider else None  # колонка на 32 символа
         j.error = error
         j.finished_at = utcnow()
 

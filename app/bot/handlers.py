@@ -2,7 +2,7 @@ import html
 import json
 
 from aiogram import F, Router
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from arq.connections import ArqRedis
 
@@ -11,7 +11,7 @@ from app.config import DOWNLOAD_QUEUE, Settings
 from app import digest as dg
 from app.db import repo
 from app.db import subs_repo as sr
-from app import library, limits, render
+from app import library, limits, plans, render, runtime, texts
 from app import posts as pst
 from app.db.models import Digest, Post, Video, utcnow
 from app.services.summarizer import load_summary
@@ -37,20 +37,16 @@ HELP = (
     "/library — все ваши конспекты, отметки «прочитано»\n"
     "/channels — за кем я слежу\n"
     "/import — взять каналы из подписок вашего YouTube\n"
-    "/settings — качество, аудиодорожка, время сводки"
+    "/settings — качество, аудиодорожка, время сводки\n"
+    "/premium — тариф, лимиты и Премиум"
 )
 
 
-@router.message(CommandStart())
-async def start(m: Message):
-    await m.answer("Привет! " + HELP + f"\n\nВаш ID: <code>{m.from_user.id}</code>")
-
-
-@router.message(Command("help"))
-async def help_(m: Message):
-    from app.changelog import VERSION
-    await m.answer(HELP + f"\n\nВерсия бота: {VERSION}")
-
+async def _dl_defaults(s, settings: Settings, user_id: int) -> tuple[str, str]:
+    """Качество и дорожка для кнопки «Скачать»: настройки пользователя, но не выше, чем разрешает тариф."""
+    us = await repo.get_user_settings(s, user_id, settings.default_quality, settings.default_audio)
+    plan = await plans.plan_for(s, settings, user_id)
+    return plans.cap_quality(plan, us.quality), us.audio
 
 
 
@@ -59,9 +55,14 @@ async def help_(m: Message):
 async def _settings_view(s, settings: Settings, user_id: int):
     us = await repo.get_user_settings(s, user_id, settings.default_quality, settings.default_audio)
     ds = await sr.get_digest_settings(s, user_id, settings.default_tz, settings.default_digest_hour)
-    usage = await limits.usage_text(s, settings, user_id)
-    return (kb.settings_text(us.quality, us.audio, ds.hour, ds.tz) + f"\n\n📊 {usage}",
-            kb.settings_kb(us.quality, us.audio, ds.hour))
+    u = await limits.usage(s, settings, user_id)
+    sub = await plans.active_subscription(s, user_id)
+    text = kb.settings_text(us.quality, us.audio, ds.hour, ds.tz) + "\n\n" + texts.plan_status(u, sub, settings.default_tz)
+    if not plans.quality_allowed(u.plan, us.quality):
+        text += f"\nНа вашем тарифе видео скачивается до {texts.quality_label(u.plan.max_quality)}."
+    markup = kb.settings_kb(us.quality, us.audio, ds.hour)
+    markup.inline_keyboard.append([InlineKeyboardButton(text="⭐ Тариф и лимиты", callback_data="prem")])
+    return text, markup
 
 
 @router.message(Command("settings"))
@@ -116,43 +117,87 @@ class Origin:
         return cls(m.from_user, m.chat.id, m.answer, m.answer, ack)
 
 
+async def _drop_jobs(sessionmaker, jobs) -> None:
+    """Задачи созданы, но запустить их не вышло (сбой Telegram или очереди) — помечаем неудачными,
+    чтобы они не занимали лимит пользователя."""
+    async with sessionmaker() as s:
+        for j in jobs:
+            await repo.finish_job(s, j.id, False, None, "не удалось поставить в очередь")
+        await s.commit()
+
+
+async def _deny(o: Origin, settings: Settings, rt, d: limits.Denied):
+    """Лимит исчерпан: понятное сообщение в чат (а не всплывающее окно) и, если тариф бесплатный, кнопка Премиума."""
+    await o.ack(None)
+    await o.reply(texts.limit_denied(d, rt, settings.default_tz),
+                  reply_markup=kb.upsell(rt) if d.plan.key == "free" else None)
+
+
+async def _deny_quality(o: Origin, plan, rt, video_id: str):
+    """Качество выше тарифа: объясняем и сразу предлагаем то, что доступно."""
+    q = plan.max_quality
+    rows = [[InlineKeyboardButton(text=f"⬇️ Скачать в {QUALITY_LABELS.get(q, q)}", callback_data=f"dl:{video_id}:{q}:d")],
+            *kb.upsell(rt).inline_keyboard]
+    await o.ack(None)
+    await o.reply(texts.quality_capped(plan, rt), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
 async def _enqueue_download(o, settings: Settings, sessionmaker, arq: ArqRedis,
                             video_id: str, quality: str, audio: str):
     if not isinstance(o, Origin):
         o = Origin.from_cb(o)
+    capped = False
     async with sessionmaker() as s:
         await repo.upsert_user(s, o.user)
+        rt = await runtime.load(s, settings)
+        plan = await plans.plan_for(s, settings, o.user.id, rt)
+        chosen_explicitly = quality != "d"
         if quality == "d" or audio == "d":
             us = await repo.get_user_settings(s, o.user.id, settings.default_quality, settings.default_audio)
             quality = us.quality if quality == "d" else quality
             audio = us.audio if audio == "d" else audio
-        if err := await limits.check(s, settings, o.user.id, "download"):
+        if not plans.quality_allowed(plan, quality):
+            if chosen_explicitly:  # выбрал качество выше тарифа — объясняем, а не подменяем молча
+                await _deny_quality(o, plan, rt, video_id)
+                return
+            quality, capped = plans.cap_quality(plan, quality), True
+        if d := await limits.reserve(s, settings, o.user.id, "download"):
             await s.commit()
-            await o.alert(err)
+            await _deny(o, settings, rt, d)
             return
         job = await repo.create_job(s, o.user.id, f"{video_id}:{quality}:{audio}", kind="youtube_video")
         await s.commit()
-    await o.ack("Скачиваю…")
-    status = await o.reply(f"⏳ Скачивание в очереди ({QUALITY_LABELS.get(quality, quality)})…")
-    await arq.enqueue_job(
-        "download_video", _queue_name=DOWNLOAD_QUEUE, job_id=job.id, user_id=o.user.id, chat_id=o.chat_id,
-        video_id=video_id, quality=quality, audio=audio, status_message_id=status.message_id,
-    )
+    try:
+        await o.ack("Скачиваю…")
+        label = QUALITY_LABELS.get(quality, quality) + (" — максимум бесплатного тарифа" if capped else "")
+        status = await o.reply(f"⏳ Скачивание в очереди ({label})…")
+        await arq.enqueue_job(
+            "download_video", _queue_name=DOWNLOAD_QUEUE, job_id=job.id, user_id=o.user.id, chat_id=o.chat_id,
+            video_id=video_id, quality=quality, audio=audio, status_message_id=status.message_id,
+        )
+    except Exception:
+        await _drop_jobs(sessionmaker, [job])
+        raise
 
 
 async def _enqueue_summary(o: Origin, settings: Settings, sessionmaker, arq: ArqRedis, vid: str):
     async with sessionmaker() as s:
         await repo.upsert_user(s, o.user)
-        if err := await limits.check(s, settings, o.user.id, "summary"):
+        if d := await limits.reserve(s, settings, o.user.id, "summary"):
+            rt = await runtime.load(s, settings)
             await s.commit()
-            await o.alert(err)
+            await _deny(o, settings, rt, d)
             return
         job = await repo.create_job(s, o.user.id, vid)
         await s.commit()
-    await o.ack("Делаю конспект…")
-    status = await o.reply(f"⏳ Конспект: https://youtu.be/{vid}", disable_web_page_preview=True)
-    await arq.enqueue_job("process_youtube", job_id=job.id, user_id=o.user.id, chat_id=o.chat_id,
-                          video_id=vid, status_message_id=status.message_id, reply_to=status.message_id)
+    try:
+        await o.ack("Делаю конспект…")
+        status = await o.reply(f"⏳ Конспект: https://youtu.be/{vid}", disable_web_page_preview=True)
+        await arq.enqueue_job("process_youtube", job_id=job.id, user_id=o.user.id, chat_id=o.chat_id,
+                              video_id=vid, status_message_id=status.message_id, reply_to=status.message_id)
+    except Exception:
+        await _drop_jobs(sessionmaker, [job])
+        raise
 
 
 @router.callback_query(F.data.startswith("dl:"))
@@ -162,17 +207,25 @@ async def download_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: A
 
 
 @router.callback_query(F.data.startswith("pick:"))
-async def pick_cb(c: CallbackQuery, arq: ArqRedis):
+async def pick_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRedis):
     vid = c.data.split(":", 1)[1]
+    async with sessionmaker() as s:
+        plan = await plans.plan_for(s, settings, c.from_user.id)
     await c.answer("Смотрю, какие есть варианты…")
     status = await c.message.answer("🔎 Смотрю доступные качества…")
     await arq.enqueue_job("probe_video", _queue_name=DOWNLOAD_QUEUE, chat_id=c.message.chat.id, video_id=vid,
-                          status_message_id=status.message_id)
+                          status_message_id=status.message_id, max_quality=plan.max_quality)
 
 
 @router.callback_query(F.data.startswith("q:"))
 async def quality_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRedis):
     _, vid, quality = c.data.split(":", 2)
+    async with sessionmaker() as s:
+        rt = await runtime.load(s, settings)
+        plan = await plans.plan_for(s, settings, c.from_user.id, rt)
+    if not plans.quality_allowed(plan, quality):
+        await _deny_quality(Origin.from_cb(c), plan, rt, vid)
+        return
     raw = await arq.get(f"probe:{vid}")
     probe = json.loads(raw) if raw else {}
     size = probe.get("sizes", {}).get(quality, 0)
@@ -323,13 +376,22 @@ async def channel_view_cb(c: CallbackQuery, arq: ArqRedis):
 
 
 @router.callback_query(F.data.startswith("fc:"))
-async def follow_from_post_cb(c: CallbackQuery, sessionmaker):
+async def follow_from_post_cb(c: CallbackQuery, settings: Settings, sessionmaker):
     _, cid, pid = c.data.split(":")
     async with sessionmaker() as s:
         await repo.upsert_user(s, c.from_user)
         post = await s.get(Post, int(pid))
         title = (post.meta or {}).get("channel_title", cid) if post else cid
+        rt = await runtime.load(s, settings)
+        plan = await plans.plan_for(s, settings, c.from_user.id, rt)
+        if await plans.channel_slots(s, plan, c.from_user.id) == 0 and not await sr.is_following(s, c.from_user.id, cid):
+            await s.commit()
+            await c.answer()
+            await c.message.answer(texts.channels_full(plan, rt),
+                                   reply_markup=kb.upsell(rt) if plan.key == "free" else None)
+            return
         await sr.follow(s, c.from_user.id, cid, title)
+        await sr.get_digest_settings(s, c.from_user.id, settings.default_tz, settings.default_digest_hour)
         if post and post.user_id == c.from_user.id:
             post.meta = {**(post.meta or {}), "followed": True}
         await s.commit()
@@ -374,14 +436,20 @@ async def short_cb(c: CallbackQuery, sessionmaker):
 
 
 @router.callback_query(F.data.startswith("dp:"))
-async def sections_cb(c: CallbackQuery, sessionmaker):
+async def sections_cb(c: CallbackQuery, settings: Settings, sessionmaker):
     vid = c.data.split(":", 1)[1]
     meta, d = await _load_summary(sessionmaker, vid)
     if not d:
         await c.answer("Конспект устарел — пришлите ссылку ещё раз.", show_alert=True)
         return
+    async with sessionmaker() as s:
+        rt = await runtime.load(s, settings)
+        plan = await plans.plan_for(s, settings, c.from_user.id, rt)
+    note = ""
+    if plan.summaries is not None and vid != rt.demo_video_id:
+        note = "\n<i>Разбор считается как один конспект из лимита.</i>"
     await c.answer()
-    await c.message.answer(f"🔍 Какую часть «{html.escape(meta.title)}» разобрать подробно?",
+    await c.message.answer(f"🔍 Какую часть «{html.escape(meta.title)}» разобрать подробно?{note}",
                            reply_markup=kb.sections_picker(vid, d["sections"]))
 
 
@@ -390,16 +458,23 @@ async def deep_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRe
     _, vid, idx = c.data.split(":")
     async with sessionmaker() as s:
         await repo.upsert_user(s, c.from_user)
-        if err := await limits.check(s, settings, c.from_user.id, "summary"):
+        rt = await runtime.load(s, settings)
+        is_demo = bool(rt.demo_video_id) and vid == rt.demo_video_id
+        # разборы в примере для новичков лимит не тратят: человек ещё не сделал ни одного своего конспекта
+        if not is_demo and (d := await limits.reserve(s, settings, c.from_user.id, "summary")):
             await s.commit()
-            await c.answer(err, show_alert=True)
+            await _deny(Origin.from_cb(c), settings, rt, d)
             return
-        job = await repo.create_job(s, c.from_user.id, f"{vid}:{idx}", kind="deep_dive")
+        job = await repo.create_job(s, c.from_user.id, f"{vid}:{idx}", kind="demo_deep_dive" if is_demo else "deep_dive")
         await s.commit()
-    await c.answer("Разбираю…")
-    status = await c.message.answer("⏳ Подробный разбор в очереди…")
-    await arq.enqueue_job("deep_dive", job_id=job.id, user_id=c.from_user.id, chat_id=c.message.chat.id,
-                          video_id=vid, idx=int(idx), status_message_id=status.message_id)
+    try:
+        await c.answer("Разбираю…")
+        status = await c.message.answer("⏳ Подробный разбор в очереди…")
+        await arq.enqueue_job("deep_dive", job_id=job.id, user_id=c.from_user.id, chat_id=c.message.chat.id,
+                              video_id=vid, idx=int(idx), status_message_id=status.message_id)
+    except Exception:
+        await _drop_jobs(sessionmaker, [job])
+        raise
 
 
 @router.message(Command("stats"))
@@ -418,7 +493,7 @@ async def _open_summary(bot, chat_id: int, user, settings: Settings, sessionmake
         v = await s.get(Video, video_id)
         d = load_summary(v.summary if v else None)
         it = await library.by_video(s, user.id, video_id)
-        us = await repo.get_user_settings(s, user.id, settings.default_quality, settings.default_audio)
+        quality, audio = await _dl_defaults(s, settings, user.id)
     if not d:
         await bot.send_message(chat_id, f"Конспект «{html.escape(v.title if v else video_id)}» сделан в старом формате.",
                                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
@@ -428,7 +503,7 @@ async def _open_summary(bot, chat_id: int, user, settings: Settings, sessionmake
     note = " (авто-субтитры)" if v.is_generated else ""
     await send_article(bot, chat_id, render.summary_blocks(meta, d, note, await pick_thumbnail(video_id)),
                        render.summary_html(meta, d),
-                       reply_markup=kb.summary_actions(video_id, us.quality, us.audio, read=bool(it and it.read_at)))
+                       reply_markup=kb.summary_actions(video_id, quality, audio, read=bool(it and it.read_at)))
 
 
 async def _library_view(sessionmaker, user_id: int, unread_only: bool, page_no: int):
@@ -514,11 +589,11 @@ async def read_toggle_cb(c: CallbackQuery, settings: Settings, sessionmaker):
             await c.answer()
             return
         await library.set_read(s, c.from_user.id, vid, val == "1")
-        us = await repo.get_user_settings(s, c.from_user.id, settings.default_quality, settings.default_audio)
+        quality, audio = await _dl_defaults(s, settings, c.from_user.id)
         await s.commit()
     await c.answer("✅ Отмечено прочитанным" if val == "1" else "↩️ Снова в непрочитанных")
     try:
-        await c.message.edit_reply_markup(reply_markup=kb.summary_actions(vid, us.quality, us.audio, read=val == "1"))
+        await c.message.edit_reply_markup(reply_markup=kb.summary_actions(vid, quality, audio, read=val == "1"))
     except Exception:  # noqa: BLE001
         pass
 
@@ -534,7 +609,12 @@ async def on_text(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
         if ref:
             await _start_follow(m, arq, sessionmaker, m.from_user, m.chat.id, channel_url=ref)
             return
-        await m.answer("Не нашёл ссылку на YouTube. " + HELP)
+        async with sessionmaker() as s:
+            rt = await runtime.load(s, settings)
+            v = await s.get(Video, rt.demo_video_id) if rt.demo_video_id else None
+        demo = bool(v and load_summary(v.summary))
+        await m.answer(texts.NEED_LINK, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="👀 Показать пример", callback_data="demo")]]) if demo else None)
         return
     skipped_over_max = max(0, len(ids) - MAX_LINKS)
     ids = ids[:MAX_LINKS]
@@ -542,31 +622,36 @@ async def on_text(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
 
     async with sessionmaker() as s:
         await repo.upsert_user(s, user)
-        allowed = len(ids)
-        while allowed > 0 and await limits.check(s, settings, user.id, "summary", allowed):
-            allowed -= 1  # сколько ещё влезает в месячный лимит
-        if allowed == 0:
-            err = await limits.check(s, settings, user.id, "summary")
+        # берём столько, сколько помещается в лимит тарифа (под блокировкой — параллельные сообщения его не превысят)
+        allowed, d = await limits.reserve_up_to(s, settings, user.id, "summary", len(ids))
+        if d:
+            rt = await runtime.load(s, settings)
             await s.commit()
-            await m.answer(err)
+            await _deny(Origin.from_msg(m), settings, rt, d)
             return
         jobs = [await repo.create_job(s, user.id, vid) for vid in ids[:allowed]]
         await s.commit()
 
-    if len(ids) > 1 or skipped_over_max:
-        note = f"📥 Беру в работу {len(jobs)} видео — конспекты придут по мере готовности."
-        if allowed < len(ids):
-            note += f"\n⚠️ Ещё {len(ids) - allowed} не влезли в месячный лимит."
-        if skipped_over_max:
-            note += f"\n⚠️ За раз — не больше {MAX_LINKS} ссылок, остальные {skipped_over_max} пришлите отдельно."
-        await m.reply(note)
+    started = 0
+    try:
+        if len(ids) > 1 or skipped_over_max:
+            note = f"📥 Беру в работу {len(jobs)} видео — конспекты придут по мере готовности."
+            if allowed < len(ids):
+                note += f"\n⚠️ Ещё {len(ids) - allowed} не влезли в лимит тарифа — /premium."
+            if skipped_over_max:
+                note += f"\n⚠️ За раз — не больше {MAX_LINKS} ссылок, остальные {skipped_over_max} пришлите отдельно."
+            await m.answer(note)
 
-    for i, (job, vid) in enumerate(zip(jobs, ids)):
-        status = await m.reply(f"⏳ В очереди: https://youtu.be/{vid}" if len(jobs) > 1 else "⏳ В очереди…",
-                               disable_web_page_preview=True)
-        await arq.enqueue_job(
-            "process_youtube",
-            job_id=job.id, user_id=user.id, chat_id=m.chat.id,
-            video_id=vid, status_message_id=status.message_id,
-            reply_to=m.message_id,
-        )
+        for job, vid in zip(jobs, ids):
+            status = await m.answer(f"⏳ В очереди: https://youtu.be/{vid}" if len(jobs) > 1 else "⏳ В очереди…",
+                                    disable_web_page_preview=True)
+            await arq.enqueue_job(
+                "process_youtube",
+                job_id=job.id, user_id=user.id, chat_id=m.chat.id,
+                video_id=vid, status_message_id=status.message_id,
+                reply_to=m.message_id,
+            )
+            started += 1
+    except Exception:
+        await _drop_jobs(sessionmaker, jobs[started:])  # что не запустилось — не должно тратить лимит
+        raise

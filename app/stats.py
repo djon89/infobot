@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import case, func, select
 
-from app.db.models import Channel, DownloadLog, Job, User, UserChannel
+from app.db.models import Channel, DownloadLog, Job, Payment, Subscription, User, UserChannel, UserProfile
 from app.services.downloader import human_size
 
 
@@ -58,6 +58,8 @@ async def build_stats(s) -> str:
                               .where(Channel.last_error.is_not(None)))).scalar_one()
     lines.append(f"👥 Пользователей: {users}, активных за неделю: {active}")
     lines.append(f"📺 Каналов под наблюдением: {chans}" + (f" (с ошибкой ленты: {broken})" if broken else ""))
+    lines += await _money(s, now)
+    lines += await _sources(s)
 
     last_block = (await s.execute(select(func.max(DownloadLog.created_at)).where(DownloadLog.direct_blocked))).scalar_one()
     lines.append("")
@@ -70,3 +72,37 @@ async def build_stats(s) -> str:
     return "\n".join(lines)
 
 
+
+
+async def _money(s, now) -> list[str]:
+    premium = (await s.execute(select(func.count()).select_from(Subscription)
+                               .where(Subscription.expires_at > now))).scalar_one()
+    auto = (await s.execute(select(func.count()).select_from(Subscription)
+                            .where(Subscription.expires_at > now, Subscription.auto_renew))).scalar_one()
+    stars, pays = (await s.execute(
+        select(func.coalesce(func.sum(Payment.amount), 0), func.count())
+        .where(Payment.created_at >= now - timedelta(days=30), Payment.currency == "XTR", Payment.refunded.is_(False)))).one()
+    out = ["", f"⭐ Премиум сейчас: {premium}" + (f" (с автопродлением: {auto})" if premium else "")]
+    if pays:
+        out.append(f"💰 Оплат за 30 дн: {pays} на {int(stars)} ⭐")
+    return out
+
+
+async def _sources(s) -> list[str]:
+    """Воронка по источникам (метка из ссылки t.me/бот?start=метка): пришли → сделали конспект → оплатили."""
+    activated = (select(Job.user_id).where(Job.kind == "youtube_summary", Job.status == "done").distinct()).subquery()
+    paid = select(Payment.user_id).where(Payment.refunded.is_(False)).distinct().subquery()
+    src = func.coalesce(UserProfile.source, "—")
+    q = (select(src, func.count(UserProfile.user_id), func.count(activated.c.user_id), func.count(paid.c.user_id))
+         .outerjoin(activated, activated.c.user_id == UserProfile.user_id)
+         .outerjoin(paid, paid.c.user_id == UserProfile.user_id)
+         .group_by(src).order_by(func.count(UserProfile.user_id).desc()).limit(15))
+    rows = (await s.execute(q)).all()
+    if not rows:
+        return []
+    out = ["", "<b>Источники</b> (пришли → сделали конспект → оплатили)"]
+    for name, n, act, pd in rows:
+        label = "без метки" if name == "—" else name
+        out.append(f"• {label}: {n} → {act} → {pd}")
+    out.append("Ссылка с меткой: t.me/ИМЯ_БОТА?start=метка")
+    return out

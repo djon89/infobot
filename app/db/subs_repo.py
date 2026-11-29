@@ -21,6 +21,10 @@ async def follow(s: AsyncSession, user_id: int, channel_id: str, title: str, sou
     return True
 
 
+async def is_following(s: AsyncSession, user_id: int, channel_id: str) -> bool:
+    return await s.get(UserChannel, (user_id, channel_id)) is not None
+
+
 async def unfollow(s: AsyncSession, user_id: int, channel_id: str) -> None:
     await s.execute(delete(UserChannel).where(UserChannel.user_id == user_id, UserChannel.channel_id == channel_id))
 

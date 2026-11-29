@@ -6,11 +6,12 @@ from aiogram.types import BotCommand
 from arq import create_pool
 from arq.connections import RedisSettings
 
-from app import alerts
+from app import alerts, texts
 from app.config import get_settings
 from app.db.session import init_db, make_engine, make_sessionmaker
 from app.telegram_client import make_bot
 
+from . import admin, onboarding, premium
 from .announce import announce_update
 from .handlers import router
 from .middlewares import AccessMiddleware
@@ -29,18 +30,29 @@ async def main():
     dp = Dispatcher(settings=s, sessionmaker=sessionmaker, arq=arq)
     dp.message.middleware(AccessMiddleware(s))
     dp.callback_query.middleware(AccessMiddleware(s))
-    dp.include_router(router)
+    # порядок важен: основной router последним — в нём обработчик «любой текст»
+    dp.include_routers(admin.router, premium.router, onboarding.router, router)
     await bot.set_my_commands([BotCommand(command="digest", description="Что нового на каналах"),
                                BotCommand(command="library", description="Мои конспекты"),
                                BotCommand(command="channels", description="За кем я слежу"),
-                               BotCommand(command="import", description="Импорт подписок YouTube"),
+                               BotCommand(command="premium", description="Тариф и лимиты"),
                                BotCommand(command="settings", description="Настройки"),
-                               BotCommand(command="help", description="Что умеет бот")])
+                               BotCommand(command="help", description="Что умеет бот"),
+                               BotCommand(command="terms", description="Условия"),
+                               BotCommand(command="paysupport", description="Помощь с оплатой")])
+    try:  # экран, который человек видит до нажатия «Старт»: заполняем, если владелец не задал своё описание
+        if not (await bot.get_my_description()).description:
+            await bot.set_my_description(description=texts.BOT_DESCRIPTION)
+        if not (await bot.get_my_short_description()).short_description:
+            await bot.set_my_short_description(short_description=texts.BOT_SHORT_DESCRIPTION)
+    except Exception:  # noqa: BLE001
+        logging.exception("cannot set bot description")
     try:
         await announce_update(bot, sessionmaker, s.owner_ids)
     except Exception:  # noqa: BLE001 — объявление не должно мешать запуску
         logging.exception("update announcement failed")
-    await dp.start_polling(bot)
+    # при перезапуске даём начатым обработчикам (например, учёту оплаты) до 20 секунд, чтобы закончить
+    await dp.start_polling(bot, tasks_shutdown_timeout=20)
 
 
 if __name__ == "__main__":

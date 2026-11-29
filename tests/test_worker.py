@@ -9,6 +9,7 @@ from app.db.session import init_db, make_engine, make_sessionmaker
 from app.services.transcript.base import NoTranscript, Segment, Transcript
 from app.services.youtube import VideoMeta
 from app.worker import tasks
+from tests.helpers import FakeRouter
 
 
 class FakeLLM:
@@ -43,7 +44,7 @@ async def ctx(monkeypatch):
     transcripts.get = AsyncMock(return_value=Transcript(
         "dQw4w9WgXcQ", "en", True, [Segment(0, "hello"), Segment(61, "world"), Segment(700, "bye")], "fake"))
     yield {"bot": AsyncMock(), "sessionmaker": sm, "settings": Settings(bot_token="1:x"),
-           "llm": MagicMock(for_user=lambda uid: llm), "transcripts": transcripts, "_llm": llm}
+           "llm": FakeRouter(llm), "transcripts": transcripts, "_llm": llm}
     await engine.dispose()
 
 
@@ -98,7 +99,8 @@ async def test_rich_rejected_falls_back_to_html(ctx):
     from aiogram.exceptions import TelegramBadRequest
     ctx["bot"].send_rich_message.side_effect = TelegramBadRequest(method=MagicMock(), message="RICH_UNSUPPORTED")
     await tasks.process_youtube(ctx, job_id=1, user_id=1, chat_id=10, video_id="dQw4w9WgXcQ", status_message_id=5)
-    text = ctx["bot"].send_message.await_args.args[1]
+    sent = [c.args[1] for c in ctx["bot"].send_message.await_args_list]
+    text = next(t for t in sent if "Ключевые идеи" in t)
     assert "<b>💡 Ключевые идеи</b>" in text and "<blockquote expandable>" in text
     assert 'href="https://youtu.be/dQw4w9WgXcQ?t=75"' in text
 
@@ -147,4 +149,5 @@ async def test_cover_rejected_retries_without_it(ctx):
     ctx["bot"].send_rich_message.side_effect = fake_rich
     await tasks.process_youtube(ctx, job_id=1, user_id=1, chat_id=10, video_id="dQw4w9WgXcQ", status_message_id=5)
     assert calls[0][0] == "photo" and "photo" not in calls[1]
-    ctx["bot"].send_message.assert_not_awaited()  # до HTML-запасного дело не дошло
+    sent = [c.args[1] for c in ctx["bot"].send_message.await_args_list]
+    assert not any("Ключевые идеи" in t for t in sent)  # до HTML-запасного дело не дошло

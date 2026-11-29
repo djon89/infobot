@@ -1,0 +1,318 @@
+"""Панель владельца: всё, что нужно для запуска и поддержки, — прямо в боте, без сервера.
+
+/admin — готовность к запуску и текущие настройки        /set — изменить настройку
+/grant, /revoke — выдать или снять Премиум                /refund — вернуть звёзды
+/reply — ответить пользователю от имени бота              /as — посмотреть на бота глазами тарифа
+/demo — выбрать видео-пример для новичков                 /testapi — проверить модели
+"""
+import html
+import logging
+
+from aiogram import F, Router
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command, CommandObject
+from aiogram.types import CallbackQuery, InlineKeyboardButton as B, InlineKeyboardMarkup, Message
+from arq.connections import ArqRedis
+from sqlalchemy import func, select
+
+from app import billing, plans, runtime, texts
+from app.changelog import VERSION
+from app.config import Settings
+from app.db import repo
+from app.db.models import Subscription, User, Video, utcnow
+from app.services.summarizer import load_summary
+
+log = logging.getLogger(__name__)
+router = Router()
+
+
+def _is_owner(settings: Settings, user_id: int) -> bool:
+    return user_id in settings.owner_ids
+
+
+def _mark(ok: bool, warn: bool = False) -> str:
+    return "✅" if ok else ("⚠️" if warn else "❌")
+
+
+async def _resolve_user(s, token: str) -> User | None:
+    token = token.strip()
+    if token.lstrip("-").isdigit():
+        return await s.get(User, int(token))
+    name = token.lstrip("@").lower()
+    return (await s.execute(select(User).where(func.lower(User.username) == name))).scalar_one_or_none()
+
+
+async def admin_view(s, settings: Settings, owner_id: int):
+    rt = await runtime.load(s, settings)
+    users = (await s.execute(select(func.count()).select_from(User))).scalar_one()
+    premium = (await s.execute(select(func.count()).select_from(Subscription)
+                               .where(Subscription.expires_at > utcnow()))).scalar_one()
+    public = rt.access_mode == "public"
+    api_needed = settings.llm_provider_public == "anthropic"
+    api_ok = bool(settings.anthropic_api_key) or not api_needed
+    free_model = settings.anthropic_model_free or settings.anthropic_model
+    prem_model = settings.anthropic_model_premium or settings.anthropic_model
+    proxy_ok = bool((settings.webshare_proxy_username and settings.webshare_proxy_password) or settings.generic_proxy_url)
+    demo_ok = False
+    if rt.demo_video_id:
+        v = await s.get(Video, rt.demo_video_id)
+        demo_ok = bool(v and load_summary(v.summary))
+    sim = await plans.plan_key_for(s, settings, owner_id)
+
+    lines = [
+        f"🛠 <b>Панель владельца</b> · версия {VERSION}", "",
+        f"{'🔓' if public else '🔒'} Доступ: <b>{'открыт для всех' if public else 'только вы и список'}</b>",
+        f"👥 Пользователей: {users}, с Премиумом: {premium}", "",
+        "<b>Готовность к запуску</b>",
+        f"{_mark(api_ok)} Ключ API для конспектов другим людям" + ("" if api_ok else " — без него они получат только расшифровку"),
+        f"{_mark(proxy_ok, warn=True)} Прокси для расшифровок" + ("" if proxy_ok else " — YouTube может блокировать сервер"),
+        f"{_mark(bool(settings.telegram_api_url), warn=True)} Файлы до 2 ГБ" + ("" if settings.telegram_api_url else " — сейчас видео до 50 МБ"),
+        f"{_mark(demo_ok, warn=True)} Видео-пример для новичков" + ("" if demo_ok else " — задайте: /demo ссылка"),
+        f"{_mark(bool(rt.support_contact), warn=True)} Контакт поддержки" + (f": {html.escape(rt.support_contact)}" if rt.support_contact else " — /set support_contact @ваш_ник"),
+        "⭐ Оплата звёздами: настройка не нужна, но проверьте её тестовой покупкой — /as free, затем /premium", "",
+        "<b>Тарифы</b> (окно — " + texts.n_days(rt.window_days) + ")",
+        f"🆓 Бесплатный: {texts.n_summaries(rt.free_summaries)}, {texts.n_downloads(rt.free_downloads)} "
+        f"до {texts.quality_label(rt.free_quality)}, {texts.n_channels(rt.free_channels)}",
+        f"⭐ Премиум: {texts.n_summaries(rt.premium_summaries)}, {texts.n_downloads(rt.premium_downloads)}, "
+        f"{texts.n_channels(rt.premium_channels)} — {texts.price(rt)}",
+        f"🤖 Модели: бесплатный — <code>{free_model}</code>, Премиум — <code>{prem_model}</code>", "",
+        "<b>Команды</b>",
+        "/set — изменить лимиты и цену",
+        "/grant id [дней] · /revoke id — Премиум вручную",
+        "/refund id — вернуть звёзды · /reply id текст — ответить",
+        "/demo ссылка — видео-пример · /testapi — проверить модели",
+        "/as free | premium | me — посмотреть глазами тарифа",
+        "/stats — статистика и источники",
+    ]
+    if sim != "owner":
+        lines.insert(2, f"🎭 Сейчас вы видите бота как тариф «{sim}». Вернуться: /as me")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [B(text="🔒 Закрыть бота" if public else "🔓 Открыть для всех", callback_data="adm:access")],
+        [B(text="🧪 Проверить модели", callback_data="adm:test"),
+         B(text="🔄 Обновить", callback_data="adm:refresh")],
+    ])
+    return "\n".join(lines), kb
+
+
+@router.message(Command("admin"))
+async def admin_cmd(m: Message, settings: Settings, sessionmaker):
+    if not _is_owner(settings, m.from_user.id):
+        return
+    async with sessionmaker() as s:
+        await repo.upsert_user(s, m.from_user)
+        text, kb = await admin_view(s, settings, m.from_user.id)
+        await s.commit()
+    await m.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("adm:"))
+async def admin_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRedis):
+    if not _is_owner(settings, c.from_user.id):
+        await c.answer()
+        return
+    action = c.data.split(":", 1)[1]
+    if action == "test":
+        await c.answer("Проверяю…")
+        status = await c.message.answer("🧪 Проверяю модели…")
+        await arq.enqueue_job("self_test", chat_id=c.message.chat.id, status_message_id=status.message_id)
+        return
+    note = None
+    async with sessionmaker() as s:
+        if action == "access":
+            rt = await runtime.load(s, settings)
+            new = "allowlist" if rt.access_mode == "public" else "public"
+            await runtime.set_value(s, "access_mode", new)
+            note = "Бот открыт для всех" if new == "public" else "Бот закрыт (подписчики Премиума сохраняют доступ)"
+            if new == "public" and settings.llm_provider_public == "anthropic" and not settings.anthropic_api_key:
+                note = "Бот открыт, но ключа API нет: люди получат только расшифровку, без конспекта."
+        text, kb = await admin_view(s, settings, c.from_user.id)
+        await s.commit()
+    await c.answer(note, show_alert=bool(note and "ключа API нет" in note))
+    try:
+        await c.message.edit_text(text, reply_markup=kb)
+    except TelegramAPIError:
+        pass
+
+
+@router.message(Command("set"))
+async def set_cmd(m: Message, command: CommandObject, settings: Settings, sessionmaker):
+    if not _is_owner(settings, m.from_user.id):
+        return
+    args = (command.args or "").split(maxsplit=1)
+    async with sessionmaker() as s:
+        if len(args) < 2:
+            rt = await runtime.load(s, settings)
+            rows = [f"<code>{k}</code> = <b>{html.escape(str(getattr(rt, k)) or '—')}</b> — {o.title}"
+                    for k, o in runtime.OPTIONS.items()]
+            await m.answer("⚙️ <b>Настройки</b>\n\n" + "\n".join(rows) +
+                           "\n\nИзменить: <code>/set free_summaries 5</code>")
+            return
+        try:
+            value = await runtime.set_value(s, args[0], args[1])
+        except ValueError as e:
+            await m.answer(f"❌ {e}")
+            return
+        await s.commit()
+    await m.answer(f"✅ <code>{args[0]}</code> = <b>{html.escape(str(value)) or '—'}</b>")
+
+
+@router.message(Command("grant"))
+async def grant_cmd(m: Message, command: CommandObject, settings: Settings, sessionmaker):
+    if not _is_owner(settings, m.from_user.id):
+        return
+    args = (command.args or "").split()
+    if not args or (len(args) > 1 and not args[1].isdigit()):
+        await m.answer("Выдать Премиум: <code>/grant 123456789 30</code> (ID или @ник, затем дни; по умолчанию 30)")
+        return
+    days = min(int(args[1]), 3650) if len(args) > 1 else 30
+    async with sessionmaker() as s:
+        user = await _resolve_user(s, args[0])
+        if not user:
+            await m.answer("Не нашёл такого пользователя — он должен хотя бы раз написать боту.")
+            return
+        sub = await plans.grant(s, user.id, days)
+        until = texts.when(sub.expires_at, settings.default_tz)
+        await s.commit()
+    await m.answer(f"✅ Премиум для <code>{user.id}</code> до {until}.")
+    try:
+        await m.bot.send_message(user.id, f"🎁 Вам подключён Премиум до {until}. Подробности — /premium")
+    except TelegramAPIError:
+        pass
+
+
+async def _stop_renewal(bot, user_id: int, sub) -> bool | None:
+    """Отключить автопродление в Telegram. None — у пользователя нет звёздной подписки; False — Telegram отказал."""
+    if not sub or not sub.charge_id:
+        return None
+    try:
+        await bot.edit_user_star_subscription(user_id=user_id, telegram_payment_charge_id=sub.charge_id,
+                                              is_canceled=True)
+        return True
+    except TelegramAPIError as e:
+        log.warning("cannot stop renewal for %s: %s", user_id, e)
+        return False
+
+
+RENEWAL_WARNING = ("\n⚠️ Отключить автопродление в Telegram не получилось — со счёта пользователя звёзды могут "
+                   "списаться снова. Попросите его отключить подписку: Настройки → Мои звёзды.")
+
+
+@router.message(Command("revoke"))
+async def revoke_cmd(m: Message, command: CommandObject, settings: Settings, sessionmaker):
+    if not _is_owner(settings, m.from_user.id):
+        return
+    async with sessionmaker() as s:
+        user = await _resolve_user(s, command.args or "")
+        sub = await s.get(Subscription, user.id) if user else None
+        if not sub:
+            await m.answer("У этого пользователя нет Премиума. Формат: <code>/revoke 123456789</code>")
+            return
+        stopped = await _stop_renewal(m.bot, user.id, sub)  # иначе Telegram продолжит списывать звёзды
+        await plans.revoke(s, user.id)
+        await s.commit()
+    await m.answer(f"Премиум для <code>{user.id}</code> снят." + (RENEWAL_WARNING if stopped is False else ""))
+
+
+@router.message(Command("refund"))
+async def refund_cmd(m: Message, command: CommandObject, settings: Settings, sessionmaker):
+    """/refund <id> — вернуть последний платёж; /refund <id> <номер платежа> — конкретный (если его нет в журнале)."""
+    if not _is_owner(settings, m.from_user.id):
+        return
+    args = (command.args or "").split()
+    async with sessionmaker() as s:
+        user = await _resolve_user(s, args[0]) if args else None
+        pay = await billing.last_payment(s, user.id) if user else None
+        charge_id = args[1] if len(args) > 1 else (pay.charge_id if pay else None)
+        if not user or not charge_id:
+            await m.answer("Не нашёл платежей этого пользователя. Формат: <code>/refund 123456789</code>")
+            return
+        sub = await s.get(Subscription, user.id)
+        stopped = await _stop_renewal(m.bot, user.id, sub)  # сначала выключаем автопродление, чтобы не списалось снова
+        try:
+            await m.bot.refund_star_payment(user_id=user.id, telegram_payment_charge_id=charge_id)
+        except TelegramAPIError as e:
+            await m.answer(f"❌ Telegram не принял возврат: {html.escape(str(e))}" + (RENEWAL_WARNING if stopped is False else ""))
+            return
+        if pay and pay.charge_id == charge_id:
+            pay.refunded = True
+        await plans.revoke(s, user.id)
+        await s.commit()
+    amount = f"{pay.amount} ⭐" if pay and pay.charge_id == charge_id else "платёж"
+    await m.answer(f"↩️ Вернул {amount} пользователю <code>{user.id}</code>, Премиум снят."
+                   + (RENEWAL_WARNING if stopped is False else ""))
+    try:
+        await m.bot.send_message(user.id, "↩️ Оплата возвращена, Премиум отключён.")
+    except TelegramAPIError:
+        pass
+
+
+@router.message(Command("reply"))
+async def reply_cmd(m: Message, command: CommandObject, settings: Settings):
+    if not _is_owner(settings, m.from_user.id):
+        return
+    args = (command.args or "").split(maxsplit=1)
+    if len(args) < 2 or not args[0].isdigit():
+        await m.answer("Ответить пользователю: <code>/reply 123456789 текст</code>")
+        return
+    try:
+        await m.bot.send_message(int(args[0]), f"✉️ <b>Ответ поддержки</b>\n\n{html.escape(args[1])}")
+        await m.answer("Отправлено.")
+    except TelegramAPIError as e:
+        await m.answer(f"❌ Не доставлено: {html.escape(str(e))}")
+
+
+@router.message(Command("as"))
+async def as_cmd(m: Message, command: CommandObject, settings: Settings, sessionmaker):
+    if not _is_owner(settings, m.from_user.id):
+        return
+    arg = (command.args or "").strip().lower()
+    if arg not in ("free", "premium", "me"):
+        await m.answer("Посмотреть на бота глазами тарифа: <code>/as free</code>, <code>/as premium</code>. "
+                       "Вернуться к себе: <code>/as me</code>")
+        return
+    async with sessionmaker() as s:
+        await plans.simulate(s, m.from_user.id, None if arg == "me" else arg)
+        await s.commit()
+    await m.answer("Вы снова владелец без ограничений." if arg == "me" else
+                   f"🎭 Теперь бот работает для вас как для тарифа «{arg}»: лимиты, качество и модель — как у пользователей. "
+                   "Вернуться: /as me")
+
+
+@router.message(Command("demo"))
+async def demo_cmd(m: Message, command: CommandObject, settings: Settings, sessionmaker, arq: ArqRedis):
+    if not _is_owner(settings, m.from_user.id):
+        return
+    usage = "Выбрать видео-пример: <code>/demo https://youtu.be/…</code> · убрать: <code>/demo off</code>"
+    async with sessionmaker() as s:
+        if not (command.args or "").strip():  # просто /demo — показать, что выбрано, ничего не меняя
+            current = (await runtime.load(s, settings)).demo_video_id
+            await m.answer((f"Сейчас пример: https://youtu.be/{current}\n\n" if current else "Пример пока не выбран.\n\n") + usage,
+                           disable_web_page_preview=True)
+            return
+        try:
+            vid = await runtime.set_value(s, "demo_video_id", command.args)
+        except ValueError:
+            await m.answer(usage)
+            return
+        ready = False
+        if vid:
+            v = await s.get(Video, vid)
+            ready = bool(v and load_summary(v.summary))
+            job = None if ready else await repo.create_job(s, m.from_user.id, vid)
+        await s.commit()
+    if not vid:
+        await m.answer("Видео-пример убран: новичкам кнопка «Показать пример» не показывается.")
+    elif ready:
+        await m.answer("✅ Видео-пример выбран. Новички увидят его по кнопке «Показать пример».")
+    else:
+        status = await m.answer("✅ Видео-пример выбран. Делаю для него конспект — после этого пример заработает.")
+        await arq.enqueue_job("process_youtube", job_id=job.id, user_id=m.from_user.id, chat_id=m.chat.id,
+                              video_id=vid, status_message_id=status.message_id)
+
+
+@router.message(Command("testapi"))
+async def testapi_cmd(m: Message, settings: Settings, arq: ArqRedis):
+    if not _is_owner(settings, m.from_user.id):
+        return
+    status = await m.answer("🧪 Проверяю модели…")
+    await arq.enqueue_job("self_test", chat_id=m.chat.id, status_message_id=status.message_id)

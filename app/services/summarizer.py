@@ -11,11 +11,14 @@ from app.services.youtube import VideoMeta
 
 SCHEMA_VERSION = 4
 
+# секунда видео или null (anyOf — самая переносимая запись «число или пусто» для строгих JSON-схем)
+_SEC = {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+
 _POINT = {
     "type": "object",
     "properties": {
         "text": {"type": "string"},
-        "t": {"type": ["integer", "null"], "description": "секунда видео, где это сказано; null, если неясно"},
+        "t": _SEC,
     },
     "required": ["text", "t"],
     "additionalProperties": False,
@@ -48,7 +51,7 @@ SUMMARY_SCHEMA = {
                     "essence": {"type": "string"},
                     "details": {"type": "string"},
                     "evidence": {"type": "array", "items": _POINT},
-                    "t": {"type": ["integer", "null"]},
+                    "t": _SEC,
                 },
                 "required": ["title", "essence", "details", "evidence", "t"],
                 "additionalProperties": False,
@@ -218,7 +221,7 @@ DEEP_SCHEMA = {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string"},
-                    "t": {"type": ["integer", "null"]},
+                    "t": _SEC,
                     "paragraphs": {"type": "array", "items": {"type": "string"}},
                     "points": {"type": "array", "items": {"type": "string"}},
                 },

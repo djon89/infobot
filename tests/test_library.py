@@ -87,12 +87,12 @@ async def test_open_from_library_sends_cached_summary(env):
 
 
 async def test_multiple_links_partial_quota(env):
-    st = Settings(bot_token="1:x", owner_ids=[], monthly_summaries=2)
+    st = Settings(bot_token="1:x", owner_ids=[], free_summaries=2)
     m = MagicMock(text=" ".join(f"https://youtu.be/{c * 11}" for c in "abcd"), caption=None)
     m.from_user = MagicMock(id=1, username="u", first_name="U", language_code="ru")
     m.chat.id, m.message_id = 10, 5
-    m.reply = AsyncMock(return_value=MagicMock(message_id=7))
+    m.answer = AsyncMock(return_value=MagicMock(message_id=7))
     arq = AsyncMock()
     await handlers.on_text(m, st, env["sessionmaker"], arq)
     assert arq.enqueue_job.await_count == 2
-    assert "Беру в работу 2 видео" in m.reply.await_args_list[0].args[0] and "Ещё 2 не влезли" in m.reply.await_args_list[0].args[0]
+    assert "Беру в работу 2 видео" in m.answer.await_args_list[0].args[0] and "Ещё 2 не влезли" in m.answer.await_args_list[0].args[0]

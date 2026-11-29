@@ -176,3 +176,49 @@ class LibraryItem(Base):
     video_id: Mapped[str] = mapped_column(String(16), ForeignKey("videos.id"), index=True)
     added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class Subscription(Base):
+    """Платный тариф пользователя. Действует, пока expires_at в будущем."""
+    __tablename__ = "subscriptions"
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), primary_key=True)
+    plan: Mapped[str] = mapped_column(String(16), default="premium")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    source: Mapped[str] = mapped_column(String(16))  # stars | grant
+    charge_id: Mapped[str | None] = mapped_column(Text)  # платёж звёздной подписки — для отмены автопродления
+    auto_renew: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Payment(Base):
+    """Журнал платежей. charge_id уникален — повторная доставка события не продлит подписку дважды."""
+    __tablename__ = "payments"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    currency: Mapped[str] = mapped_column(String(8))
+    amount: Mapped[int] = mapped_column(Integer)
+    payload: Mapped[str] = mapped_column(String(128))
+    charge_id: Mapped[str] = mapped_column(String(255), unique=True)
+    is_recurring: Mapped[bool] = mapped_column(Boolean, default=False)
+    refunded: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class UsageWindow(Base):
+    """Окно лимитов пользователя: открывается первым запросом, длится N дней.
+    notify — пользователь исчерпал лимит, по окончании окна бот напишет, что лимиты обновились."""
+    __tablename__ = "usage_windows"
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    notify: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class UserProfile(Base):
+    """Онбординг и источник, откуда пришёл пользователь (параметр ссылки t.me/бот?start=источник)."""
+    __tablename__ = "user_profiles"
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), primary_key=True)
+    source: Mapped[str | None] = mapped_column(String(64), index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    first_summary_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    tips: Mapped[list] = mapped_column(JSON, default=list)  # какие подсказки уже отправлены

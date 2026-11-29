@@ -8,16 +8,17 @@ import shutil
 import time
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import BufferedInputFile, FSInputFile
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.types import BufferedInputFile, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, ReplyParameters
 from sqlalchemy import delete
 
 from app.bot import keyboards as kb
 from app.db import repo
-from app.db.models import DownloadLog, SectionDeepDive, Video, VideoFile
+from app.db.models import DownloadLog, SectionDeepDive, UserProfile, Video, VideoFile, utcnow
 from app.services.downloader import QUALITY_LABELS, DownloadError, human_size
 from app.services.llm.base import LLMError
-from app import byo_prompt, library, render
+from app.services.llm.factory import RANK_OWNER
+from app import byo_prompt, library, limits, plans, render, texts
 from app.services.summarizer import deep_dive as llm_deep_dive
 from app.services.summarizer import load_summary, summarize
 from app.services.transcript.base import TranscriptError
@@ -39,24 +40,71 @@ async def _download_kb(ctx, user_id: int, video_id: str, summary: bool = False):
     s = ctx["settings"]
     async with ctx["sessionmaker"]() as db:
         us = await repo.get_user_settings(db, user_id, s.default_quality, s.default_audio)
+        plan = await plans.plan_for(db, s, user_id)
+        quality = plans.cap_quality(plan, us.quality)  # на кнопке — то качество, которое реально скачается
         if summary:
             it = await library.by_video(db, user_id, video_id)
-            return kb.summary_actions(video_id, us.quality, us.audio, read=bool(it and it.read_at))
-    return kb.video_actions(video_id, us.quality, us.audio)
+            return kb.summary_actions(video_id, quality, us.audio, read=bool(it and it.read_at))
+    return kb.video_actions(video_id, quality, us.audio)
+
+
+async def _plan_key(ctx, user_id: int) -> str:
+    async with ctx["sessionmaker"]() as db:
+        return await plans.plan_key_for(db, ctx["settings"], user_id)
+
+
+async def _first_summary_tip(ctx, user_id: int, chat_id: int, video_id: str):
+    """После самого первого конспекта — одна подсказка: что дальше и сколько бесплатного осталось."""
+    try:
+        settings = ctx["settings"]
+        async with ctx["sessionmaker"]() as db:
+            prof = await db.get(UserProfile, user_id)
+            if prof is None:
+                prof = UserProfile(user_id=user_id, tips=[])
+                db.add(prof)
+            if prof.first_summary_at:
+                return
+            prof.first_summary_at = utcnow()
+            prof.tips = [*(prof.tips or []), "first_summary"]
+            u = await limits.usage(db, settings, user_id)
+            await db.commit()
+        await ctx["bot"].send_message(
+            chat_id, texts.first_summary_tip(u, settings.default_tz),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="➕ Следить за этим каналом", callback_data=f"fv:{video_id}")]]))
+    except TelegramAPIError:
+        pass
+    except Exception:  # noqa: BLE001 — подсказка не должна ломать выдачу конспекта
+        log.exception("first summary tip failed")
+
+
+async def _cancelled(ctx, job_id: int, chat_id: int, status_message_id: int):
+    """Воркер останавливают посреди задачи (обновление бота, таймаут): задача не должна ни висеть
+    «в очереди», ни тратить лимит, а человек должен понять, что делать."""
+    try:
+        async with ctx["sessionmaker"]() as db:
+            await repo.finish_job(db, job_id, False, None, "прервано перезапуском")
+            await db.commit()
+        await _status(ctx["bot"], chat_id, status_message_id,
+                      "⚠️ Бот обновлялся и не успел закончить. Пришлите ссылку ещё раз — лимит не потрачен.")
+    except Exception:  # noqa: BLE001
+        log.exception("could not mark cancelled job %s", job_id)
 
 
 async def _send_transcript(bot: Bot, chat_id: int, title: str, data: bytes, filename: str, reply_to: int | None):
     """Файл расшифровки + инструкция и промпт для своей нейросети (свёрнутая цитата, копируется нажатием)."""
     caption = byo_prompt.caption_html(title)
     doc = BufferedInputFile(data, filename=filename)
+    # если человек удалил своё сообщение со ссылкой — отправляем без «ответа на»
+    reply = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True) if reply_to else None
     if byo_prompt.fits_caption(caption):
         try:
-            await bot.send_document(chat_id, doc, caption=caption, reply_to_message_id=reply_to)
+            await bot.send_document(chat_id, doc, caption=caption, reply_parameters=reply)
             return
         except TelegramBadRequest as e:
             log.warning("transcript caption rejected (%s)", e)
             doc = BufferedInputFile(data, filename=filename)
-    await bot.send_document(chat_id, doc, caption="📄 Расшифровка", reply_to_message_id=reply_to)
+    await bot.send_document(chat_id, doc, caption="📄 Расшифровка", reply_parameters=reply)
     try:
         await bot.send_message(chat_id, caption, disable_web_page_preview=True)
     except TelegramBadRequest:
@@ -97,20 +145,30 @@ async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video
                                safe_filename(meta.title, "расшифровка.txt"), reply_to)
 
         # 2. Конспект (из кэша или от модели)
-        await _status(bot, chat_id, status_message_id, "✍️ Пишу конспект… (1–3 минуты)")
+        await _status(bot, chat_id, status_message_id, texts.WRITING_SUMMARY)
+        plan_key = await _plan_key(ctx, user_id)
+        need_rank = ctx["llm"].rank_for(plan_key)
         async with sm() as db:
             video = await db.get(Video, video_id)
             summary = load_summary(video.summary if video else None)
-        if summary is None:
-            llm = ctx["llm"].for_user(user_id)
-            llm_name = llm.name
-            summary = await summarize(llm, meta, transcript)
-            async with sm() as db:
-                video = await db.get(Video, video_id)
-                video.summary = json.dumps(summary, ensure_ascii=False)
-                # разборы частей относились к старому оглавлению — сбрасываем
-                await db.execute(delete(SectionDeepDive).where(SectionDeepDive.video_id == video_id))
-                await db.commit()
+        # готовый конспект отдаём всем; пересоздаём, только если его делала модель слабее, чем положена тарифу
+        if summary is None or summary.get("rank", RANK_OWNER) < need_rank:
+            try:
+                llm = ctx["llm"].for_plan(plan_key)
+                llm_name = llm.name
+                fresh = await summarize(llm, meta, transcript)
+            except LLMError:
+                if summary is None:
+                    raise
+                log.warning("summary upgrade for %s failed, serving the cached one", video_id)
+            else:
+                summary = {**fresh, "rank": need_rank, "model": llm.name}
+                async with sm() as db:
+                    video = await db.get(Video, video_id)
+                    video.summary = json.dumps(summary, ensure_ascii=False)
+                    # разборы частей относились к старому оглавлению — сбрасываем
+                    await db.execute(delete(SectionDeepDive).where(SectionDeepDive.video_id == video_id))
+                    await db.commit()
 
         await bot.send_document(
             chat_id,
@@ -133,8 +191,12 @@ async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video
         async with sm() as db:
             await repo.finish_job(db, job_id, True, llm_name)
             await db.commit()
+        await _first_summary_tip(ctx, user_id, chat_id, video_id)
+    except asyncio.CancelledError:
+        await asyncio.shield(_cancelled(ctx, job_id, chat_id, status_message_id))
+        raise
     except TranscriptError as e:
-        await fail(str(e), repr(e))
+        await fail(f"{e}\nВ лимит эта попытка не засчитана — пришлите другую ссылку.", repr(e))
     except LLMError as e:
         await fail(f"Расшифровку отправил, а конспект не получился: {e}", repr(e))
     except Exception as e:  # noqa: BLE001
@@ -151,7 +213,8 @@ async def _log_download(ctx, **kw):
         log.exception("download log failed")
 
 
-async def probe_video(ctx, *, chat_id: int, video_id: str, status_message_id: int):
+async def probe_video(ctx, *, chat_id: int, video_id: str, status_message_id: int,
+                      max_quality: str | None = None):
     bot: Bot = ctx["bot"]
     try:
         p = await ctx["downloader"].probe(video_id)
@@ -164,7 +227,7 @@ async def probe_video(ctx, *, chat_id: int, video_id: str, status_message_id: in
         return
     await ctx["redis"].set(f"probe:{video_id}", json.dumps(dataclasses.asdict(p)), ex=3600)
     await _status(bot, chat_id, status_message_id, f"🎚 <b>{_esc(p.title)}</b>\nВыберите качество:",
-                  reply_markup=kb.quality_picker(video_id, p.sizes, ctx["settings"].max_upload_bytes))
+                  reply_markup=kb.quality_picker(video_id, p.sizes, ctx["settings"].max_upload_bytes, max_quality))
 
 
 async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_id: str,
@@ -240,6 +303,9 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
         await finish(True)
         await _log_download(ctx, user_id=user_id, video_id=video_id, quality=quality, bytes=f.size,
                             via_proxy=f.via_proxy, direct_blocked=f.direct_blocked)
+    except asyncio.CancelledError:
+        await asyncio.shield(_cancelled(ctx, job_id, chat_id, status_message_id))
+        raise
     except DownloadError as e:
         await _status(bot, chat_id, status_message_id, f"❌ {e}")
         await finish(False, repr(e))
@@ -276,16 +342,28 @@ async def deep_dive(ctx, *, job_id: int, user_id: int, chat_id: int, video_id: s
     sec = summary["sections"][idx]
     provider = None
     try:
-        if cached:
+        plan_key = await _plan_key(ctx, user_id)
+        need_rank = ctx["llm"].rank_for(plan_key)
+        if cached and cached.data.get("rank", RANK_OWNER) >= need_rank:
             deep = cached.data
         else:
             await _status(bot, chat_id, status_message_id, f"🔍 Разбираю подробно: «{_esc(sec['title'])}»…")
-            llm = ctx["llm"].for_user(user_id)
-            provider = llm.name
-            deep = await llm_deep_dive(llm, meta, summary, idx, transcript)
-            async with sm() as db:
-                db.add(SectionDeepDive(video_id=video_id, idx=idx, data=deep))
-                await db.commit()
+            try:
+                llm = ctx["llm"].for_plan(plan_key)
+                provider = llm.name
+                deep = {**await llm_deep_dive(llm, meta, summary, idx, transcript), "rank": need_rank}
+            except LLMError:
+                if not cached:
+                    raise
+                deep = cached.data  # не вышло сделать лучше — отдаём то, что есть
+            else:
+                async with sm() as db:
+                    row = await db.get(SectionDeepDive, (video_id, idx))
+                    if row:
+                        row.data = deep
+                    else:
+                        db.add(SectionDeepDive(video_id=video_id, idx=idx, data=deep))
+                    await db.commit()
         await send_article(bot, chat_id, render.deep_blocks(meta, summary, sec, idx, deep),
                            render.deep_html(meta, sec, idx, deep),
                            reply_markup=kb.sections_picker(video_id, summary["sections"]))
@@ -294,6 +372,9 @@ async def deep_dive(ctx, *, job_id: int, user_id: int, chat_id: int, video_id: s
         except TelegramBadRequest:
             pass
         await finish(True, provider=provider)
+    except asyncio.CancelledError:
+        await asyncio.shield(_cancelled(ctx, job_id, chat_id, status_message_id))
+        raise
     except LLMError as e:
         await _status(bot, chat_id, status_message_id, f"❌ Не получилось разобрать часть: {e}")
         await finish(False, repr(e), provider)
@@ -301,6 +382,42 @@ async def deep_dive(ctx, *, job_id: int, user_id: int, chat_id: int, video_id: s
         log.exception("deep dive %s/%s failed", video_id, idx)
         await _status(bot, chat_id, status_message_id, "❌ Не получилось разобрать часть.")
         await finish(False, repr(e), provider)
+
+
+SELF_TEST_SCHEMA = {
+    "type": "object",
+    "properties": {"ok": {"type": "boolean"}, "word": {"type": "string"}},
+    "required": ["ok", "word"],
+    "additionalProperties": False,
+}
+
+
+async def self_test(ctx, *, chat_id: int, status_message_id: int):
+    """Проверка моделей по кнопке в /admin: тот же способ запроса, каким делаются конспекты."""
+    router = ctx["llm"]
+    lines = ["🧪 <b>Проверка моделей</b>", ""]
+    seen = {}
+    for key, title in (("owner", "Ваши конспекты"), ("free", "Бесплатный тариф"), ("premium", "Премиум")):
+        started = time.monotonic()
+        try:
+            llm = router.for_plan(key)
+            if llm.name in seen:
+                lines.append(f"{seen[llm.name]} {title}: <code>{_esc(llm.name)}</code> — та же модель")
+                continue
+            out = await asyncio.wait_for(
+                llm.complete_json("Отвечай строго по схеме.", "Верни ok=true и word=\"работает\".", SELF_TEST_SCHEMA), 120)
+            mark = "✅" if out.get("ok") is True else "⚠️"
+            seen[llm.name] = mark
+            lines.append(f"{mark} {title}: <code>{_esc(llm.name)}</code> — {time.monotonic() - started:.1f} с")
+        except asyncio.TimeoutError:
+            lines.append(f"❌ {title}: не ответила за 2 минуты")
+        except LLMError as e:
+            lines.append(f"❌ {title}: {_esc(str(e))}")
+        except Exception as e:  # noqa: BLE001
+            log.exception("self test %s failed", key)
+            lines.append(f"❌ {title}: {_esc(repr(e)[:200])}")
+    lines += ["", "Если всё ✅ — конспекты для пользователей будут работать."]
+    await _status(ctx["bot"], chat_id, status_message_id, "\n".join(lines))
 
 
 def _esc(t: str) -> str:

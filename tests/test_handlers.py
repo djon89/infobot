@@ -95,7 +95,7 @@ async def test_short_and_sections_and_stats(env):
     assert len(blocks[3].items) == 3 and blocks[3].items[0].blocks[0].text[0].text == "Сердце"
 
     c = cb("dp:dQw4w9WgXcQ")
-    await handlers.sections_cb(c, env["sessionmaker"])
+    await handlers.sections_cb(c, env["settings"], env["sessionmaker"])
     kbd = c.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
     assert [r[0].callback_data for r in kbd] == ["dd:dQw4w9WgXcQ:0", "dd:dQw4w9WgXcQ:1"]
 

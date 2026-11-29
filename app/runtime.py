@@ -1,0 +1,118 @@
+"""Настройки, которые владелец меняет прямо в боте (/admin, /set) — без сервера и перезапуска.
+
+Хранятся в таблице bot_meta с префиксом «cfg:». Если значение не задано — берётся из .env (Settings).
+Читаются из базы при каждом обращении: бот и воркеры — разные процессы, а запрос копеечный.
+"""
+import re
+from dataclasses import dataclass
+
+from sqlalchemy import select
+
+from app.config import Settings
+from app.db.models import BotMeta
+
+PREFIX = "cfg:"
+QUALITY_CAPS = ("360", "480", "720", "1080", "best")
+
+
+@dataclass(frozen=True)
+class Opt:
+    kind: str            # int | choice | video | text
+    title: str
+    lo: int = 0
+    hi: int = 100000
+    choices: tuple = ()
+
+
+OPTIONS: dict[str, Opt] = {
+    "access_mode": Opt("choice", "Кто может пользоваться ботом", choices=("public", "allowlist")),
+    "window_days": Opt("int", "Длина окна лимитов, дней", 1, 30),
+    "free_summaries": Opt("int", "Бесплатно: конспектов за окно", 0, 1000),
+    "free_downloads": Opt("int", "Бесплатно: скачиваний за окно", 0, 1000),
+    "free_quality": Opt("choice", "Бесплатно: максимум качества", choices=QUALITY_CAPS),
+    "free_channels": Opt("int", "Бесплатно: каналов", 0, 5000),
+    "premium_summaries": Opt("int", "Премиум: конспектов за окно", 1, 10000),
+    "premium_downloads": Opt("int", "Премиум: скачиваний за окно", 1, 10000),
+    "premium_channels": Opt("int", "Премиум: каналов", 1, 5000),
+    "price_stars": Opt("int", "Цена Премиума, звёзд за 30 дней", 1, 10000),
+    "price_rub": Opt("int", "Цена в рублях (только для показа)", 1, 1000000),
+    "demo_video_id": Opt("video", "Демо-видео для новых пользователей"),
+    "support_contact": Opt("text", "Контакт поддержки (@username)"),
+    "stars_help": Opt("text", "Подсказка «как купить звёзды» в /premium", hi=400),
+}
+
+
+class Runtime:
+    """Снимок действующих настроек: rt.free_summaries, rt.access_mode, …"""
+
+    def __init__(self, values: dict):
+        self._v = values
+
+    def __getattr__(self, name: str):
+        try:
+            return self._v[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def as_dict(self) -> dict:
+        return dict(self._v)
+
+
+def _default(settings: Settings, key: str):
+    if key == "demo_video_id":
+        return ""
+    v = getattr(settings, key, None)
+    return "" if v is None else v
+
+
+def parse(key: str, raw: str):
+    """Проверить и привести значение. ValueError с понятным текстом — если нельзя."""
+    if key not in OPTIONS:
+        raise ValueError(f"Нет такой настройки: {key}")
+    opt, raw = OPTIONS[key], (raw or "").strip()
+    if opt.kind == "int":
+        if not re.fullmatch(r"\d{1,7}", raw):
+            raise ValueError("Нужно целое число.")
+        v = int(raw)
+        if not opt.lo <= v <= opt.hi:
+            raise ValueError(f"Допустимо от {opt.lo} до {opt.hi}.")
+        return v
+    if opt.kind == "choice":
+        if raw not in opt.choices:
+            raise ValueError("Допустимые значения: " + ", ".join(opt.choices))
+        return raw
+    if opt.kind == "video":
+        if raw in ("", "-", "off"):
+            return ""
+        from app.services.youtube import extract_video_ids
+        ids = extract_video_ids(raw) or ([raw] if re.fullmatch(r"[A-Za-z0-9_-]{11}", raw) else [])
+        if not ids:
+            raise ValueError("Пришлите ссылку на YouTube-видео.")
+        return ids[0]
+    return "" if raw in ("-", "off") else raw[:opt.hi if opt.hi < 100000 else 64]
+
+
+async def load(s, settings: Settings) -> Runtime:
+    rows = (await s.execute(select(BotMeta).where(BotMeta.key.like(PREFIX + "%")))).scalars()
+    stored = {r.key[len(PREFIX):]: r.value for r in rows}
+    values = {}
+    for key in OPTIONS:
+        if key in stored:
+            try:
+                values[key] = parse(key, stored[key])
+                continue
+            except ValueError:
+                pass  # испорченное значение — берём по умолчанию
+        values[key] = _default(settings, key)
+    return Runtime(values)
+
+
+async def set_value(s, key: str, raw: str):
+    value = parse(key, raw)
+    row = await s.get(BotMeta, PREFIX + key)
+    if row:
+        row.value = str(value)
+    else:
+        s.add(BotMeta(key=PREFIX + key, value=str(value)))
+    await s.flush()
+    return value

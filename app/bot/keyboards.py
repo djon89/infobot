@@ -21,14 +21,25 @@ def video_actions(video_id: str, quality: str, audio: str) -> InlineKeyboardMark
     ])
 
 
-def quality_picker(video_id: str, sizes: dict[str, int], limit: int) -> InlineKeyboardMarkup:
+def upsell(rt) -> InlineKeyboardMarkup:
+    """Кнопка «Премиум» под сообщениями о лимитах."""
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        B(text=f"⭐ Премиум — {rt.price_stars} ⭐/мес", callback_data="prem")]])
+
+
+def quality_picker(video_id: str, sizes: dict[str, int], limit: int,
+                   max_quality: str | None = None) -> InlineKeyboardMarkup:
+    """max_quality — потолок тарифа: качества выше показываются с замком (нажатие объяснит про Премиум)."""
+    order = ["360", "480", "720", "1080", "best"]
     rows, row = [], []
     for q in ("360", "480", "720", "1080", "best", "audio"):
         if q not in sizes:
             continue
         size = sizes[q]
         text = QUALITY_LABELS[q] + (f" · ~{human_size(size)}" if size else "")
-        if size > limit:
+        if max_quality in order and q in order and order.index(q) > order.index(max_quality):
+            text = "🔒 " + QUALITY_LABELS[q]
+        elif size > limit:
             text = "🚫 " + text
         row.append(B(text=text, callback_data=f"q:{video_id}:{q}"))
         if len(row) == 2:

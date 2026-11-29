@@ -14,8 +14,9 @@ from app.services.transcript.yta import YTATranscriptProvider
 from app.telegram_client import make_bot
 
 from .maintenance import send_backup
-from .subs_tasks import browse_channel, follow_channel, import_youtube, make_digest, poll_feeds, send_due_digests, sync_youtube_subs
-from .tasks import deep_dive, download_video, probe_video, process_youtube
+from .subs_tasks import (browse_channel, follow_channel, import_youtube, make_digest, notify_limit_resets,
+                         poll_feeds, send_due_digests, sync_youtube_subs)
+from .tasks import deep_dive, download_video, probe_video, process_youtube, self_test
 
 settings = get_settings()
 
@@ -53,10 +54,11 @@ async def shutdown(ctx):
 class WorkerSettings:
     """Основной воркер: конспекты, разборы, каналы, сводки."""
     functions = [process_youtube, func(follow_channel, timeout=180), func(browse_channel, timeout=180), func(make_digest, timeout=600),
-                 func(import_youtube, timeout=2400), func(deep_dive, timeout=900)]
+                 func(import_youtube, timeout=2400), func(deep_dive, timeout=900), func(self_test, timeout=420)]
     cron_jobs = [
         cron(poll_feeds, minute={5, 20, 35, 50}, timeout=900),  # каналы — порциями, каждый ~раз в час
         cron(send_due_digests, minute={0}, timeout=1800),       # ежедневные сводки в выбранный час
+        cron(notify_limit_resets, minute=set(range(2, 60, 5)), timeout=280),  # «лимиты обновились»
         cron(sync_youtube_subs, hour={4}, minute={20}, timeout=1800),
         cron(send_backup, weekday={0}, hour={5}, minute={40}, timeout=600),  # копия базы владельцу
     ]
