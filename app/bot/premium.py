@@ -129,7 +129,7 @@ async def subscription_changed(ev: BotSubscriptionUpdated, bot: Bot, settings: S
 async def _may_buy(s, settings: Settings, rt, user_id: int) -> bool:
     """В закрытом режиме новые покупки не принимаем (человек заплатит и не сможет пользоваться);
     те, у кого подписка уже есть, продлевать могут."""
-    if rt.access_mode != "allowlist" or user_id in settings.owner_ids or user_id in settings.allowlist_ids:
+    if rt.access_mode != "allowlist" or await runtime.is_allowed(s, settings, user_id):
         return True
     return await s.get(Subscription, user_id) is not None
 

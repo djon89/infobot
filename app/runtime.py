@@ -12,6 +12,7 @@ from app.config import Settings
 from app.db.models import BotMeta
 
 PREFIX = "cfg:"
+ALLOW_PREFIX = "allow:"  # кого пускать в закрытый бот, кроме ALLOWLIST_IDS из .env — владелец добавляет командой /allow
 QUALITY_CAPS = ("360", "480", "720", "1080", "best")
 
 
@@ -116,3 +117,35 @@ async def set_value(s, key: str, raw: str):
         s.add(BotMeta(key=PREFIX + key, value=str(value)))
     await s.flush()
     return value
+
+
+# ---------- кто может пользоваться ботом в закрытом режиме ----------
+
+async def allowed_ids(s) -> set[int]:
+    rows = (await s.execute(select(BotMeta.key).where(BotMeta.key.like(ALLOW_PREFIX + "%")))).scalars()
+    return {int(k[len(ALLOW_PREFIX):]) for k in rows if k[len(ALLOW_PREFIX):].isdigit()}
+
+
+async def is_allowed(s, settings: Settings, user_id: int) -> bool:
+    """Владелец, ALLOWLIST_IDS из .env или добавлен командой /allow."""
+    if user_id in settings.owner_ids or user_id in settings.allowlist_ids:
+        return True
+    return await s.get(BotMeta, f"{ALLOW_PREFIX}{user_id}") is not None
+
+
+async def allow(s, user_id: int, note: str = "") -> bool:
+    """True — добавлен; False — уже был в списке."""
+    if await s.get(BotMeta, f"{ALLOW_PREFIX}{user_id}"):
+        return False
+    s.add(BotMeta(key=f"{ALLOW_PREFIX}{user_id}", value=note[:200]))
+    await s.flush()
+    return True
+
+
+async def disallow(s, user_id: int) -> bool:
+    row = await s.get(BotMeta, f"{ALLOW_PREFIX}{user_id}")
+    if not row:
+        return False
+    await s.delete(row)
+    await s.flush()
+    return True

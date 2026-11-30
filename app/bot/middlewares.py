@@ -17,7 +17,7 @@ def _about_payment(event) -> bool:
 
 
 class AccessMiddleware(BaseMiddleware):
-    """Закрытый режим: бот отвечает только владельцам и списку ALLOWLIST_IDS.
+    """Закрытый режим: бот отвечает только владельцам, списку ALLOWLIST_IDS и тем, кого владелец добавил /allow.
     Режим переключается в /admin (хранится в базе), поэтому читается на каждое сообщение.
 
     Деньги важнее режима: сообщение об оплате проходит всегда (звёзды уже списаны — Премиум нужно выдать),
@@ -36,15 +36,18 @@ class AccessMiddleware(BaseMiddleware):
         if isinstance(event, Message) and (event.successful_payment or event.refunded_payment):
             return await handler(event, data)
         mode = self.s.access_mode
+        allowed = u.id in self.s.allowlist_ids
         sessionmaker = data.get("sessionmaker")
         sub = active = None
         if sessionmaker is not None:
             async with sessionmaker() as s:
                 mode = (await runtime.load(s, self.s)).access_mode
-                if mode == "allowlist" and u.id not in self.s.allowlist_ids:
-                    sub = await s.get(Subscription, u.id)
-                    active = await plans.active_subscription(s, u.id)
-        if mode == "allowlist" and u.id not in self.s.allowlist_ids:
+                if mode == "allowlist":
+                    allowed = await runtime.is_allowed(s, self.s, u.id)
+                    if not allowed:
+                        sub = await s.get(Subscription, u.id)
+                        active = await plans.active_subscription(s, u.id)
+        if mode == "allowlist" and not allowed:
             if not active and not (sub and _about_payment(event)):
                 await event.answer(f"Бот пока работает в закрытом режиме. Загляните позже.\nВаш ID: {u.id}")
                 return None

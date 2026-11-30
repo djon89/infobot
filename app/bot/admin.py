@@ -4,6 +4,7 @@
 /grant, /revoke — выдать или снять Премиум                /refund — вернуть звёзды
 /reply — ответить пользователю от имени бота              /as — посмотреть на бота глазами тарифа
 /demo — выбрать видео-пример для новичков                 /testapi — проверить модели
+/allow, /deny — пустить человека в закрытый бот или убрать из списка
 """
 import html
 import logging
@@ -61,7 +62,8 @@ async def admin_view(s, settings: Settings, owner_id: int):
 
     lines = [
         f"🛠 <b>Панель владельца</b> · версия {VERSION}", "",
-        f"{'🔓' if public else '🔒'} Доступ: <b>{'открыт для всех' if public else 'только вы и список'}</b>",
+        f"{'🔓' if public else '🔒'} Доступ: <b>{'открыт для всех' if public else 'только вы и список'}</b>"
+        + ("" if public else f" (в списке: {len(await runtime.allowed_ids(s)) + len(set(settings.allowlist_ids))})"),
         f"👥 Пользователей: {users}, с Премиумом: {premium}", "",
         "<b>Готовность к запуску</b>",
         f"{_mark(api_ok)} Ключ API для конспектов другим людям" + ("" if api_ok else " — без него они получат только расшифровку"),
@@ -78,6 +80,7 @@ async def admin_view(s, settings: Settings, owner_id: int):
         f"{texts.n_channels(rt.premium_channels)} — {texts.price(rt)}",
         f"🤖 Модели: бесплатный — <code>{free_model}</code>, Премиум — <code>{prem_model}</code>", "",
         "<b>Команды</b>",
+        "/allow id · /deny id — пустить в закрытый бот или убрать",
         "/set — изменить лимиты и цену",
         "/grant id [дней] · /revoke id — Премиум вручную",
         "/refund id — вернуть звёзды · /reply id текст — ответить",
@@ -245,6 +248,90 @@ async def refund_cmd(m: Message, command: CommandObject, settings: Settings, ses
         await m.bot.send_message(user.id, "↩️ Оплата возвращена, Премиум отключён.")
     except TelegramAPIError:
         pass
+
+
+def _ids(raw: str) -> list[str]:
+    return [t for t in raw.replace(",", " ").split() if t]
+
+
+@router.message(Command("allow"))
+async def allow_cmd(m: Message, command: CommandObject, settings: Settings, sessionmaker):
+    """/allow 123456789 [ещё id или @ник через пробел] — пустить в бот, когда он закрыт."""
+    if not _is_owner(settings, m.from_user.id):
+        return
+    tokens = _ids(command.args or "")
+    async with sessionmaker() as s:
+        if not tokens:
+            ids = sorted((await runtime.allowed_ids(s)) | set(settings.allowlist_ids))
+            names = []
+            for uid in ids:
+                u = await s.get(User, uid)
+                names.append(f"• <code>{uid}</code>" + (f" @{html.escape(u.username)}" if u and u.username else ""))
+            rt = await runtime.load(s, settings)
+            mode = "открыт для всех — список сейчас не нужен" if rt.access_mode == "public" else "закрыт — пускает только список"
+            await m.answer(f"👥 <b>Кто может пользоваться ботом</b> (бот {mode})\n\n"
+                           + ("\n".join(names) if names else "Список пуст.")
+                           + "\n\nДобавить: <code>/allow 123456789</code> · убрать: <code>/deny 123456789</code>\n"
+                           "ID человек увидит, если напишет боту, пока он закрыт.")
+            return
+        added, already, bad = [], [], []
+        for t in tokens:
+            if t.lstrip("-").isdigit():
+                uid = int(t)
+            else:
+                u = await _resolve_user(s, t)
+                if not u:
+                    bad.append(t)
+                    continue
+                uid = u.id
+            (added if await runtime.allow(s, uid, f"by {m.from_user.id}") else already).append(uid)
+        rt = await runtime.load(s, settings)
+        await s.commit()
+    lines = []
+    if added:
+        lines.append("✅ Добавлены: " + ", ".join(f"<code>{u}</code>" for u in added))
+    if already:
+        lines.append("Уже были в списке: " + ", ".join(f"<code>{u}</code>" for u in already))
+    if bad:
+        lines.append("❌ Не нашёл: " + ", ".join(html.escape(b) for b in bad)
+                     + " — по @нику находятся только те, кто уже писал боту. Нужен числовой ID.")
+    if added and rt.access_mode == "public":
+        lines.append("Бот сейчас открыт для всех — эти люди и так могут им пользоваться.")
+    if added and settings.llm_provider_public == "anthropic" and not settings.anthropic_api_key:
+        lines.append("⚠️ Ключа API нет: конспекты им не придут, только расшифровка. Подключите ключ — см. /admin.")
+    await m.answer("\n".join(lines))
+    for uid in added:  # если человек уже писал боту — сообщим, что можно пользоваться
+        try:
+            await m.bot.send_message(uid, "✅ Вам открыт доступ к боту. Пришлите ссылку на YouTube-видео — сделаю конспект.")
+        except TelegramAPIError:
+            pass
+
+
+@router.message(Command("deny"))
+async def deny_cmd(m: Message, command: CommandObject, settings: Settings, sessionmaker):
+    if not _is_owner(settings, m.from_user.id):
+        return
+    tokens = _ids(command.args or "")
+    if not tokens:
+        await m.answer("Убрать из списка: <code>/deny 123456789</code>")
+        return
+    removed, missing = [], []
+    async with sessionmaker() as s:
+        for t in tokens:
+            u = await _resolve_user(s, t) if not t.lstrip("-").isdigit() else None
+            uid = u.id if u else (int(t) if t.lstrip("-").isdigit() else None)
+            if uid is not None and await runtime.disallow(s, uid):
+                removed.append(uid)
+            else:
+                missing.append(t)
+        await s.commit()
+    text = ("Убраны: " + ", ".join(f"<code>{u}</code>" for u in removed)) if removed else "Никого не убрал."
+    if missing:
+        text += "\nНет в списке: " + ", ".join(html.escape(x) for x in missing)
+    env_only = [u for u in removed + [int(x) for x in missing if x.isdigit()] if u in settings.allowlist_ids]
+    if env_only:
+        text += "\n⚠️ Эти ID прописаны в настройках сервера (ALLOWLIST_IDS) — оттуда их убирает только правка .env."
+    await m.answer(text)
 
 
 @router.message(Command("reply"))

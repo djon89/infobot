@@ -304,3 +304,52 @@ def test_long_model_name_fits_the_jobs_column():
     s.get = get
     asyncio.run(repo.finish_job(s, 1, True, "anthropic:" + "claude-some-very-long-model-name-2026"))
     assert len(j.llm_provider) == 32
+
+
+# ---------- список допущенных: /allow и /deny прямо в боте ----------
+
+async def test_allow_and_deny_from_the_bot(sm):
+    dp, bot, session = make_dp(CLOSED, sm)
+    await dp.feed_update(bot, text_update(3, "/help", 1))
+    assert any("закрытом режиме" in t and "3" in t for t in session.texts())   # человек видит свой ID
+
+    m = msg("/allow 3", uid=2)                                     # не владелец — молча игнорируем
+    await admin.allow_cmd(m, NS(args="3"), CLOSED, sm)
+    m.answer.assert_not_awaited()
+
+    m = msg("/allow 3 @user2 @nobody", uid=1)
+    await admin.allow_cmd(m, NS(args="3 @user2 @nobody"), CLOSED, sm)
+    text = m.answer.await_args.args[0]
+    assert "Добавлены: <code>3</code>, <code>2</code>" in text and "Не нашёл: @nobody" in text
+    assert "Ключа API нет" in text                                 # честно: без ключа будут только расшифровки
+    assert [c.args[0] for c in m.bot.send_message.await_args_list] == [3, 2]
+
+    session.calls.clear()
+    await dp.feed_update(bot, text_update(3, "/help", 2))           # теперь пускает
+    assert any("Версия бота" in t for t in session.texts())
+
+    m = msg("/allow", uid=1)                                       # без аргументов — показать список
+    await admin.allow_cmd(m, NS(args=None), CLOSED, sm)
+    lst = m.answer.await_args.args[0]
+    assert "<code>3</code>" in lst and "<code>5</code>" in lst and "@user2" in lst
+
+    m = msg("/deny 3", uid=1)
+    await admin.deny_cmd(m, NS(args="3"), CLOSED, sm)
+    assert "Убраны: <code>3</code>" in m.answer.await_args.args[0]
+    session.calls.clear()
+    await dp.feed_update(bot, text_update(3, "/help", 3))
+    assert any("закрытом режиме" in t for t in session.texts())
+
+    m = msg("/deny 5", uid=1)                                      # из .env командой не убрать — говорим об этом
+    await admin.deny_cmd(m, NS(args="5"), CLOSED, sm)
+    assert "ALLOWLIST_IDS" in m.answer.await_args.args[0]
+
+
+async def test_allowed_user_can_buy_in_closed_bot(sm):
+    async with sm() as s:
+        await runtime.allow(s, 3)
+        await s.commit()
+    q = NS(invoice_payload=billing.PAYLOAD, currency="XTR", total_amount=CLOSED.price_stars, answer=AsyncMock(),
+           from_user=NS(id=3))
+    await premium.pre_checkout(q, CLOSED, sm)
+    assert q.answer.await_args.kwargs["ok"] is True

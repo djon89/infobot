@@ -434,9 +434,10 @@ async def notify_limit_resets(ctx):
             await db.commit()
         if not res.rowcount or not win.notify or plan.summaries is None:
             continue
-        if rt.access_mode == "allowlist" and win.user_id not in settings.owner_ids \
-                and win.user_id not in settings.allowlist_ids and plan.key != "premium":
-            continue  # бот закрыт — не зовём туда, куда не пустим
+        if rt.access_mode == "allowlist" and plan.key != "premium":
+            async with sm() as db:
+                if not await runtime.is_allowed(db, settings, win.user_id):
+                    continue  # бот закрыт — не зовём туда, куда не пустим
         hour = datetime.now(ZoneInfo(settings.default_tz)).hour
         try:
             await bot.send_message(win.user_id, texts.limits_refreshed(plan, rt),
