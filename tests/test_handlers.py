@@ -77,7 +77,7 @@ async def test_big_quality_is_allowed_in_parts(env):
     assert env["arq"].enqueue_job.await_args.kwargs["quality"] == "best"
     kbd = handlers.kb.quality_picker("dQw4w9WgXcQ", {"360": 40_000_000, "720": 300_000_000, "best": 5_000_000_000},
                                      env["settings"].max_download_bytes, None, env["settings"].max_upload_bytes)
-    assert [b.text[:1] for row in kbd.inline_keyboard for b in row] == ["3", "✂", "🚫"]
+    assert [b.text[:1] for row in kbd.inline_keyboard for b in row] == ["3", "✂"]   # 5 ГБ не влезает — не показываем
 
 
 async def test_digest_hour_setting(env):

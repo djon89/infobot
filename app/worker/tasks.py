@@ -233,6 +233,12 @@ async def probe_video(ctx, *, chat_id: int, video_id: str, status_message_id: in
     text = f"🎚 <b>{_esc(p.title)}</b>\nВыберите качество:"
     if part and any(part < size <= st.max_download_bytes for size in p.sizes.values()):
         text += "\n✂️ — больше 50 МБ: пришлю несколькими частями подряд, качество то же."
+    if any(size > st.max_download_bytes for size in p.sizes.values()):
+        text += f"\nВарианты больше {human_size(st.max_download_bytes)} не показаны — Telegram их не принимает."
+    if not any(size <= st.max_download_bytes for size in p.sizes.values()):
+        await _status(bot, chat_id, status_message_id, f"🎚 <b>{_esc(p.title)}</b>\n"
+                      "Это видео слишком большое для Telegram даже в самом низком качестве.")
+        return
     await _status(bot, chat_id, status_message_id, text,
                   reply_markup=kb.quality_picker(video_id, p.sizes, st.max_download_bytes, max_quality, part))
 

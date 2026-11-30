@@ -122,6 +122,67 @@ def summarize_formats(info: dict) -> ProbeResult:
     return ProbeResult(info.get("id", ""), info.get("title") or "", duration, sizes, track_list)
 
 
+def selected_formats(ydl, info: dict, quality: str, audio: str = "orig") -> list[dict]:
+    """Какие форматы yt-dlp реально скачает для этого качества (видео + звук), по тем же правилам выбора."""
+    formats = info.get("formats") or []
+    if not formats:
+        return []
+    ctx = {
+        "formats": formats,
+        "has_merged_format": any("none" not in (f.get("acodec"), f.get("vcodec")) for f in formats),
+        "incomplete_formats": (all(f.get("vcodec") == "none" for f in formats)
+                               or all(f.get("acodec") == "none" for f in formats)),
+    }
+    try:
+        chosen = next(iter(ydl.build_format_selector(format_selector(quality, audio))(ctx)), None)
+    except Exception:  # noqa: BLE001 — оценка не должна ломать выбор качества
+        return []
+    if not chosen:
+        return []
+    return chosen.get("requested_formats") or [chosen]
+
+
+def selector_sizes(ydl, info: dict) -> dict[str, int]:
+    """Размер каждого варианта ровно по тем форматам, которые будут скачаны.
+    Качество, которое даёт тот же файл, что и вариант пониже (видео не бывает в таком разрешении), не показываем."""
+    duration = info.get("duration") or 0
+    sizes: dict[str, int] = {}
+    seen: set[tuple] = set()
+    for q in ("360", "480", "720", "1080", "best"):
+        fmts = selected_formats(ydl, info, q)
+        if not fmts:
+            continue
+        key = tuple(sorted(str(f.get("format_id")) for f in fmts))
+        if key in seen:
+            continue
+        seen.add(key)
+        sizes[q] = sum(_fmt_size(f, duration) for f in fmts)
+    audio = selected_formats(ydl, info, "audio")
+    if audio:
+        sizes["audio"] = sum(_fmt_size(f, duration) for f in audio)
+    return sizes
+
+
+class OverallProgress:
+    """yt-dlp качает видео и звук отдельными файлами и сообщает прогресс по каждому.
+    Сводим в один общий: «скачано X из Y» по всему видео, а не по текущей дорожке."""
+
+    def __init__(self, on_progress: Callable[[int, int], None] | None, expected: int = 0):
+        self.on_progress, self.expected = on_progress, expected
+        self.done: dict[str, int] = {}
+        self.total: dict[str, int] = {}
+
+    def __call__(self, d: dict) -> None:
+        if not self.on_progress or d.get("status") not in ("downloading", "finished"):
+            return
+        name = d.get("filename") or ""
+        total = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+        self.total[name] = total
+        self.done[name] = total if d.get("status") == "finished" and total else int(d.get("downloaded_bytes") or 0)
+        done = sum(self.done.values())
+        self.on_progress(done, max(self.expected, sum(self.total.values()), done))
+
+
 class Downloader:
     def __init__(self, downloads_dir: str, max_bytes: int, bgutil_url: str | None = None,
                  proxy: str | None = None):
@@ -166,8 +227,13 @@ class Downloader:
     def _probe_sync(self, video_id: str) -> ProbeResult:
         def run(use_proxy):
             with yt_dlp.YoutubeDL(self._opts(use_proxy)) as ydl:
-                return ydl.extract_info(_url(video_id), download=False)
-        return summarize_formats(self._with_fallback(run)[0])
+                info = ydl.extract_info(_url(video_id), download=False)
+                return info, selector_sizes(ydl, info)
+        (info, sizes), *_ = self._with_fallback(run)
+        result = summarize_formats(info)  # аудиодорожки и запасная оценка
+        if sizes:
+            result.sizes = sizes
+        return result
 
     async def probe(self, video_id: str) -> ProbeResult:
         return await asyncio.to_thread(self._probe_sync, video_id)
@@ -199,13 +265,12 @@ class Downloader:
                 o["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a"}]
             else:
                 o["merge_output_format"] = "mp4"
-            if on_progress:
-                o["progress_hooks"] = [lambda d: d.get("status") == "downloading" and on_progress(
-                    int(d.get("downloaded_bytes") or 0),
-                    int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0))]
+            progress = OverallProgress(on_progress)
+            o["progress_hooks"] = [progress]
             with yt_dlp.YoutubeDL(o) as ydl:
                 info = ydl.extract_info(_url(video_id), download=False)
                 est = sum(_fmt_size(f, info.get("duration") or 0) for f in (info.get("requested_formats") or [info]))
+                progress.expected = est
                 if est > self.max_bytes:
                     raise TooBig(est)
                 info = ydl.process_ie_result(info, download=True)

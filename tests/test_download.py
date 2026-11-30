@@ -54,9 +54,9 @@ def test_callback_data_fits_64_bytes():
         for row in b.inline_keyboard:
             for btn in row:
                 assert len(btn.callback_data.encode()) <= 64
-    # слишком большие варианты помечены
+    # варианты, которые Telegram не примет, вообще не показываются
     texts = [b.text for row in kb.quality_picker(vid, p.sizes, 50 * 2**20).inline_keyboard for b in row]
-    assert any(t.startswith("🚫 Максимум") for t in texts)
+    assert not any("Максимум" in t for t in texts) and any("Только звук" in t for t in texts)
 
 
 class FakeDownloader:
@@ -205,3 +205,63 @@ async def test_big_video_is_sent_in_parts_and_cached(ctx, tmp_path, monkeypatch)
     again = ctx["bot"].send_video.await_args_list[total:]
     assert [c.args[1] for c in again] == [f"PART{i}" for i in range(1, total + 1)]
     assert again[0].kwargs["caption"] == f"Часть 1 из {total}"
+
+
+
+def _yt_like_info():
+    """Как у настоящего YouTube: у обычных (DASH) форматов точный размер, а рядом — потоковые (HLS)
+    версии тех же разрешений без размера и с завышенным битрейтом. Раньше оценка брала их и ошибалась в разы."""
+    dur = 3088  # 51:28
+    f = []
+    for fid, h, size in (("134", 360, 25_000_000), ("135", 480, 45_000_000), ("136", 720, 80_000_000),
+                         ("137", 1080, 160_000_000)):
+        f.append({"format_id": fid, "vcodec": "avc1.4d401f", "acodec": "none", "height": h, "ext": "mp4",
+                  "filesize": size, "tbr": size * 8 / 1000 / dur, "protocol": "https", "url": "http://x"})
+    for fid, h, tbr in (("230", 360, 600), ("231", 480, 900), ("232", 720, 1300), ("270", 1080, 2500)):
+        f.append({"format_id": fid, "vcodec": "avc1.4d401f", "acodec": "none", "height": h, "ext": "mp4",
+                  "tbr": tbr, "protocol": "m3u8_native", "url": "http://x"})
+    f.append({"format_id": "313", "vcodec": "vp9", "acodec": "none", "height": 2160, "ext": "webm",
+              "filesize": 6_700_000_000, "tbr": 17000, "protocol": "https", "url": "http://x"})
+    f.append({"format_id": "140", "vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a", "filesize": 48_000_000,
+              "tbr": 128, "protocol": "https", "url": "http://x", "language": "ru", "format_note": "medium"})
+    return {"id": "dQw4w9WgXcQ", "title": "Т", "duration": dur, "formats": f}
+
+
+def test_sizes_match_what_will_be_downloaded():
+    import yt_dlp
+    from app.services.downloader import selected_formats, selector_sizes
+    info = _yt_like_info()
+    with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+        ydl.sort_formats(info)
+        assert [f["format_id"] for f in selected_formats(ydl, info, "720")] == ["136", "140"]
+        sizes = selector_sizes(ydl, info)
+    assert sizes["720"] == 80_000_000 + 48_000_000          # ровно то, что скачается: 128 МБ, а не ~500
+    assert sizes["360"] == 25_000_000 + 48_000_000
+    assert sizes["audio"] == 48_000_000
+    assert sizes["best"] == 6_700_000_000 + 48_000_000      # покажем, только если влезает в лимит
+    kbd = kb.quality_picker("dQw4w9WgXcQ", sizes, 2000 * 2**20)
+    labels = [b.text for row in kbd.inline_keyboard for b in row]
+    assert labels[2].startswith("720p · ~122 МБ") and not any("Максимум" in t for t in labels)
+
+
+def test_same_file_is_not_offered_twice():
+    import yt_dlp
+    from app.services.downloader import selector_sizes
+    info = _yt_like_info()
+    info["formats"] = [f for f in info["formats"] if (f.get("height") or 0) <= 480 or f["vcodec"] == "none"]
+    with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+        ydl.sort_formats(info)
+        sizes = selector_sizes(ydl, info)
+    assert set(sizes) == {"360", "480", "audio"}             # 720/1080/«Максимум» дали бы тот же 480p — не показываем
+
+
+
+def test_progress_counts_video_and_audio_together():
+    from app.services.downloader import OverallProgress
+    seen = []
+    p = OverallProgress(lambda done, total: seen.append((done, total)), expected=128)
+    p({"status": "downloading", "filename": "v.mp4", "downloaded_bytes": 40, "total_bytes": 80})
+    p({"status": "finished", "filename": "v.mp4", "downloaded_bytes": 80, "total_bytes": 80})
+    p({"status": "downloading", "filename": "a.m4a", "downloaded_bytes": 24, "total_bytes": 48})
+    assert seen == [(40, 128), (80, 128), (104, 128)]          # раньше было бы «24 из 48» — по одной звуковой дорожке
+    OverallProgress(None)({"status": "downloading"})             # без получателя — тихо

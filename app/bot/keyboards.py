@@ -38,10 +38,10 @@ def quality_picker(video_id: str, sizes: dict[str, int], limit: int,
             continue
         size = sizes[q]
         text = QUALITY_LABELS[q] + (f" · ~{human_size(size)}" if size else "")
+        if size > limit:
+            continue  # такой файл Telegram не примет — и показывать нечего
         if max_quality in order and q in order and order.index(q) > order.index(max_quality):
             text = "🔒 " + QUALITY_LABELS[q]
-        elif size > limit:
-            text = "🚫 " + text
         elif part and size > part:
             text = "✂️ " + text
         row.append(B(text=text, callback_data=f"q:{video_id}:{q}"))
