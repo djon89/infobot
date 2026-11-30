@@ -3,7 +3,8 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import case, func, select
 
-from app.db.models import Channel, DownloadLog, Job, Payment, Subscription, User, UserChannel, UserProfile
+from app.db.models import (BonusGrant, Channel, DownloadLog, Job, JobBonus, Payment, Referral, Subscription, User,
+                            UserChannel, UserProfile)
 from app.services.downloader import human_size
 
 
@@ -60,6 +61,7 @@ async def build_stats(s) -> str:
     lines.append(f"📺 Каналов под наблюдением: {chans}" + (f" (с ошибкой ленты: {broken})" if broken else ""))
     lines += await _money(s, now)
     lines += await _sources(s)
+    lines += await _referrals(s)
 
     last_block = (await s.execute(select(func.max(DownloadLog.created_at)).where(DownloadLog.direct_blocked))).scalar_one()
     lines.append("")
@@ -85,6 +87,29 @@ async def _money(s, now) -> list[str]:
     out = ["", f"⭐ Премиум сейчас: {premium}" + (f" (с автопродлением: {auto})" if premium else "")]
     if pays:
         out.append(f"💰 Оплат за 30 дн: {pays} на {int(stars)} ⭐")
+    return out
+
+
+async def _referrals(s) -> list[str]:
+    """«Приведи друга»: сколько пришло по приглашениям, сколько начали пользоваться, сколько бонусов роздано."""
+    invited, active, rewarded = (await s.execute(select(
+        func.count(), func.count(Referral.activated_at), func.count().filter(Referral.rewarded)))).one()
+    if not invited:
+        return []
+    granted_s, granted_d = (await s.execute(select(
+        func.coalesce(func.sum(BonusGrant.summaries), 0), func.coalesce(func.sum(BonusGrant.downloads), 0)))).one()
+    spent = (await s.execute(select(func.count()).select_from(JobBonus).join(Job, Job.id == JobBonus.job_id)
+                             .where(Job.status == "done"))).scalar_one()
+    top = (await s.execute(select(Referral.inviter_id, User.username, func.count(Referral.activated_at))
+                           .outerjoin(User, User.id == Referral.inviter_id)
+                           .group_by(Referral.inviter_id, User.username)
+                           .order_by(func.count(Referral.activated_at).desc()).limit(3))).all()
+    out = ["", "<b>Приведи друга</b>",
+           f"👋 Пришли по приглашениям: {invited}, начали пользоваться: {active}, бонус выдан: {rewarded}",
+           f"🎁 Бонусов начислено: конспектов {granted_s}, скачиваний {granted_d}; потрачено: {spent}"]
+    leaders = [f"@{name}" if name else str(uid) for uid, name, n in top if n]
+    if leaders:
+        out.append("🏆 Больше всех привели: " + ", ".join(leaders))
     return out
 
 

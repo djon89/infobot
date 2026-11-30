@@ -222,3 +222,47 @@ class UserProfile(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     first_summary_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     tips: Mapped[list] = mapped_column(JSON, default=list)  # какие подсказки уже отправлены
+
+
+# какая задача в какую «корзину» лимита попадает
+JOB_BUCKETS = {"youtube_summary": "summary", "deep_dive": "summary", "youtube_video": "download"}
+
+
+class Referral(Base):
+    """Кто кого пригласил. Бонус пригласившему — когда приглашённый сделал первый конспект или скачивание."""
+    __tablename__ = "referrals"
+    invitee_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), primary_key=True)
+    inviter_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    via: Mapped[str] = mapped_column(String(16))  # ref — личная ссылка, share — ссылка на конспект
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    rewarded: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class BonusGrant(Base):
+    """Начисленные бонусные конспекты и скачивания (за приглашения, подарки). Тратятся, когда кончился лимит окна."""
+    __tablename__ = "bonus_grants"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), index=True)
+    summaries: Mapped[int] = mapped_column(Integer, default=0)
+    downloads: Mapped[int] = mapped_column(Integer, default=0)
+    reason: Mapped[str] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class JobBonus(Base):
+    """Задача, оплаченная бонусом. Неудачная задача бонус не тратит (считаются только выполненные)."""
+    __tablename__ = "job_bonus"
+    job_id: Mapped[int] = mapped_column(Integer, ForeignKey("jobs.id"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    bucket: Mapped[str] = mapped_column(String(16))
+
+
+class VideoExtra(Base):
+    """Данные видео для подписи к скачанному файлу: название, канал, описание и главы (таймкоды) с YouTube."""
+    __tablename__ = "video_extras"
+    video_id: Mapped[str] = mapped_column(String(16), primary_key=True)
+    title: Mapped[str | None] = mapped_column(Text)
+    author: Mapped[str | None] = mapped_column(Text)
+    description: Mapped[str | None] = mapped_column(Text)
+    chapters: Mapped[list | None] = mapped_column(JSON)  # [[секунда, название], ...]

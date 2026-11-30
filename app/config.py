@@ -32,6 +32,15 @@ class Settings(BaseSettings):
     support_contact: str | None = None  # @username для вопросов по оплате
     stars_help: str | None = None       # подсказка «как купить звёзды» в /premium
 
+    # «Приведи друга»: бонусы тратятся, когда кончился лимит окна
+    ref_bonus_summaries: int = 5    # пригласившему — когда друг сделал первый конспект или скачивание
+    ref_bonus_downloads: int = 5
+    ref_friend_summaries: int = 2   # другу — сразу при первом запуске по ссылке
+    ref_friend_downloads: int = 2
+    ref_month_cap: int = 20         # сколько приглашений за 30 дней приносят бонус одному человеку
+    share_every: int = 5            # напоминать «поделитесь» после каждого N-го конспекта (0 — не напоминать)
+    promo_text: str = "конспекты YouTube-видео, расшифровки и скачивание видео в Telegram"
+
     # Свой сервер Telegram Bot API: файлы до 2 ГБ вместо 50 МБ
     telegram_api_url: str | None = None  # http://telegram-bot-api:8081
     telegram_api_id: str | None = None   # коды с my.telegram.org — нужны своему серверу Telegram; боту — только для /admin

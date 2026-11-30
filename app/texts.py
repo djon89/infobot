@@ -84,7 +84,7 @@ BOT_SHORT_DESCRIPTION = "Конспекты YouTube-видео за пару м�
 
 # ---------- онбординг ----------
 
-def welcome(rt, has_demo: bool) -> str:
+def welcome(rt, has_demo: bool, gift: bool = False) -> str:
     text = (
         "👋 <b>Здравствуйте!</b> Я превращаю YouTube-видео в конспект, который читается за пару минут.\n\n"
         "Лекция, интервью или подкаст на час → главные идеи, выводы и таймкоды: сразу понятно, о чём видео "
@@ -96,7 +96,33 @@ def welcome(rt, has_demo: bool) -> str:
     free = allowance(rt.free_summaries, None)
     if free:
         text += f"\n\n<i>Бесплатно: {free} {every_days(rt.window_days)}.</i>"
+    present = allowance(rt.ref_friend_summaries, rt.ref_friend_downloads)
+    if gift and present:
+        text += f"\n🎁 <b>Подарок от друга:</b> ещё {present} — сверх бесплатного лимита, не сгорают."
     return text
+
+
+def welcome_shared(rt, gift: bool = False) -> str:
+    """Новичок открыл конспект, которым с ним поделились."""
+    text = ("👆 <b>Этим конспектом с вами поделились.</b> Я делаю такие из любого YouTube-видео за пару минут: "
+            "главные идеи, выводы и таймкоды. Ещё умею скачивать видео прямо в Telegram.\n\n"
+            "Пришлите ссылку на своё видео — в YouTube «Поделиться» → «Копировать ссылку».")
+    free = allowance(rt.free_summaries, None)
+    if free:
+        text += f"\n\n<i>Бесплатно: {free} {every_days(rt.window_days)}.</i>"
+    present = allowance(rt.ref_friend_summaries, rt.ref_friend_downloads)
+    if gift and present:
+        text += f"\n🎁 <b>Подарок от друга:</b> ещё {present} — сверх бесплатного лимита, не сгорают."
+    return text
+
+
+def invite_offer(rt) -> str:
+    """Строка «пригласите друга» для сообщений о лимите; пусто, если программа выключена (/set ref_bonus_… 0)."""
+    reward = allowance(rt.ref_bonus_summaries, rt.ref_bonus_downloads)
+    if not reward:
+        return ""
+    return (f"🎁 <b>Или бесплатно:</b> пригласите друга — когда он начнёт пользоваться ботом, вам {reward}. "
+            "Ссылка — кнопкой ниже или в /invite.")
 
 
 WELCOME_BACK = "С возвращением. Пришлите ссылку на YouTube-видео или канал.\n\n{status}\n\nВсе возможности — /help"
@@ -168,6 +194,8 @@ def limit_denied(d: Denied, rt, tz: str) -> str:
         more = allowance(rt.premium_summaries, rt.premium_downloads)
         text += (f"\n\n⭐ <b>Если нужно больше</b> — Премиум: {more} на {days}, видео в полном качестве. "
                  f"{price(rt)}, отключить можно в любой момент.")
+    if d.limit and (offer := invite_offer(rt)):
+        text += "\n\n" + offer
     return text
 
 
@@ -205,6 +233,9 @@ def plan_status(u: Usage, sub, tz: str) -> str:
              f"скачивания: {u.used['download']}/{u.limit('download')} за {n_days(u.window_days)}")
     if u.reset_at:
         line += f"\nОбновятся {when(u.reset_at, tz)}"
+    bonus = allowance(u.bonus_left("summary"), u.bonus_left("download"))
+    if bonus:
+        line += f"\n🎁 Бонусы за друзей: {bonus} — сверх лимита, не сгорают"
     return line
 
 

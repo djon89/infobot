@@ -11,7 +11,7 @@ from app.config import DOWNLOAD_QUEUE, Settings
 from app import digest as dg
 from app.db import repo
 from app.db import subs_repo as sr
-from app import library, limits, plans, render, runtime, texts
+from app import library, limits, plans, referrals, render, runtime, texts
 from app import posts as pst
 from app.db.models import Digest, Post, Video, utcnow
 from app.services.summarizer import load_summary
@@ -38,7 +38,8 @@ HELP = (
     "/channels — за кем я слежу\n"
     "/import — взять каналы из подписок вашего YouTube\n"
     "/settings — качество, аудиодорожка, время сводки\n"
-    "/premium — тариф, лимиты и Премиум"
+    "/premium — тариф, лимиты и Премиум\n"
+    "/invite — пригласить друга и получить бесплатные конспекты"
 )
 
 
@@ -129,8 +130,11 @@ async def _drop_jobs(sessionmaker, jobs) -> None:
 async def _deny(o: Origin, settings: Settings, rt, d: limits.Denied):
     """Лимит исчерпан: понятное сообщение в чат (а не всплывающее окно) и, если тариф бесплатный, кнопка Премиума."""
     await o.ack(None)
+    rows = kb.upsell(rt).inline_keyboard if d.plan.key == "free" else []
+    if d.limit and referrals.enabled(rt):
+        rows = [*rows, [InlineKeyboardButton(text="🎁 Получить бесплатно — пригласить друга", callback_data="inv")]]
     await o.reply(texts.limit_denied(d, rt, settings.default_tz),
-                  reply_markup=kb.upsell(rt) if d.plan.key == "free" else None)
+                  reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
 
 
 async def _deny_quality(o: Origin, plan, rt, video_id: str):
@@ -502,9 +506,12 @@ async def _open_summary(bot, chat_id: int, user, settings: Settings, sessionmake
         return
     meta = VideoMeta(video_id, v.title, v.author)
     note = " (авто-субтитры)" if v.is_generated else ""
+    username, _ = await referrals.bot_identity(bot)
+    share = referrals.summary_share_url(username, video_id, user.id, v.title)
     await send_article(bot, chat_id, render.summary_blocks(meta, d, note, await pick_thumbnail(video_id)),
                        render.summary_html(meta, d),
-                       reply_markup=kb.summary_actions(video_id, quality, audio, read=bool(it and it.read_at)))
+                       reply_markup=kb.summary_actions(video_id, quality, audio, read=bool(it and it.read_at),
+                                                       share=share))
 
 
 async def _library_view(sessionmaker, user_id: int, unread_only: bool, page_no: int):
@@ -586,15 +593,18 @@ async def read_toggle_cb(c: CallbackQuery, settings: Settings, sessionmaker):
     _, vid, val = c.data.split(":")
     async with sessionmaker() as s:
         await repo.upsert_user(s, c.from_user)
-        if not await s.get(Video, vid):
+        if not (v := await s.get(Video, vid)):
             await c.answer()
             return
         await library.set_read(s, c.from_user.id, vid, val == "1")
         quality, audio = await _dl_defaults(s, settings, c.from_user.id)
         await s.commit()
     await c.answer("✅ Отмечено прочитанным" if val == "1" else "↩️ Снова в непрочитанных")
+    username, _ = await referrals.bot_identity(c.bot)
+    share = referrals.summary_share_url(username, vid, c.from_user.id, v.title)
     try:
-        await c.message.edit_reply_markup(reply_markup=kb.summary_actions(vid, quality, audio, read=val == "1"))
+        await c.message.edit_reply_markup(reply_markup=kb.summary_actions(vid, quality, audio, read=val == "1",
+                                                                          share=share))
     except Exception:  # noqa: BLE001
         pass
 

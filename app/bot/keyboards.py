@@ -21,6 +21,19 @@ def video_actions(video_id: str, quality: str, audio: str) -> InlineKeyboardMark
     ])
 
 
+def invite_button(text: str = "🎁 Пригласить ещё друзей") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[B(text=text, callback_data="inv")]])
+
+
+def share_nudge(summary_share: str | None, bonuses: bool) -> InlineKeyboardMarkup:
+    rows = []
+    if summary_share:
+        rows.append([B(text="📤 Отправить этот конспект другу", url=summary_share)])
+    rows.append([B(text="🎁 Пригласить друзей — получить бонусы" if bonuses else "🔗 Моя ссылка на бота",
+                   callback_data="inv")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def upsell(rt) -> InlineKeyboardMarkup:
     """Кнопка «Премиум» под сообщениями о лимитах."""
     return InlineKeyboardMarkup(inline_keyboard=[[
@@ -88,8 +101,12 @@ def read_button(video_id: str, read: bool) -> B:
             else B(text="☑️ Отметить прочитанным", callback_data=f"rd:{video_id}:1"))
 
 
-def summary_actions(video_id: str, quality: str, audio: str, read: bool = False) -> InlineKeyboardMarkup:
-    dl = video_actions(video_id, quality, audio).inline_keyboard
+def summary_actions(video_id: str, quality: str, audio: str, read: bool = False,
+                    share: str | None = None) -> InlineKeyboardMarkup:
+    """share — ссылка t.me/share с личной ссылкой на конспект: кнопка «Поделиться» рядом со «Следить»."""
+    dl = [list(row) for row in video_actions(video_id, quality, audio).inline_keyboard]
+    if share:
+        dl[-1].append(B(text="📤 Поделиться", url=share))
     return InlineKeyboardMarkup(inline_keyboard=[
         [B(text="⚡ Коротко", callback_data=f"sh:{video_id}"),
          B(text="🔍 Подробнее о части", callback_data=f"dp:{video_id}")],

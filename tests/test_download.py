@@ -159,7 +159,8 @@ class RealFileDownloader:
         self.calls += 1
         p = os.path.join(os.path.dirname(self.src), f"{video_id}-{quality}.mp4")
         shutil.copy(self.src, p)
-        return DownloadedFile(p, False, "Большое видео", 40, 320, 180, os.path.getsize(p))
+        return DownloadedFile(p, False, "Большое видео", 40, 320, 180, os.path.getsize(p), author="Канал",
+                              description="Про нарезку видео.\nhttps://example.com", chapters=[[0, "Начало"], [25, "Финал"]])
 
 
 async def test_big_video_is_sent_in_parts_and_cached(ctx, tmp_path, monkeypatch):
@@ -190,21 +191,28 @@ async def test_big_video_is_sent_in_parts_and_cached(ctx, tmp_path, monkeypatch)
     calls = ctx["bot"].send_video.await_args_list
     total = len(calls)
     assert total >= 3
-    assert [c.kwargs["caption"].split("\n")[-1] for c in calls] == [f"Часть {i} из {total}" for i in range(1, total + 1)]
+    caps = [c.kwargs["caption"] for c in calls]
+    assert all(f"часть {i} из {total}" in cap for i, cap in enumerate(caps, 1))
+    assert "00:00 Начало" in caps[0] and "Про нарезку видео." in caps[0] and "example.com" not in caps[0]
+    last = next(i for i, cap in enumerate(caps) if "Финал" in cap)               # глава «Финал» (0:25) —
+    assert last > 0 and "00:25 Финал" not in caps[last]                          # со временем от начала своей части
+    assert "Начало (продолжение)" in caps[-1] or "Финал" in caps[-1]
     assert os.path.basename(calls[0].args[1].path) == f"Большое видео — часть 1 из {total}.mp4"
     assert calls[0].kwargs["disable_notification"] is False and calls[1].kwargs["disable_notification"] is True
     assert all(c.kwargs["duration"] for c in calls[:-1])
     assert [p for p in os.listdir(work) if p != "src.mp4"] == []                 # временные файлы убраны
     async with ctx["sessionmaker"]() as s:
         vf = (await s.execute(VideoFile.__table__.select())).one()
-        assert json.loads(vf.file_id) == [f"PART{i}" for i in range(1, total + 1)] and vf.size == size
+        stored = json.loads(vf.file_id)
+        assert [x[0] for x in stored] == [f"PART{i}" for i in range(1, total + 1)] and vf.size == size
+        assert stored[0][1] == 0 and stored[1][1] == stored[0][2]                # начало каждой части запомнено
         assert (await s.get(Job, 1)).status == "done"
 
     await tasks.download_video(ctx, job_id=2, **kw)                             # второй раз — из кэша, все части
     assert ctx["downloader"].calls == 1
     again = ctx["bot"].send_video.await_args_list[total:]
     assert [c.args[1] for c in again] == [f"PART{i}" for i in range(1, total + 1)]
-    assert again[0].kwargs["caption"] == f"Часть 1 из {total}"
+    assert [c.kwargs["caption"] for c in again] == caps                         # из кэша — те же подписи
 
 
 

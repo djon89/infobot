@@ -213,8 +213,11 @@ async def test_denial_mentions_recently_ended_premium(sm):
 def test_texts_grammar_for_any_numbers():
     from types import SimpleNamespace as NS
     rt = NS(free_summaries=1, free_downloads=0, window_days=1, premium_summaries=21, premium_downloads=5,
-            premium_channels=1, price_stars=150, price_rub=290, stars_help="", free_quality="360", free_channels=1)
+            premium_channels=1, price_stars=150, price_rub=290, stars_help="", free_quality="360", free_channels=1,
+            ref_bonus_summaries=1, ref_bonus_downloads=0, ref_friend_summaries=2, ref_friend_downloads=1)
     assert "1 конспект каждый день" in texts.welcome(rt, True)
+    assert "Подарок от друга:</b> ещё 2 конспекта и 1 скачивание" in texts.welcome(rt, True, gift=True)
+    assert "вам 1 конспект." in texts.invite_offer(rt)
     assert texts.every_days(3) == "каждые 3 дня" and texts.every_days(5) == "каждые 5 дней"
     assert texts.allowance(1, 0) == "1 конспект" and texts.allowance(21, 5) == "21 конспект и 5 скачиваний"
     free = plans.Plan("free", "Бесплатный", 1, 0, "360", 1)

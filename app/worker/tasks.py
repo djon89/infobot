@@ -10,16 +10,16 @@ import time
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import BufferedInputFile, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, ReplyParameters
-from sqlalchemy import delete
+from sqlalchemy import delete, func, select
 
 from app.bot import keyboards as kb
 from app.db import repo
-from app.db.models import DownloadLog, SectionDeepDive, UserProfile, Video, VideoFile, utcnow
+from app.db.models import DownloadLog, Job, SectionDeepDive, UserProfile, Video, VideoExtra, VideoFile, utcnow
 from app.services.downloader import QUALITY_LABELS, DownloadError, human_size
 from app.services.llm.base import LLMError
 from app.services.splitter import split_media
 from app.services.llm.factory import RANK_OWNER
-from app import byo_prompt, library, limits, plans, render, texts
+from app import byo_prompt, captions, library, limits, plans, referrals, render, runtime, texts
 from app.services.summarizer import deep_dive as llm_deep_dive
 from app.services.summarizer import load_summary, summarize
 from app.services.transcript.base import TranscriptError
@@ -45,7 +45,11 @@ async def _download_kb(ctx, user_id: int, video_id: str, summary: bool = False):
         quality = plans.cap_quality(plan, us.quality)  # на кнопке — то качество, которое реально скачается
         if summary:
             it = await library.by_video(db, user_id, video_id)
-            return kb.summary_actions(video_id, quality, us.audio, read=bool(it and it.read_at))
+            video = await db.get(Video, video_id)
+    if summary:
+        username, _ = await referrals.bot_identity(ctx["bot"])
+        share = referrals.summary_share_url(username, video_id, user_id, video.title if video else "")
+        return kb.summary_actions(video_id, quality, us.audio, read=bool(it and it.read_at), share=share)
     return kb.video_actions(video_id, quality, us.audio)
 
 
@@ -78,6 +82,62 @@ async def _first_summary_tip(ctx, user_id: int, chat_id: int, video_id: str):
         pass
     except Exception:  # noqa: BLE001 — подсказка не должна ломать выдачу конспекта
         log.exception("first summary tip failed")
+
+
+async def _referral_activated(ctx, user_id: int):
+    """Приглашённый сделал первый конспект или скачивание — бонус тому, кто его пригласил."""
+    try:
+        settings = ctx["settings"]
+        async with ctx["sessionmaker"]() as db:
+            rt = await runtime.load(db, settings)
+            res = await referrals.activate(db, settings, rt, user_id)
+            await db.commit()
+        if res and res[1]:
+            inviter, _, total = res
+            await ctx["bot"].send_message(inviter, referrals.reward_message(rt, total), reply_markup=kb.invite_button())
+    except TelegramAPIError:
+        pass  # пригласивший мог заблокировать бота — бонус всё равно начислен
+    except Exception:  # noqa: BLE001 — бонус не должен ломать выдачу результата
+        log.exception("referral activation failed")
+
+
+SHARE_FIRST_AT = 3                 # первое напоминание «поделитесь» — после третьего конспекта
+SHARE_PAUSE = 3 * 24 * 3600        # и не чаще раза в 3 дня
+
+
+async def _share_nudge(ctx, user_id: int, chat_id: int, video_id: str, title: str):
+    """Иногда после конспекта — предложение отправить его другу (кнопкой, с личной ссылкой) и получить бонусы."""
+    try:
+        settings = ctx["settings"]
+        if user_id in settings.owner_ids:
+            return
+        async with ctx["sessionmaker"]() as db:
+            rt = await runtime.load(db, settings)
+            if rt.share_every <= 0:
+                return
+            done = (await db.execute(select(func.count()).select_from(Job).where(
+                Job.user_id == user_id, Job.kind == "youtube_summary", Job.status == "done"))).scalar_one()
+            if done < SHARE_FIRST_AT or (done - SHARE_FIRST_AT) % rt.share_every:
+                return
+            prof = await referrals.profile_tips(db, user_id)
+            tips = list(prof.tips or [])
+            last = max((int(t[6:]) for t in tips if t.startswith("share:") and t[6:].isdigit()), default=0)
+            now = int(time.time())
+            if now - last < SHARE_PAUSE:
+                return
+            prof.tips = [t for t in tips if not t.startswith("share:")] + [f"share:{now}"]
+            await db.commit()
+        username, _ = await referrals.bot_identity(ctx["bot"])
+        if not username:
+            return
+        await ctx["bot"].send_message(
+            chat_id, referrals.share_nudge_text(rt),
+            reply_markup=kb.share_nudge(referrals.summary_share_url(username, video_id, user_id, title),
+                                        referrals.enabled(rt)))
+    except TelegramAPIError:
+        pass
+    except Exception:  # noqa: BLE001
+        log.exception("share nudge failed")
 
 
 async def _cancelled(ctx, job_id: int, chat_id: int, status_message_id: int):
@@ -194,6 +254,8 @@ async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video
             await repo.finish_job(db, job_id, True, llm_name)
             await db.commit()
         await _first_summary_tip(ctx, user_id, chat_id, video_id)
+        await _referral_activated(ctx, user_id)
+        await _share_nudge(ctx, user_id, chat_id, video_id, meta.title)
     except asyncio.CancelledError:
         await asyncio.shield(_cancelled(ctx, job_id, chat_id, status_message_id))
         raise
@@ -245,9 +307,10 @@ async def probe_video(ctx, *, chat_id: int, video_id: str, status_message_id: in
 
 async def _send_media(bot: Bot, chat_id: int, media, *, is_audio: bool, caption: str | None = None,
                       title: str | None = None, duration: int | None = None, width: int | None = None,
-                      height: int | None = None, silent: bool = False) -> str:
-    """Отправить видео или аудио и вернуть его file_id. Если Telegram просит подождать — ждём и повторяем."""
-    for attempt in range(3):
+                      height: int | None = None, silent: bool = False, fallback_caption: str | None = None) -> str:
+    """Отправить видео или аудио и вернуть его file_id. Если Telegram просит подождать — ждём и повторяем.
+    Если не принял подпись (слишком длинная, ошибка разметки) — отправляем с запасной, короткой."""
+    for attempt in range(4):
         try:
             if is_audio:
                 msg = await bot.send_audio(chat_id, media, caption=caption, title=title, duration=duration or None,
@@ -258,9 +321,78 @@ async def _send_media(bot: Bot, chat_id: int, media, *, is_audio: bool, caption:
                                        request_timeout=3600, disable_notification=silent)
             return (msg.video or msg.document).file_id
         except TelegramRetryAfter as e:
-            if attempt == 2:
+            if attempt >= 2:
                 raise
             await asyncio.sleep(e.retry_after + 1)
+        except TelegramBadRequest as e:
+            err = str(e).lower()
+            if fallback_caption is None or caption == fallback_caption or not any(
+                    w in err for w in ("caption", "entit", "parse", "tag")):
+                raise
+            log.warning("caption rejected (%s), sending a short one", e)
+            caption = fallback_caption
+
+
+async def _captioner(ctx, user_id: int, video_id: str, f=None):
+    """Готовит подписи к видео: название, описание, таймкоды, ссылки на конспект и на бота.
+    f — только что скачанный файл (его описание и главы сохраняем для повторных отправок из кэша)."""
+    settings = ctx["settings"]
+    async with ctx["sessionmaker"]() as db:
+        extra = await db.get(VideoExtra, video_id)
+        if f is not None:
+            if extra is None:
+                extra = VideoExtra(video_id=video_id)
+                db.add(extra)
+            extra.title, extra.author = (f.title or "")[:500], (f.author or "")[:200] or None
+            extra.description, extra.chapters = (f.description or "")[:5000] or None, f.chapters or []
+        video = await db.get(Video, video_id)
+        rt = await runtime.load(db, settings)
+        await db.commit()
+    summary = load_summary(video.summary if video else None)
+    title = (extra and extra.title) or (video and video.title) or video_id
+    author = (extra and extra.author) or (video and video.author) or None
+    # описание: суть из конспекта, если он уже есть, иначе начало описания автора
+    desc = captions.short_description(summary.get("tldr") if summary else None, 320) or \
+        captions.short_description(extra.description if extra else None)
+    # таймкоды: главы автора, иначе разделы конспекта
+    chapters = list(extra.chapters or []) if extra else []
+    if not chapters and summary:
+        chapters = [[int(sec.get("start") or 0), sec.get("title") or ""] for sec in summary.get("sections") or []]
+    username, name = await referrals.bot_identity(ctx["bot"])
+    url = f"https://www.youtube.com/watch?v={video_id}"
+
+    def make(part: int | None = None, parts: int | None = None, offset: int | None = 0,
+             duration: int | None = None) -> str:
+        chaps = chapters
+        if parts:  # у части свои таймкоды — от её начала; без данных о частях (старый кэш) — без таймкодов
+            chaps = captions.chapters_for_part(chapters, offset, duration) if offset is not None else []
+        return captions.video_caption(
+            title=title, url=url + (f"&t={offset}s" if parts and offset else ""), author=author, description=desc,
+            chapters=chaps, summary_link=referrals.summary_link(username, video_id, user_id) if username else None,
+            bot_link=referrals.ref_link(username, user_id) if username else None, bot_name=name,
+            promo=rt.promo_text, part=part, parts=parts)
+
+    return make, captions.simple_caption(title, url)
+
+
+async def _captions_or_plain(ctx, user_id: int, video_id: str, f=None):
+    """Подпись не должна мешать отправке видео: при любой ошибке — простая подпись с названием."""
+    try:
+        return await _captioner(ctx, user_id, video_id, f)
+    except Exception:  # noqa: BLE001
+        log.exception("caption for %s failed", video_id)
+        plain = captions.simple_caption(f.title if f else video_id, f"https://www.youtube.com/watch?v={video_id}")
+        return (lambda *a, **k: plain), plain
+
+
+def _cached_parts(file_id: str) -> list[tuple[str, int | None, int | None]]:
+    """file_id из кэша → [(file_id, начало части, длительность)]. Старые записи — без начала и длительности."""
+    if not file_id.startswith("["):
+        return [(file_id, None, None)]
+    out = []
+    for x in json.loads(file_id):
+        out.append((x, None, None) if isinstance(x, str) else (x[0], x[1], x[2]))
+    return out
 
 
 async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_id: str,
@@ -285,11 +417,14 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
     async with sm() as db:
         cached = await repo.find_video_file(db, video_id, quality, audio)
     if cached:
-        ids = json.loads(cached.file_id) if cached.file_id.startswith("[") else [cached.file_id]
+        items = _cached_parts(cached.file_id)
+        make, short = await _captions_or_plain(ctx, user_id, video_id)
+        n = len(items)
         try:
-            for i, fid in enumerate(ids, 1):
-                await _send_media(bot, chat_id, fid, is_audio=cached.is_audio, silent=i > 1,
-                                  caption=f"Часть {i} из {len(ids)}" if len(ids) > 1 else None)
+            for i, (fid, start, dur) in enumerate(items, 1):
+                caption = make(i, n, start, dur) if n > 1 else make()
+                await _send_media(bot, chat_id, fid, is_audio=cached.is_audio, silent=i > 1, caption=caption,
+                                  fallback_caption=short + (f"\nЧасть {i} из {n}" if n > 1 else ""))
         except TelegramBadRequest:
             log.warning("cached file_id for %s is invalid, downloading again", video_id)
         else:
@@ -297,6 +432,7 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
             await finish(True)
             await _log_download(ctx, user_id=user_id, video_id=video_id, quality=quality,
                                 bytes=cached.size or 0, cached=True)
+            await _referral_activated(ctx, user_id)
             return
 
     # 2. Скачиваем с прогрессом
@@ -322,35 +458,39 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
         os.makedirs(job_dir, exist_ok=True)
         path = os.path.join(job_dir, f"{nice_name(f.title)}.{ext}")
         os.replace(f.path, path)
-        caption = f"🎬 <a href=\"https://www.youtube.com/watch?v={video_id}\">{_esc(f.title)}</a>"
+        make, short = await _captions_or_plain(ctx, user_id, video_id, f)
         if f.size <= settings.max_upload_bytes:
             await _status(bot, chat_id, status_message_id, f"⬆️ Отправляю в Telegram ({human_size(f.size)})…")
             media = f"file://{path}" if settings.telegram_api_url else FSInputFile(path)
-            file_ids = [await _send_media(bot, chat_id, media, is_audio=f.is_audio, caption=caption, title=f.title,
-                                          duration=f.duration, width=f.width, height=f.height)]
+            stored = await _send_media(bot, chat_id, media, is_audio=f.is_audio, caption=make(), title=f.title,
+                                       duration=f.duration, width=f.width, height=f.height, fallback_caption=short)
         else:
             # Telegram принимает от бота файл до 50 МБ — большое видео режем на части без потери качества
             await _status(bot, chat_id, status_message_id,
                           f"✂️ Файл {human_size(f.size)} — больше, чем Telegram принимает одним куском. Делю на части…")
             parts = await split_media(path, os.path.join(job_dir, "parts"), settings.part_bytes, f.duration, f.is_audio)
-            file_ids, n = [], len(parts)
+            sent, n, start = [], len(parts), 0
             for i, part in enumerate(parts, 1):
                 await _status(bot, chat_id, status_message_id, f"⬆️ Отправляю часть {i} из {n}…")
                 named = os.path.join(job_dir, f"{nice_name(f.title)} — часть {i} из {n}.{ext}")
                 os.replace(part.path, named)
-                file_ids.append(await _send_media(
-                    bot, chat_id, FSInputFile(named), is_audio=f.is_audio, caption=f"{caption}\nЧасть {i} из {n}",
+                fid = await _send_media(
+                    bot, chat_id, FSInputFile(named), is_audio=f.is_audio, caption=make(i, n, start, part.duration),
                     title=f"{f.title} — часть {i} из {n}", duration=part.duration, width=f.width, height=f.height,
-                    silent=i > 1))
+                    silent=i > 1, fallback_caption=f"{short}\nЧасть {i} из {n}")
+                sent.append([fid, start, part.duration])  # начало части — чтобы из кэша подписать её так же
+                start += part.duration
                 os.remove(named)  # освобождаем диск по ходу отправки
+            stored = json.dumps(sent)
         async with sm() as db:
             db.add(VideoFile(video_id=video_id, quality=quality, audio=audio, is_audio=f.is_audio, size=f.size,
-                             file_id=file_ids[0] if len(file_ids) == 1 else json.dumps(file_ids)))
+                             file_id=stored))
             await db.commit()
         await drop_status()
         await finish(True)
         await _log_download(ctx, user_id=user_id, video_id=video_id, quality=quality, bytes=f.size,
                             via_proxy=f.via_proxy, direct_blocked=f.direct_blocked)
+        await _referral_activated(ctx, user_id)
     except asyncio.CancelledError:
         await asyncio.shield(_cancelled(ctx, job_id, chat_id, status_message_id))
         raise

@@ -1,18 +1,26 @@
-"""Первое знакомство: /start (с меткой источника из ссылки), пример конспекта, /help."""
+"""Первое знакомство: /start (с меткой источника или приглашением из ссылки), пример конспекта, /help.
+
+Ссылки вида t.me/бот?start=…:
+- ref_<код> — приглашение от друга: другу подарок, пригласившему бонус, когда друг начнёт пользоваться ботом;
+- sum_<видео>_<код> — друг поделился конспектом: сразу показываем его (или делаем, если ещё нет);
+- любая другая метка — источник (реклама, пост), виден в /stats.
+"""
 from aiogram import F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import CallbackQuery, InlineKeyboardButton as B, InlineKeyboardMarkup, Message
+from arq.connections import ArqRedis
 
-from app import limits, plans, runtime, texts
+from app import library, limits, plans, referrals, runtime, texts
 from app.changelog import VERSION
 from app.config import Settings
 from app.db import repo
-from app.db.models import UserProfile, Video
+from app.db.models import User, UserProfile, Video
 from app.services.summarizer import load_summary
 
-from .handlers import HELP, _open_summary
+from .handlers import HELP, Origin, _enqueue_summary, _open_summary
 
 router = Router()
+clean_source = referrals.clean_source  # раньше жила здесь — оставлена для совместимости
 
 
 async def _demo_ready(s, rt) -> bool:
@@ -22,34 +30,49 @@ async def _demo_ready(s, rt) -> bool:
     return bool(v and load_summary(v.summary))
 
 
-def clean_source(raw: str | None) -> str | None:
-    """Метка источника из ссылки t.me/бот?start=метка: латиница, цифры, _ и -, до 64 символов."""
-    import re
-    raw = (raw or "").strip()
-    return raw[:64] if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw) else None
-
-
 @router.message(CommandStart())
-async def start(m: Message, command: CommandObject, settings: Settings, sessionmaker):
+async def start(m: Message, command: CommandObject, settings: Settings, sessionmaker, arq: ArqRedis | None = None):
     uid = m.from_user.id
+    source, inviter, shared = referrals.parse_start(command.args)
     async with sessionmaker() as s:
+        known = await s.get(User, uid) is not None  # уже пользовался ботом — приглашением не считается
         await repo.upsert_user(s, m.from_user)
-        prof = await s.get(UserProfile, uid)
-        if prof is None:  # метку источника запоминаем только при первом знакомстве
-            prof = UserProfile(user_id=uid, source=clean_source(command.args), tips=[])
-            s.add(prof)
-        is_new = prof.first_summary_at is None  # пока нет ни одного своего конспекта — показываем знакомство
         rt = await runtime.load(s, settings)
+        prof = await s.get(UserProfile, uid)
+        gift = False
+        if source == "ref" and not await s.get(User, inviter):  # нет такого пользователя — это просто метка
+            source, inviter = referrals.clean_source(command.args), None
+        if prof is None:  # метку источника запоминаем только при первом знакомстве
+            prof = UserProfile(user_id=uid, source=source, tips=[])
+            s.add(prof)
+            await s.flush()
+            if not known and inviter:
+                gift = await referrals.on_new_user(s, settings, rt, uid, inviter, source or "ref")
+        is_new = prof.first_summary_at is None  # пока нет ни одного своего конспекта — показываем знакомство
         demo = await _demo_ready(s, rt)
+        shared_ready = False
+        if shared:
+            v = await s.get(Video, shared)
+            shared_ready = bool(v and load_summary(v.summary))
+            if shared_ready:
+                await library.add(s, uid, shared)  # конспект, которым поделились, — сразу в /library
         u = await limits.usage(s, settings, uid, rt)
         sub = await plans.active_subscription(s, uid)
         await s.commit()
+    if shared and shared_ready:  # пришёл за конспектом — сначала он, знакомство потом
+        await _open_summary(m.bot, m.chat.id, m.from_user, settings, sessionmaker, shared)
+        if is_new:
+            await m.answer(texts.welcome_shared(rt, gift))
+        return
     if is_new:
-        row = ([B(text="👀 Показать пример", callback_data="demo")] if demo else []) + \
+        row = ([B(text="👀 Показать пример", callback_data="demo")] if demo and not shared else []) + \
               [B(text="⭐ Тарифы и лимиты", callback_data="prem")]
-        await m.answer(texts.welcome(rt, demo), reply_markup=InlineKeyboardMarkup(inline_keyboard=[row]))
-    else:
+        await m.answer(texts.welcome(rt, demo and not shared, gift),
+                       reply_markup=InlineKeyboardMarkup(inline_keyboard=[row]))
+    elif not shared:
         await m.answer(texts.WELCOME_BACK.format(status=texts.plan_status(u, sub, settings.default_tz)))
+    if shared and arq is not None:  # конспекта этого видео ещё нет — делаем (по обычному лимиту)
+        await _enqueue_summary(Origin.from_msg(m), settings, sessionmaker, arq, shared)
 
 
 @router.callback_query(F.data == "demo")

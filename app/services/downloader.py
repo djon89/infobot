@@ -56,6 +56,20 @@ class DownloadedFile:
     size: int
     via_proxy: bool = False
     direct_blocked: bool = False
+    author: str | None = None
+    description: str | None = None
+    chapters: list | None = None  # [[начало в секундах, название], …] — главы, которые автор разметил на YouTube
+
+
+def chapter_list(info: dict) -> list:
+    """Главы видео из данных yt-dlp: [[начало в секундах, название], …]."""
+    out = []
+    for c in info.get("chapters") or []:
+        try:
+            out.append([int(c.get("start_time") or 0), str(c.get("title") or "").strip()])
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return [c for c in out if c[1]]
 
 
 def format_selector(quality: str, audio: str) -> str:
@@ -283,7 +297,9 @@ class Downloader:
                 os.remove(path)
                 raise TooBig(size)
             return DownloadedFile(path, quality == "audio", info.get("title") or video_id,
-                                  int(info.get("duration") or 0), info.get("width"), info.get("height"), size)
+                                  int(info.get("duration") or 0), info.get("width"), info.get("height"), size,
+                                  author=info.get("channel") or info.get("uploader"),
+                                  description=info.get("description"), chapters=chapter_list(info))
         f, via_proxy, blocked = self._with_fallback(run)
         f.via_proxy, f.direct_blocked = via_proxy, blocked
         return f

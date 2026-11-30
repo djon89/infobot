@@ -168,7 +168,8 @@ async def test_summary_limit_sends_message_with_upsell(sm):
     await handlers.summary_cb(c, ST, sm, arq)
     assert arq.enqueue_job.await_count == 2
     a = c.message.answer.await_args
-    assert "закончились" in a.args[0] and buttons(a.kwargs["reply_markup"]) == ["prem"]
+    assert "закончились" in a.args[0] and buttons(a.kwargs["reply_markup"]) == ["prem", "inv"]   # Премиум и «пригласи друга»
+    assert "пригласите друга" in a.args[0]
     c = cb(f"dd:{VID}:0", uid=2)                                      # разбор части — та же корзина
     await handlers.deep_cb(c, ST, sm, arq)
     assert "закончились" in c.message.answer.await_args.args[0]

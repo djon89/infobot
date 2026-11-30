@@ -11,7 +11,7 @@ from app.config import get_settings
 from app.db.session import init_db, make_engine, make_sessionmaker
 from app.telegram_client import make_bot
 
-from . import admin, onboarding, premium
+from . import admin, invite, onboarding, premium
 from .announce import announce_update
 from .handlers import router
 from .middlewares import AccessMiddleware
@@ -31,11 +31,12 @@ async def main():
     dp.message.middleware(AccessMiddleware(s))
     dp.callback_query.middleware(AccessMiddleware(s))
     # порядок важен: основной router последним — в нём обработчик «любой текст»
-    dp.include_routers(admin.router, premium.router, onboarding.router, router)
+    dp.include_routers(admin.router, premium.router, onboarding.router, invite.router, router)
     await bot.set_my_commands([BotCommand(command="digest", description="Что нового на каналах"),
                                BotCommand(command="library", description="Мои конспекты"),
                                BotCommand(command="channels", description="За кем я слежу"),
                                BotCommand(command="premium", description="Тариф и лимиты"),
+                               BotCommand(command="invite", description="Пригласить друга — бонусы"),
                                BotCommand(command="settings", description="Настройки"),
                                BotCommand(command="help", description="Что умеет бот"),
                                BotCommand(command="terms", description="Условия"),
