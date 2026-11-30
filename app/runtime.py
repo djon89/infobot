@@ -13,6 +13,7 @@ from app.db.models import BotMeta
 
 PREFIX = "cfg:"
 ALLOW_PREFIX = "allow:"  # кого пускать в закрытый бот, кроме ALLOWLIST_IDS из .env — владелец добавляет командой /allow
+TESTER_PREFIX = "tester:"  # тестовые аккаунты владельца: конспекты им делает модель владельца (команда /tester)
 QUALITY_CAPS = ("360", "480", "720", "1080", "best")
 
 
@@ -147,5 +148,29 @@ async def disallow(s, user_id: int) -> bool:
     if not row:
         return False
     await s.delete(row)
+    await s.flush()
+    return True
+
+
+# ---------- тестовые аккаунты владельца ----------
+
+async def tester_ids(s) -> set[int]:
+    rows = (await s.execute(select(BotMeta.key).where(BotMeta.key.like(TESTER_PREFIX + "%")))).scalars()
+    return {int(k[len(TESTER_PREFIX):]) for k in rows if k[len(TESTER_PREFIX):].isdigit()}
+
+
+async def is_tester(s, user_id: int) -> bool:
+    return await s.get(BotMeta, f"{TESTER_PREFIX}{user_id}") is not None
+
+
+async def set_tester(s, user_id: int, on: bool) -> bool:
+    """True — что-то изменилось."""
+    row = await s.get(BotMeta, f"{TESTER_PREFIX}{user_id}")
+    if on and not row:
+        s.add(BotMeta(key=f"{TESTER_PREFIX}{user_id}", value=""))
+    elif not on and row:
+        await s.delete(row)
+    else:
+        return False
     await s.flush()
     return True

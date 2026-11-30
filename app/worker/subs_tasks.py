@@ -50,7 +50,7 @@ async def fill_blurbs(ctx, user_id: int, items) -> dict[str, str]:
     if missing:
         try:
             async with sm() as db:
-                plan_key = await plans.plan_key_for(db, ctx["settings"], user_id)
+                plan_key = await plans.llm_key_for(db, ctx["settings"], user_id)
             new = await make_blurbs(ctx["llm"].for_plan(plan_key), missing)
             async with sm() as db:
                 await sr.save_blurbs(db, new)

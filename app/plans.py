@@ -54,6 +54,14 @@ async def plan_key_for(s, settings: Settings, user_id: int) -> str:
     return "premium" if await active_subscription(s, user_id) else "free"
 
 
+async def llm_key_for(s, settings: Settings, user_id: int) -> str:
+    """Чьей моделью делать конспект. Владелец (в том числе в режиме «/as») и его тестовые аккаунты — моделью
+    владельца; остальные — моделью своего тарифа. Лимиты и качество при этом считаются по тарифу (plan_for)."""
+    if user_id in settings.owner_ids or await runtime.is_tester(s, user_id):
+        return "owner"
+    return await plan_key_for(s, settings, user_id)
+
+
 async def plan_for(s, settings: Settings, user_id: int, rt: runtime.Runtime | None = None) -> Plan:
     rt = rt or await runtime.load(s, settings)
     return build(rt, await plan_key_for(s, settings, user_id))

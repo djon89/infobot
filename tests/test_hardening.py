@@ -353,3 +353,66 @@ async def test_allowed_user_can_buy_in_closed_bot(sm):
            from_user=NS(id=3))
     await premium.pre_checkout(q, CLOSED, sm)
     assert q.answer.await_args.kwargs["ok"] is True
+
+
+# ---------- тестовые аккаунты владельца ----------
+
+async def test_tester_gets_owner_model_but_user_limits(sm, monkeypatch):
+    from app.services.transcript.base import Segment, Transcript
+    from app.services.youtube import VideoMeta
+    from tests.fixtures_summary import SUMMARY
+    from tests.helpers import FakeRouter
+    import copy
+
+    class LLM:
+        def __init__(self, name):
+            self.name, self.calls = name, 0
+
+        async def complete_json(self, system, prompt, schema):
+            self.calls += 1
+            return copy.deepcopy(SUMMARY)
+    owner_llm, free_llm = LLM("owner-cli"), LLM("free-api")
+    monkeypatch.setattr(tasks, "fetch_meta", AsyncMock(return_value=VideoMeta(VID, "Тест", "Канал")))
+    transcripts = MagicMock()
+    transcripts.get = AsyncMock(return_value=Transcript(VID, "en", True, [Segment(0, "a"), Segment(600, "b")], "t"))
+    ctx = {"bot": AsyncMock(), "sessionmaker": sm, "settings": ST, "transcripts": transcripts,
+           "llm": FakeRouter(by_plan={"owner": owner_llm, "free": free_llm, "premium": free_llm},
+                             ranks={"owner": 3, "free": 1, "premium": 1})}
+
+    m = msg("/tester 2", uid=1)
+    await admin.tester_cmd(m, NS(args="2"), CLOSED, sm)
+    assert "Тестовые аккаунты: <code>2</code>" in m.answer.await_args.args[0]
+    async with sm() as s:
+        assert await runtime.is_allowed(s, CLOSED, 2) and await runtime.is_tester(s, 2)
+        assert (await plans.plan_for(s, ST, 2)).key == "free"               # лимиты — как у бесплатного
+        assert await plans.llm_key_for(s, ST, 2) == "owner"                  # а модель — ваша
+        await limits.reserve(s, ST, 2, "summary")
+        job = await repo.create_job(s, 2, VID)
+        await s.commit()
+    await tasks.process_youtube(ctx, job_id=job.id, user_id=2, chat_id=10, video_id=VID, status_message_id=5)
+    assert (owner_llm.calls, free_llm.calls) == (1, 0)
+    assert ctx["bot"].send_rich_message.await_count == 1                     # конспект пришёл
+
+    for _ in range(ST.free_summaries - 1):                                   # лимит у тестового настоящий
+        await handlers.summary_cb(cb(f"s:{VID}", uid=2), ST, sm, AsyncMock())
+    c = cb(f"s:{VID}", uid=2)
+    await handlers.summary_cb(c, ST, sm, AsyncMock())
+    assert "закончились" in c.message.answer.await_args.args[0]
+
+    m = msg("/tester", uid=1)                                                # список
+    await admin.tester_cmd(m, NS(args=None), CLOSED, sm)
+    assert "<code>2</code>" in m.answer.await_args.args[0]
+    m = msg("/deny 2", uid=1)                                                # убрали доступ — и отметку тоже
+    await admin.deny_cmd(m, NS(args="2"), CLOSED, sm)
+    async with sm() as s:
+        assert not await runtime.is_tester(s, 2) and await plans.llm_key_for(s, ST, 2) == "free"
+
+
+async def test_owner_simulating_free_keeps_own_model(sm):
+    async with sm() as s:
+        await plans.simulate(s, 1, "free")
+        assert (await plans.plan_for(s, ST, 1)).key == "free"
+        assert await plans.llm_key_for(s, ST, 1) == "owner"
+    m = msg("/tester 2", uid=3)                                              # не владелец — ничего
+    await admin.tester_cmd(m, NS(args="2"), ST, sm)
+    m.answer.assert_not_awaited()

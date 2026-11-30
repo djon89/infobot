@@ -50,8 +50,9 @@ async def _download_kb(ctx, user_id: int, video_id: str, summary: bool = False):
 
 
 async def _plan_key(ctx, user_id: int) -> str:
+    """Ключ модели для конспекта: тариф пользователя, а для владельца и его тестовых аккаунтов — «owner»."""
     async with ctx["sessionmaker"]() as db:
-        return await plans.plan_key_for(db, ctx["settings"], user_id)
+        return await plans.llm_key_for(db, ctx["settings"], user_id)
 
 
 async def _first_summary_tip(ctx, user_id: int, chat_id: int, video_id: str):

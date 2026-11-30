@@ -5,6 +5,7 @@
 /reply — ответить пользователю от имени бота              /as — посмотреть на бота глазами тарифа
 /demo — выбрать видео-пример для новичков                 /testapi — проверить модели
 /allow, /deny — пустить человека в закрытый бот или убрать из списка
+/tester — свои тестовые аккаунты: конспекты им делает ваша модель, лимиты — как у пользователей
 """
 import html
 import logging
@@ -64,9 +65,10 @@ async def admin_view(s, settings: Settings, owner_id: int):
         f"🛠 <b>Панель владельца</b> · версия {VERSION}", "",
         f"{'🔓' if public else '🔒'} Доступ: <b>{'открыт для всех' if public else 'только вы и список'}</b>"
         + ("" if public else f" (в списке: {len(await runtime.allowed_ids(s)) + len(set(settings.allowlist_ids))})"),
-        f"👥 Пользователей: {users}, с Премиумом: {premium}", "",
+        f"👥 Пользователей: {users}, с Премиумом: {premium}, тестовых аккаунтов: {len(await runtime.tester_ids(s))}", "",
         "<b>Готовность к запуску</b>",
-        f"{_mark(api_ok)} Ключ API для конспектов другим людям" + ("" if api_ok else " — без него они получат только расшифровку"),
+        f"{_mark(api_ok)} Ключ API для конспектов другим людям" + ("" if api_ok else
+            " — без него они получат только расшифровку (вам и тестовым аккаунтам /tester конспекты приходят)"),
         f"{_mark(proxy_ok, warn=True)} Прокси для расшифровок" + ("" if proxy_ok else " — YouTube может блокировать сервер"),
         f"{_mark(bool(settings.telegram_api_url), warn=True)} Видео одним файлом до 2 ГБ" + ("" if settings.telegram_api_url else
             " — сейчас большие видео приходят частями по 45 МБ (нужны ключи с my.telegram.org)"),
@@ -81,6 +83,7 @@ async def admin_view(s, settings: Settings, owner_id: int):
         f"🤖 Модели: бесплатный — <code>{free_model}</code>, Премиум — <code>{prem_model}</code>", "",
         "<b>Команды</b>",
         "/allow id · /deny id — пустить в закрытый бот или убрать",
+        "/tester id — ваш тестовый аккаунт: доступ и конспекты вашей моделью",
         "/set — изменить лимиты и цену",
         "/grant id [дней] · /revoke id — Премиум вручную",
         "/refund id — вернуть звёзды · /reply id текст — ответить",
@@ -307,6 +310,54 @@ async def allow_cmd(m: Message, command: CommandObject, settings: Settings, sess
             pass
 
 
+@router.message(Command("tester"))
+async def tester_cmd(m: Message, command: CommandObject, settings: Settings, sessionmaker):
+    """/tester 123 [ещё id или @ник] — свои тестовые аккаунты; /tester off 123 — убрать отметку."""
+    if not _is_owner(settings, m.from_user.id):
+        return
+    tokens = _ids(command.args or "")
+    off = bool(tokens) and tokens[0].lower() in ("off", "-", "remove")
+    if off:
+        tokens = tokens[1:]
+    async with sessionmaker() as s:
+        if not tokens:
+            ids = sorted(await runtime.tester_ids(s))
+            rows = []
+            for uid in ids:
+                u = await s.get(User, uid)
+                rows.append(f"• <code>{uid}</code>" + (f" @{html.escape(u.username)}" if u and u.username else ""))
+            await m.answer("🧪 <b>Тестовые аккаунты</b>\n\n" + ("\n".join(rows) if rows else "Пока нет.") +
+                           "\n\nИм открыт доступ, конспекты делает ваша модель (как вам), а лимиты, качество "
+                           "и Премиум — как у обычных пользователей, чтобы можно было всё проверить.\n"
+                           "Добавить: <code>/tester 123456789</code> · убрать: <code>/tester off 123456789</code>")
+            return
+        done, bad = [], []
+        for t in tokens:
+            u = None if t.lstrip("-").isdigit() else await _resolve_user(s, t)
+            uid = int(t) if t.lstrip("-").isdigit() else (u.id if u else None)
+            if uid is None:
+                bad.append(t)
+                continue
+            await runtime.set_tester(s, uid, not off)
+            if not off:
+                await runtime.allow(s, uid, "tester")  # тестовому аккаунту нужен и доступ в закрытый бот
+            done.append(uid)
+        await s.commit()
+    ids = ", ".join(f"<code>{u}</code>" for u in done)
+    text = (f"Сняли отметку «тестовый»: {ids}. Доступ в бот остался — убрать: /deny." if off
+            else f"🧪 Тестовые аккаунты: {ids}. Доступ открыт, конспекты будет делать ваша модель.") if done else ""
+    if bad:
+        text += ("\n" if text else "") + "❌ Не нашёл: " + ", ".join(html.escape(b) for b in bad) + \
+            " — по @нику находятся только те, кто уже писал боту. Нужен числовой ID."
+    await m.answer(text)
+    if not off:
+        for uid in done:
+            try:
+                await m.bot.send_message(uid, "✅ Доступ к боту открыт. Пришлите ссылку на YouTube-видео — сделаю конспект.")
+            except TelegramAPIError:
+                pass
+
+
 @router.message(Command("deny"))
 async def deny_cmd(m: Message, command: CommandObject, settings: Settings, sessionmaker):
     if not _is_owner(settings, m.from_user.id):
@@ -321,6 +372,7 @@ async def deny_cmd(m: Message, command: CommandObject, settings: Settings, sessi
             u = await _resolve_user(s, t) if not t.lstrip("-").isdigit() else None
             uid = u.id if u else (int(t) if t.lstrip("-").isdigit() else None)
             if uid is not None and await runtime.disallow(s, uid):
+                await runtime.set_tester(s, uid, False)
                 removed.append(uid)
             else:
                 missing.append(t)
@@ -362,7 +414,8 @@ async def as_cmd(m: Message, command: CommandObject, settings: Settings, session
         await plans.simulate(s, m.from_user.id, None if arg == "me" else arg)
         await s.commit()
     await m.answer("Вы снова владелец без ограничений." if arg == "me" else
-                   f"🎭 Теперь бот работает для вас как для тарифа «{arg}»: лимиты, качество и модель — как у пользователей. "
+                   f"🎭 Теперь бот работает для вас как для тарифа «{arg}»: лимиты и качество — как у пользователей, "
+                   "конспекты по-прежнему делает ваша модель. "
                    "Вернуться: /as me")
 
 
