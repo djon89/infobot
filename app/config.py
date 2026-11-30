@@ -34,6 +34,8 @@ class Settings(BaseSettings):
 
     # Свой сервер Telegram Bot API: файлы до 2 ГБ вместо 50 МБ
     telegram_api_url: str | None = None  # http://telegram-bot-api:8081
+    telegram_api_id: str | None = None   # коды с my.telegram.org — нужны своему серверу Telegram; боту — только для /admin
+    telegram_api_hash: str | None = None
 
     # Скачивание видео
     downloads_dir: str = "/data/downloads"

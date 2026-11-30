@@ -63,6 +63,12 @@ def _points(vid: str, pts) -> InputRichBlockList:
     return _list([[p["text"], *_tail(vid, p.get("t"))] for p in pts])
 
 
+def idea_title(title: str) -> str:
+    """Заголовок идеи с точкой в конце: «Точка спокойствия исчезла.» — дальше суть отдельным предложением."""
+    title = title.strip()
+    return title if title.endswith((".", "!", "?", "…", ":")) else title + "."
+
+
 def _details(summary, blocks, is_open: bool = False):
     return InputRichBlockDetails(type="details", summary=summary, blocks=blocks, is_open=is_open)
 
@@ -96,10 +102,11 @@ def summary_blocks(meta: VideoMeta, d: dict, transcript_note: str = "", cover_ur
     # Ключевые идеи: суть видна сразу, пояснение и доводы — под раскрывающимся пунктом
     b.append(_h("💡 Ключевые идеи", 2))
     for i, idea in enumerate(d["ideas"], 1):
-        inner = [_p([idea["details"], *_tail(vid, idea.get("t"))])]
-        if idea.get("evidence"):
-            inner.append(_points(vid, idea["evidence"]))
-        b.append(_details([RichTextBold(type="bold", text=f"{i}. {idea['title']}"), " — ", idea["essence"]], inner))
+        # всё раскрывающееся — одним списком: сначала пояснение, затем доводы из видео
+        items = [[idea["details"], *_tail(vid, idea.get("t"))]]
+        items += [[p["text"], *_tail(vid, p.get("t"))] for p in idea.get("evidence") or []]
+        b.append(_details([RichTextBold(type="bold", text=f"{i}. {idea_title(idea['title'])}"), " ", idea["essence"]],
+                          [_list(items)]))
 
     if d.get("table"):
         b += [_h("📊 " + (d["table"].get("caption") or "Сводная таблица"), 2), _table(d["table"])]
@@ -181,8 +188,8 @@ def summary_html(meta: VideoMeta, d: dict) -> str:
     out = [f"<b>📝 {_e(d['headline'])}</b>", f'<i><a href="{meta.url}">{_e(meta.title)}</a></i>', "",
            f"<blockquote>{_e(d['tldr'])}</blockquote>", "", "<b>💡 Ключевые идеи</b>"]
     for i, idea in enumerate(d["ideas"], 1):
-        out += ["", f"<b>{i}. {_e(idea['title'])}</b> — {_e(idea['essence'])}"]
-        inner = [_e(idea["details"]) + _tl(vid, idea.get("t"))]
+        out += ["", f"<b>{i}. {_e(idea_title(idea['title']))}</b> {_e(idea['essence'])}"]
+        inner = [f"• {_e(idea['details'])}{_tl(vid, idea.get('t'))}"]
         inner += [f"• {_e(p['text'])}{_tl(vid, p.get('t'))}" for p in idea.get("evidence") or []]
         out.append("<blockquote expandable>" + "\n".join(inner) + "</blockquote>")
     if d.get("table"):
@@ -240,7 +247,8 @@ def summary_markdown(meta: VideoMeta, d: dict) -> str:
     out += ["", f"**Итог:** {d['short']['bottom_line']}"]
     out += ["", "## 💡 Ключевые идеи"]
     for i, idea in enumerate(d["ideas"], 1):
-        out += ["", f"### {i}. {idea['title']}", "", f"**{idea['essence']}**", "", idea["details"] + tl(idea.get("t")), ""]
+        out += ["", f"### {i}. {idea['title']}", "", f"**{idea['essence']}**", "",
+                f"- {idea['details']}{tl(idea.get('t'))}"]
         out += [f"- {p['text']}{tl(p.get('t'))}" for p in idea.get("evidence") or []]
     if d.get("table"):
         t = d["table"]

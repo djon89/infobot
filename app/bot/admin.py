@@ -28,6 +28,17 @@ log = logging.getLogger(__name__)
 router = Router()
 
 
+def _big_files_line(settings: Settings) -> str:
+    """Коды Telegram (api_id/api_hash с my.telegram.org) и свой сервер Telegram для видео до 2 ГБ."""
+    has_codes = bool(settings.telegram_api_id and settings.telegram_api_hash)
+    if settings.telegram_api_url:
+        return "✅ Коды Telegram (api_id, api_hash) подключены — видео до 2 ГБ приходят одним файлом"
+    if has_codes:
+        return ("❌ Коды Telegram (api_id, api_hash) введены, но бот на них не переключился — "
+                "запустите на сервере install.sh ещё раз")
+    return "⚠️ Коды Telegram (api_id, api_hash) не введены — видео больше 50 МБ приходят частями по 45 МБ"
+
+
 def _is_owner(settings: Settings, user_id: int) -> bool:
     return user_id in settings.owner_ids
 
@@ -67,11 +78,11 @@ async def admin_view(s, settings: Settings, owner_id: int):
         + ("" if public else f" (в списке: {len(await runtime.allowed_ids(s)) + len(set(settings.allowlist_ids))})"),
         f"👥 Пользователей: {users}, с Премиумом: {premium}, тестовых аккаунтов: {len(await runtime.tester_ids(s))}", "",
         "<b>Готовность к запуску</b>",
-        f"{_mark(api_ok)} Ключ API для конспектов другим людям" + ("" if api_ok else
-            " — без него они получат только расшифровку (вам и тестовым аккаунтам /tester конспекты приходят)"),
+        f"{_mark(api_ok)} Ключ Claude API (нейросеть) для конспектов другим людям" + ("" if api_ok else
+            " — без него они получат только расшифровку. Вам и тестовым аккаунтам /tester конспекты приходят. "
+            "Это не коды Telegram с my.telegram.org"),
         f"{_mark(proxy_ok, warn=True)} Прокси для расшифровок" + ("" if proxy_ok else " — YouTube может блокировать сервер"),
-        f"{_mark(bool(settings.telegram_api_url), warn=True)} Видео одним файлом до 2 ГБ" + ("" if settings.telegram_api_url else
-            " — сейчас большие видео приходят частями по 45 МБ (нужны ключи с my.telegram.org)"),
+        _big_files_line(settings),
         f"{_mark(demo_ok, warn=True)} Видео-пример для новичков" + ("" if demo_ok else " — задайте: /demo ссылка"),
         f"{_mark(bool(rt.support_contact), warn=True)} Контакт поддержки" + (f": {html.escape(rt.support_contact)}" if rt.support_contact else " — /set support_contact @ваш_ник"),
         "⭐ Оплата звёздами: настройка не нужна, но проверьте её тестовой покупкой — /as free, затем /premium", "",

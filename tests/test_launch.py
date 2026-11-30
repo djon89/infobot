@@ -125,7 +125,8 @@ async def test_admin_view_set_and_as(sm):
     m = msg("/admin")
     await admin.admin_cmd(m, ST, sm)
     text = m.answer.await_args.args[0]
-    assert "❌ Ключ API" in text and "Видео-пример" in text and "/set" in text
+    assert "❌ Ключ Claude API" in text and "Видео-пример" in text and "/set" in text
+    assert "⚠️ Коды Telegram (api_id, api_hash) не введены" in text
     m = msg("/admin", uid=2)
     await admin.admin_cmd(m, ST, sm)
     m.answer.assert_not_awaited()
@@ -393,3 +394,13 @@ async def test_stats_sources_funnel(sm):
         text = await build_stats(s)
     assert "• tg_ads: 2 → 1 → 1" in text and "• без метки: 1 → 0 → 0" in text
     assert "Премиум сейчас: 1" in text and "Оплат за 30 дн: 1 на 150 ⭐" in text
+
+
+def test_admin_big_files_line_states():
+    from app.bot.admin import _big_files_line
+    assert _big_files_line(Settings(bot_token="1:x")).startswith("⚠️")
+    half = Settings(bot_token="1:x", telegram_api_id="123", telegram_api_hash="abc")
+    assert _big_files_line(half).startswith("❌") and "install.sh" in _big_files_line(half)
+    done = Settings(bot_token="1:x", telegram_api_id="123", telegram_api_hash="abc",
+                    telegram_api_url="http://telegram-bot-api:8081")
+    assert _big_files_line(done).startswith("✅")

@@ -109,9 +109,11 @@ def test_timecode_at_end_and_ideas_collapsible():
     blocks = render.summary_blocks(VideoMeta("dQw4w9WgXcQ", "T", None), SUMMARY)
     details = [b for b in blocks if b.type == "details"]
     first = details[0]
-    assert first.summary[0].text == "1. Недосып опасен для сердца" and first.summary[2].startswith("Меньше 6 часов")
-    para = first.blocks[0].text
-    assert para[0] == "Исследование 4000 взрослых показало связь." and para[-1].text == "▶ 01:15"  # смысл, потом таймкод
+    assert first.summary[0].text == "1. Недосып опасен для сердца." and first.summary[2].startswith("Меньше 6 часов")
+    assert [b.type for b in first.blocks] == ["list"]                                  # всё внутри — один список
+    items = [it.blocks[0].text for it in first.blocks[0].items]
+    assert items[0][0] == "Исследование 4000 взрослых показало связь." and items[0][-1].text == "▶ 01:15"
+    assert items[1][0] == "4000 участников"                                            # пояснение — первый пункт
     titles = [d.summary.text if hasattr(d.summary, "text") else "" for d in details]
     assert any("Критический взгляд" in t for t in titles) and any("Содержание видео" in t for t in titles)
 
@@ -124,3 +126,9 @@ def test_html_fallback_and_markdown_escape():
     h = render.summary_html(meta, SUMMARY)
     assert "A &lt;b&gt; &amp; B" in h and "▶ 01:15" in h
     assert render.ts(3725) == "1:02:05"
+
+
+def test_idea_title_punctuation():
+    from app.render import idea_title
+    assert idea_title("Точка спокойствия исчезла") == "Точка спокойствия исчезла."
+    assert idea_title("Что дальше?") == "Что дальше?" and idea_title(" Итог. ") == "Итог."
