@@ -66,7 +66,8 @@ async def admin_view(s, settings: Settings, owner_id: int):
         "<b>Готовность к запуску</b>",
         f"{_mark(api_ok)} Ключ API для конспектов другим людям" + ("" if api_ok else " — без него они получат только расшифровку"),
         f"{_mark(proxy_ok, warn=True)} Прокси для расшифровок" + ("" if proxy_ok else " — YouTube может блокировать сервер"),
-        f"{_mark(bool(settings.telegram_api_url), warn=True)} Файлы до 2 ГБ" + ("" if settings.telegram_api_url else " — сейчас видео до 50 МБ"),
+        f"{_mark(bool(settings.telegram_api_url), warn=True)} Видео одним файлом до 2 ГБ" + ("" if settings.telegram_api_url else
+            " — сейчас большие видео приходят частями по 45 МБ (нужны ключи с my.telegram.org)"),
         f"{_mark(demo_ok, warn=True)} Видео-пример для новичков" + ("" if demo_ok else " — задайте: /demo ссылка"),
         f"{_mark(bool(rt.support_contact), warn=True)} Контакт поддержки" + (f": {html.escape(rt.support_contact)}" if rt.support_contact else " — /set support_contact @ваш_ник"),
         "⭐ Оплата звёздами: настройка не нужна, но проверьте её тестовой покупкой — /as free, затем /premium", "",

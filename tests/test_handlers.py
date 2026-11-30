@@ -59,10 +59,25 @@ async def test_quality_with_several_tracks_asks_audio(env):
 async def test_quality_too_big_refused(env):
     from dataclasses import asdict
     env["arq"].get.return_value = json.dumps(asdict(summarize_formats(INFO)))
-    c = cb("q:dQw4w9WgXcQ:best")  # 910 МБ > 50 МБ без своего Bot API
-    await handlers.quality_cb(c, env["settings"], env["sessionmaker"], env["arq"])
+    small = Settings(bot_token="1:x", owner_ids=[1], split_max_parts=5)   # 5 частей ≈ 190 МБ — 910 МБ не влезет
+    c = cb("q:dQw4w9WgXcQ:best")
+    await handlers.quality_cb(c, small, env["sessionmaker"], env["arq"])
     assert c.answer.await_args.kwargs.get("show_alert")
     env["arq"].enqueue_job.assert_not_awaited()
+
+
+async def test_big_quality_is_allowed_in_parts(env):
+    """Без своего сервера Telegram файл больше 50 МБ не запрещаем, а присылаем частями."""
+    from dataclasses import asdict
+    probe = asdict(summarize_formats(INFO))
+    probe["audio_tracks"] = []
+    env["arq"].get.return_value = json.dumps(probe)
+    c = cb("q:dQw4w9WgXcQ:best")  # 910 МБ: больше одного файла, но помещается в 30 частей
+    await handlers.quality_cb(c, env["settings"], env["sessionmaker"], env["arq"])
+    assert env["arq"].enqueue_job.await_args.kwargs["quality"] == "best"
+    kbd = handlers.kb.quality_picker("dQw4w9WgXcQ", {"360": 40_000_000, "720": 300_000_000, "best": 5_000_000_000},
+                                     env["settings"].max_download_bytes, None, env["settings"].max_upload_bytes)
+    assert [b.text[:1] for row in kbd.inline_keyboard for b in row] == ["3", "✂", "🚫"]
 
 
 async def test_digest_hour_setting(env):

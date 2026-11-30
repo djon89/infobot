@@ -241,7 +241,8 @@ class Downloader:
 class TooBig(DownloadError):
     def __init__(self, size: int):
         self.size = size
-        super().__init__(f"Файл получается {human_size(size)} — больше лимита Telegram. Выберите качество ниже.")
+        super().__init__(f"Файл получается {human_size(size)} — это слишком много для отправки в Telegram. "
+                         "Выберите качество ниже.")
 
 
 def _url(video_id: str) -> str:

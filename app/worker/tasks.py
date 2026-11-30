@@ -8,7 +8,7 @@ import shutil
 import time
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import BufferedInputFile, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, ReplyParameters
 from sqlalchemy import delete
 
@@ -17,6 +17,7 @@ from app.db import repo
 from app.db.models import DownloadLog, SectionDeepDive, UserProfile, Video, VideoFile, utcnow
 from app.services.downloader import QUALITY_LABELS, DownloadError, human_size
 from app.services.llm.base import LLMError
+from app.services.splitter import split_media
 from app.services.llm.factory import RANK_OWNER
 from app import byo_prompt, library, limits, plans, render, texts
 from app.services.summarizer import deep_dive as llm_deep_dive
@@ -226,14 +227,40 @@ async def probe_video(ctx, *, chat_id: int, video_id: str, status_message_id: in
         await _status(bot, chat_id, status_message_id, "❌ Не удалось получить список качеств.")
         return
     await ctx["redis"].set(f"probe:{video_id}", json.dumps(dataclasses.asdict(p)), ex=3600)
-    await _status(bot, chat_id, status_message_id, f"🎚 <b>{_esc(p.title)}</b>\nВыберите качество:",
-                  reply_markup=kb.quality_picker(video_id, p.sizes, ctx["settings"].max_upload_bytes, max_quality))
+    st = ctx["settings"]
+    part = None if st.telegram_api_url else st.max_upload_bytes  # сколько помещается в один файл
+    text = f"🎚 <b>{_esc(p.title)}</b>\nВыберите качество:"
+    if part and any(part < size <= st.max_download_bytes for size in p.sizes.values()):
+        text += "\n✂️ — больше 50 МБ: пришлю несколькими частями подряд, качество то же."
+    await _status(bot, chat_id, status_message_id, text,
+                  reply_markup=kb.quality_picker(video_id, p.sizes, st.max_download_bytes, max_quality, part))
+
+
+async def _send_media(bot: Bot, chat_id: int, media, *, is_audio: bool, caption: str | None = None,
+                      title: str | None = None, duration: int | None = None, width: int | None = None,
+                      height: int | None = None, silent: bool = False) -> str:
+    """Отправить видео или аудио и вернуть его file_id. Если Telegram просит подождать — ждём и повторяем."""
+    for attempt in range(3):
+        try:
+            if is_audio:
+                msg = await bot.send_audio(chat_id, media, caption=caption, title=title, duration=duration or None,
+                                           request_timeout=3600, disable_notification=silent)
+                return (msg.audio or msg.document).file_id
+            msg = await bot.send_video(chat_id, media, caption=caption, supports_streaming=True,
+                                       width=width, height=height, duration=duration or None,
+                                       request_timeout=3600, disable_notification=silent)
+            return (msg.video or msg.document).file_id
+        except TelegramRetryAfter as e:
+            if attempt == 2:
+                raise
+            await asyncio.sleep(e.retry_after + 1)
 
 
 async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_id: str,
                          quality: str, audio: str, status_message_id: int):
     bot: Bot = ctx["bot"]
     sm = ctx["sessionmaker"]
+    settings = ctx["settings"]
     label = QUALITY_LABELS.get(quality, quality)
 
     async def finish(ok: bool, err: str | None = None):
@@ -241,20 +268,29 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
             await repo.finish_job(db, job_id, ok, None, err)
             await db.commit()
 
-    # 1. Уже отправляли такой файл — пересылаем мгновенно по file_id
+    async def drop_status():
+        try:
+            await bot.delete_message(chat_id, status_message_id)
+        except TelegramBadRequest:
+            pass
+
+    # 1. Уже отправляли такой файл — пересылаем мгновенно по file_id (несколько id — видео было разрезано на части)
     async with sm() as db:
         cached = await repo.find_video_file(db, video_id, quality, audio)
     if cached:
+        ids = json.loads(cached.file_id) if cached.file_id.startswith("[") else [cached.file_id]
         try:
-            send = bot.send_audio if cached.is_audio else bot.send_video
-            await send(chat_id, cached.file_id)
-            await bot.delete_message(chat_id, status_message_id)
+            for i, fid in enumerate(ids, 1):
+                await _send_media(bot, chat_id, fid, is_audio=cached.is_audio, silent=i > 1,
+                                  caption=f"Часть {i} из {len(ids)}" if len(ids) > 1 else None)
+        except TelegramBadRequest:
+            log.warning("cached file_id for %s is invalid, downloading again", video_id)
+        else:
+            await drop_status()
             await finish(True)
             await _log_download(ctx, user_id=user_id, video_id=video_id, quality=quality,
                                 bytes=cached.size or 0, cached=True)
             return
-        except TelegramBadRequest:
-            log.warning("cached file_id for %s is invalid, downloading again", video_id)
 
     # 2. Скачиваем с прогрессом
     loop = asyncio.get_running_loop()
@@ -279,27 +315,32 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
         os.makedirs(job_dir, exist_ok=True)
         path = os.path.join(job_dir, f"{nice_name(f.title)}.{ext}")
         os.replace(f.path, path)
-        await _status(bot, chat_id, status_message_id, f"⬆️ Отправляю в Telegram ({human_size(f.size)})…")
-        media = (f"file://{path}" if ctx["settings"].telegram_api_url
-                 else FSInputFile(path))
         caption = f"🎬 <a href=\"https://www.youtube.com/watch?v={video_id}\">{_esc(f.title)}</a>"
-        if f.is_audio:
-            msg = await bot.send_audio(chat_id, media, caption=caption, title=f.title,
-                                       duration=f.duration or None, request_timeout=3600)
-            file_id = msg.audio.file_id
+        if f.size <= settings.max_upload_bytes:
+            await _status(bot, chat_id, status_message_id, f"⬆️ Отправляю в Telegram ({human_size(f.size)})…")
+            media = f"file://{path}" if settings.telegram_api_url else FSInputFile(path)
+            file_ids = [await _send_media(bot, chat_id, media, is_audio=f.is_audio, caption=caption, title=f.title,
+                                          duration=f.duration, width=f.width, height=f.height)]
         else:
-            msg = await bot.send_video(chat_id, media, caption=caption, supports_streaming=True,
-                                       width=f.width, height=f.height, duration=f.duration or None,
-                                       request_timeout=3600)
-            file_id = msg.video.file_id if msg.video else msg.document.file_id
+            # Telegram принимает от бота файл до 50 МБ — большое видео режем на части без потери качества
+            await _status(bot, chat_id, status_message_id,
+                          f"✂️ Файл {human_size(f.size)} — больше, чем Telegram принимает одним куском. Делю на части…")
+            parts = await split_media(path, os.path.join(job_dir, "parts"), settings.part_bytes, f.duration, f.is_audio)
+            file_ids, n = [], len(parts)
+            for i, part in enumerate(parts, 1):
+                await _status(bot, chat_id, status_message_id, f"⬆️ Отправляю часть {i} из {n}…")
+                named = os.path.join(job_dir, f"{nice_name(f.title)} — часть {i} из {n}.{ext}")
+                os.replace(part.path, named)
+                file_ids.append(await _send_media(
+                    bot, chat_id, FSInputFile(named), is_audio=f.is_audio, caption=f"{caption}\nЧасть {i} из {n}",
+                    title=f"{f.title} — часть {i} из {n}", duration=part.duration, width=f.width, height=f.height,
+                    silent=i > 1))
+                os.remove(named)  # освобождаем диск по ходу отправки
         async with sm() as db:
-            db.add(VideoFile(video_id=video_id, quality=quality, audio=audio,
-                             is_audio=f.is_audio, file_id=file_id, size=f.size))
+            db.add(VideoFile(video_id=video_id, quality=quality, audio=audio, is_audio=f.is_audio, size=f.size,
+                             file_id=file_ids[0] if len(file_ids) == 1 else json.dumps(file_ids)))
             await db.commit()
-        try:
-            await bot.delete_message(chat_id, status_message_id)
-        except TelegramBadRequest:
-            pass
+        await drop_status()
         await finish(True)
         await _log_download(ctx, user_id=user_id, video_id=video_id, quality=quality, bytes=f.size,
                             via_proxy=f.via_proxy, direct_blocked=f.direct_blocked)

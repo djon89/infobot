@@ -126,3 +126,82 @@ async def test_probe_stores_and_shows_picker(ctx):
     key, raw = ctx["redis"].set.await_args.args
     assert key == "probe:dQw4w9WgXcQ" and len(json.loads(raw)["audio_tracks"]) == 2
     assert ctx["bot"].edit_message_text.await_args.kwargs["reply_markup"] is not None
+
+
+# ---------- большие видео: нарезка на части ----------
+
+async def test_split_keeps_parts_under_limit(tmp_path):
+    import shutil
+    import subprocess
+    if not shutil.which("ffmpeg"):
+        pytest.skip("нет ffmpeg")
+    from app.services.splitter import _duration, parts_needed, split_media
+    src = tmp_path / "in.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+                    "-f", "lavfi", "-i", "sine=frequency=440", "-t", "40", "-c:v", "libx264", "-g", "25",
+                    "-b:v", "300k", "-c:a", "aac", "-b:a", "64k", str(src)], check=True)
+    size = src.stat().st_size
+    limit = size // 3
+    parts = await split_media(str(src), str(tmp_path / "parts"), limit)
+    assert len(parts) >= 3 and all(p.size <= limit for p in parts)
+    assert abs(sum(p.duration for p in parts) - round(_duration(str(src)))) <= 2   # ничего не потеряно
+    assert parts_needed(size, limit) >= 3 and src.exists()                            # исходник не тронут
+
+
+class RealFileDownloader:
+    """Отдаёт настоящий маленький ролик — чтобы проверить нарезку и отправку целиком."""
+
+    def __init__(self, src):
+        self.src, self.calls = src, 0
+
+    async def download(self, video_id, quality, audio, on_progress=None):
+        import shutil
+        self.calls += 1
+        p = os.path.join(os.path.dirname(self.src), f"{video_id}-{quality}.mp4")
+        shutil.copy(self.src, p)
+        return DownloadedFile(p, False, "Большое видео", 40, 320, 180, os.path.getsize(p))
+
+
+async def test_big_video_is_sent_in_parts_and_cached(ctx, tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+    if not shutil.which("ffmpeg"):
+        pytest.skip("нет ffmpeg")
+    src = tmp_path / "src.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+                    "-f", "lavfi", "-i", "sine=frequency=440", "-t", "40", "-c:v", "libx264", "-g", "25",
+                    "-b:v", "300k", "-c:a", "aac", "-b:a", "64k", str(src)], check=True)
+    size = src.stat().st_size
+    monkeypatch.setattr(Settings, "max_upload_bytes", property(lambda self: size // 2))   # «лимит Telegram» меньше файла
+    monkeypatch.setattr(Settings, "part_bytes", property(lambda self: size // 3))
+    work = tmp_path / "work"
+    work.mkdir()
+    shutil.copy(src, work / "src.mp4")
+    ctx["downloader"] = RealFileDownloader(str(work / "src.mp4"))
+    n = {"i": 0}
+
+    async def send_video(chat_id, media, **kw):
+        n["i"] += 1
+        return MagicMock(video=MagicMock(file_id=f"PART{n['i']}"))
+    ctx["bot"].send_video.side_effect = send_video
+
+    kw = dict(user_id=1, chat_id=10, video_id="bigvideo001", quality="720", audio="orig", status_message_id=5)
+    await tasks.download_video(ctx, job_id=1, **kw)
+    calls = ctx["bot"].send_video.await_args_list
+    total = len(calls)
+    assert total >= 3
+    assert [c.kwargs["caption"].split("\n")[-1] for c in calls] == [f"Часть {i} из {total}" for i in range(1, total + 1)]
+    assert os.path.basename(calls[0].args[1].path) == f"Большое видео — часть 1 из {total}.mp4"
+    assert calls[0].kwargs["disable_notification"] is False and calls[1].kwargs["disable_notification"] is True
+    assert all(c.kwargs["duration"] for c in calls[:-1])
+    assert [p for p in os.listdir(work) if p != "src.mp4"] == []                 # временные файлы убраны
+    async with ctx["sessionmaker"]() as s:
+        vf = (await s.execute(VideoFile.__table__.select())).one()
+        assert json.loads(vf.file_id) == [f"PART{i}" for i in range(1, total + 1)] and vf.size == size
+        assert (await s.get(Job, 1)).status == "done"
+
+    await tasks.download_video(ctx, job_id=2, **kw)                             # второй раз — из кэша, все части
+    assert ctx["downloader"].calls == 1
+    again = ctx["bot"].send_video.await_args_list[total:]
+    assert [c.args[1] for c in again] == [f"PART{i}" for i in range(1, total + 1)]
+    assert again[0].kwargs["caption"] == f"Часть 1 из {total}"

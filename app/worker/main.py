@@ -31,7 +31,7 @@ async def startup(ctx, source: str = "worker"):
     ctx["bot"] = make_bot(settings)
     alerts.install(ctx["bot"], settings.owner_ids, source)
     ctx["downloader"] = Downloader(
-        settings.downloads_dir, settings.max_upload_bytes, settings.bgutil_url,
+        settings.downloads_dir, settings.max_download_bytes, settings.bgutil_url,
         settings.ytdlp_proxy or settings.generic_proxy_url or None,
     )
     ctx["feeds"] = FeedClient(settings.generic_proxy_url or None)

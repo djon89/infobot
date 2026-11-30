@@ -28,8 +28,9 @@ def upsell(rt) -> InlineKeyboardMarkup:
 
 
 def quality_picker(video_id: str, sizes: dict[str, int], limit: int,
-                   max_quality: str | None = None) -> InlineKeyboardMarkup:
-    """max_quality — потолок тарифа: качества выше показываются с замком (нажатие объяснит про Премиум)."""
+                   max_quality: str | None = None, part: int | None = None) -> InlineKeyboardMarkup:
+    """limit — сколько бот вообще может отправить; part — сколько помещается в один файл (больше — придёт частями).
+    max_quality — потолок тарифа: качества выше показываются с замком (нажатие объяснит про Премиум)."""
     order = ["360", "480", "720", "1080", "best"]
     rows, row = [], []
     for q in ("360", "480", "720", "1080", "best", "audio"):
@@ -41,6 +42,8 @@ def quality_picker(video_id: str, sizes: dict[str, int], limit: int,
             text = "🔒 " + QUALITY_LABELS[q]
         elif size > limit:
             text = "🚫 " + text
+        elif part and size > part:
+            text = "✂️ " + text
         row.append(B(text=text, callback_data=f"q:{video_id}:{q}"))
         if len(row) == 2:
             rows.append(row)

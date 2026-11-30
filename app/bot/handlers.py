@@ -229,8 +229,9 @@ async def quality_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: Ar
     raw = await arq.get(f"probe:{vid}")
     probe = json.loads(raw) if raw else {}
     size = probe.get("sizes", {}).get(quality, 0)
-    if size > settings.max_upload_bytes:
-        await c.answer("Это качество больше лимита Telegram — выберите пониже.", show_alert=True)
+    if size > settings.max_download_bytes:
+        await c.answer("Такое большое видео не отправить в Telegram даже по частям — выберите качество пониже.",
+                       show_alert=True)
         return
     tracks = probe.get("audio_tracks", [])
     if len(tracks) > 1:

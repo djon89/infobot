@@ -42,9 +42,24 @@ class Settings(BaseSettings):
     default_quality: str = "720"
     default_audio: str = "orig"
 
+    split_max_parts: int = 30  # на сколько частей бот готов резать большое видео, когда лимит файла — 50 МБ
+
     @property
     def max_upload_bytes(self) -> int:
-        return (2000 if self.telegram_api_url else 50) * 1024 * 1024
+        """Самый большой файл, который Telegram примет от бота одним куском."""
+        return 2000 * 1024 * 1024 if self.telegram_api_url else 49_000_000
+
+    @property
+    def part_bytes(self) -> int:
+        """Размер части при нарезке — с запасом до лимита Telegram."""
+        return 45 * 1024 * 1024
+
+    @property
+    def max_download_bytes(self) -> int:
+        """Сколько бот готов скачать и отправить: одним файлом или частями."""
+        if self.telegram_api_url:
+            return self.max_upload_bytes
+        return int(self.part_bytes * 0.85) * self.split_max_parts
 
     # Сводка новых видео с каналов
     default_tz: str = "Europe/Moscow"
