@@ -1,14 +1,17 @@
+from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from app import byo_prompt
+from app import byo_prompt, render
 from app import library as lib
 from app.bot import handlers
 from app.config import Settings
 from app.db import repo
 from app.db.models import Video
 from app.db.session import init_db, make_engine, make_sessionmaker
+from app.services.youtube import VideoMeta
+from tests.helpers import buttons
 
 
 def test_byo_caption_fits_and_has_prompt():
@@ -32,7 +35,11 @@ async def env():
                         summary=json.dumps(SUMMARY, ensure_ascii=False)))
         await s.flush()
         for i in range(10):
-            await lib.add(s, 1, f"v{i:010d}")
+            await lib.add(s, 1, f"v{i:010d}")       # так библиотека выглядела до версии 1.13 — без отметок
+        await s.commit()
+    async with sm() as s:
+        assert await lib.backfill_marks(s) == 10    # разовый перенос: старые записи — конспекты
+        assert await lib.backfill_marks(s) == 0     # второй раз — ничего
         await s.commit()
     yield {"settings": Settings(bot_token="1:x", owner_ids=[1]), "sessionmaker": sm}
     await engine.dispose()
@@ -52,47 +59,93 @@ def cb(data):
     return c
 
 
-async def test_library_list_and_read(env):
-    m = MagicMock(from_user=MagicMock(id=1, username="u", first_name="U", language_code="ru"), answer=AsyncMock())
-    await handlers.library_cmd(m, env["sessionmaker"])
+def _msg(text="/library"):
+    m = MagicMock(text=text, caption=None, answer=AsyncMock(return_value=MagicMock(message_id=7)))
+    m.from_user = MagicMock(id=1, username="u", first_name="U", language_code="ru")
+    m.chat.id, m.message_id = 10, 5
+    m.bot = AsyncMock()
+    return m
+
+
+async def test_library_history_icons_tags_and_filters(env):
+    sm = env["sessionmaker"]
+    async with sm() as s:
+        await lib.mark(s, 1, "v0000000002", "download", "720p")      # скачал — поднялось наверх
+        await lib.mark(s, 1, "v0000000002", "transcript")
+        it = await lib.ensure(s, 1, "v0000000009")                    # без отметок (скачивание не удалось) — не видно
+        s.add(Video(id="vnomarks001", title="Пусто"))
+        await s.flush()
+        await lib.ensure(s, 1, "vnomarks001")
+        assert await lib.tag_for(s, 1, "v0000000002") == "#v003"      # номер — порядковый у человека
+        assert it.id and await lib.tag_for(s, 1, "vnomarks001") == "#v011"
+        await s.commit()
+    m = _msg()
+    await handlers.library_cmd(m, sm)
     text, kw = m.answer.await_args.args[0], m.answer.await_args.kwargs
-    assert "непрочитанных 10 из 10" in text and "стр. 1/2" in text and "/o_10" in text  # новые сверху
+    assert "Библиотека</b> · 10 видео" in text and "стр. 1/2" in text and "Пусто" not in text
+    first = text.split("1️⃣", 1)[1].split("2️⃣")[0]
+    assert "Видео 2" in first and "#v003" in first and "📝 конспект · 📄 расшифровка · ⬇️ 720p" in first
+    assert "<i>Автор разбирает исследования сна." in first            # описание — суть из конспекта
     cbs = [b.callback_data for row in kw["reply_markup"].inline_keyboard for b in row]
-    assert all(len(x.encode()) <= 64 for x in cbs)
+    assert all(len(x.encode()) <= 64 for x in cbs) and "lib:d:0" in cbs and "отмет" not in text.lower()
 
-    await handlers.library_read_cb(cb("lr:10:u:0"), env["sessionmaker"])     # отметить прочитанным
+    c = cb("lib:d:0")                                                  # фильтр «скачанные»
+    await handlers.library_cb(c, sm)
+    t = c.message.edit_text.await_args.args[0]
+    assert "Видео 2" in t and "Видео 5" not in t and "⬇️ скачано" in t
+
+    c = cb("lib:u:0")                                                  # старая кнопка «непрочитанные» — просто все
+    await handlers.library_cb(c, sm)
+    assert "10 видео" in c.message.edit_text.await_args.args[0]
+
+
+async def test_library_search(env):
     async with env["sessionmaker"]() as s:
-        assert (await lib.get(s, 1, 10)).read_at is not None
-        rows, total, unread, *_ = await lib.page(s, 1, True, 0)
-        assert (total, unread) == (10, 9) and all(it.id != 10 for it, _ in rows)
+        (await s.get(Video, "v0000000004")).title = "Как устроена ПАМЯТЬ"
+        await s.commit()
+    m = _msg("/library память")
+    await handlers.library_cmd(m, env["sessionmaker"], NS(args="память"))
+    text = m.answer.await_args.args[0]
+    assert "Поиск «память»" in text and "найдено: 1" in text and "ПАМЯТЬ" in text
 
 
-async def test_read_button_under_summary(env):
-    c = cb("rd:v0000000003:1")
-    await handlers.read_toggle_cb(c, env["settings"], env["sessionmaker"])
-    kbd = c.message.edit_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard
-    assert kbd[-1][0].callback_data == "rd:v0000000003:0"  # кнопка сменилась на «вернуть»
-    async with env["sessionmaker"]() as s:
-        assert (await lib.by_video(s, 1, "v0000000003")).read_at is not None
-
-
-async def test_open_from_library_sends_cached_summary(env):
+async def test_card_from_library_and_old_buttons(env):
     c = cb("lo:4")
     await handlers.library_open_cb(c, env["settings"], env["sessionmaker"])
-    a = c.bot.send_rich_message.await_args
-    assert a.kwargs["rich_message"].blocks[1].text.startswith("Сон важнее")
+    text, kw = c.bot.send_message.await_args.args[1], c.bot.send_message.await_args.kwargs
+    assert "Видео 3" in text and "#v004" in text and "Уже есть: 📝 конспект" in text
+    cbs = buttons(kw["reply_markup"])
+    assert cbs[:4] == ["s:v0000000003", "tr:v0000000003", "dl:v0000000003:d:d", "pick:v0000000003"]
+    assert kw["reply_markup"].inline_keyboard[0][0].text == "📝 Открыть конспект" and "lib:a:0" in cbs
+
+    c = cb("s:v0000000003")                                            # конспект уже есть — открывается сразу
+    arq = AsyncMock()
+    await handlers.summary_cb(c, env["settings"], env["sessionmaker"], arq)
+    assert arq.enqueue_job.await_count == 0
+    blocks = c.bot.send_rich_message.await_args.kwargs["rich_message"].blocks
+    assert blocks[1].text.startswith("Сон важнее") and any(render.is_tag_block(b) for b in blocks)
+
+    c = cb("rd:v0000000003:1")                                         # «прочитано» под старым конспектом
+    await handlers.read_toggle_cb(c, env["settings"], env["sessionmaker"])
+    kbd = buttons(c.message.edit_reply_markup.await_args.kwargs["reply_markup"])
+    assert not any(x.startswith("rd:") for x in kbd) and "tr:v0000000003" in kbd
+
     m = MagicMock(text="/o_999", from_user=MagicMock(id=1), answer=AsyncMock())
     await handlers.library_open_cmd(m, env["settings"], env["sessionmaker"])
     assert "Не нашёл" in m.answer.await_args.args[0]
 
 
-async def test_multiple_links_partial_quota(env):
-    st = Settings(bot_token="1:x", owner_ids=[], free_summaries=2)
-    m = MagicMock(text=" ".join(f"https://youtu.be/{c * 11}" for c in "abcd"), caption=None)
-    m.from_user = MagicMock(id=1, username="u", first_name="U", language_code="ru")
-    m.chat.id, m.message_id = 10, 5
-    m.answer = AsyncMock(return_value=MagicMock(message_id=7))
+async def test_link_shows_choice_instead_of_starting_summary(env, monkeypatch):
+    monkeypatch.setattr(handlers, "fetch_meta", AsyncMock(side_effect=lambda vid, proxy=None: VideoMeta(vid, f"Ролик {vid[0]}", "Автор")))
+    m = _msg(" ".join(f"https://youtu.be/{c * 11}" for c in "ab") + " https://youtu.be/v0000000001")
     arq = AsyncMock()
-    await handlers.on_text(m, st, env["sessionmaker"], arq)
-    assert arq.enqueue_job.await_count == 2
-    assert "Беру в работу 2 видео" in m.answer.await_args_list[0].args[0] and "Ещё 2 не влезли" in m.answer.await_args_list[0].args[0]
+    await handlers.on_text(m, Settings(bot_token="1:x", owner_ids=[]), env["sessionmaker"], arq)
+    assert arq.enqueue_job.await_count == 0                            # ничего не запускаем без выбора
+    cards = m.answer.await_args_list
+    assert len(cards) == 3
+    assert "Ролик a" in cards[0].args[0] and "<i>Автор</i>" in cards[0].args[0] and "Что сделать с видео?" in cards[0].args[0]
+    assert buttons(cards[0].kwargs["reply_markup"]) == ["s:aaaaaaaaaaa", "tr:aaaaaaaaaaa", "dl:aaaaaaaaaaa:d:d",
+                                                        "pick:aaaaaaaaaaa"]
+    assert "Видео 1" in cards[2].args[0] and "Уже есть: 📝 конспект" in cards[2].args[0] and "#v" in cards[2].args[0]
+    async with env["sessionmaker"]() as s:
+        assert (await lib.page(s, 1))[1]["a"] == 10                     # просто посмотреть — в историю не попадает

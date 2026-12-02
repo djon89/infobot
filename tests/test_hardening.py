@@ -29,7 +29,7 @@ from app.worker import tasks
 from tests.helpers import cb, make_db, msg
 
 VID = "dQw4w9WgXcQ"
-ST = Settings(bot_token="1:x", owner_ids=[1], free_summaries=2, free_downloads=1)
+ST = Settings(bot_token="1:x", owner_ids=[1], free_videos=2)
 CLOSED = Settings(bot_token="1:x", owner_ids=[1], access_mode="allowlist", allowlist_ids=[5])
 
 
@@ -165,25 +165,26 @@ async def test_routes_reach_the_right_handlers(sm):
 
 async def test_failed_enqueue_does_not_burn_quota(sm):
     arq = AsyncMock()
-    m = msg(f"https://youtu.be/{'a' * 11} https://youtu.be/{'b' * 11}", uid=2)
-    m.answer.side_effect = TelegramNetworkError(method=MagicMock(), message="timeout")
-    with pytest.raises(TelegramNetworkError):
-        await handlers.on_text(m, ST, sm, arq)
+    for data, handler in ((f"tr:{'a' * 11}", handlers.transcript_cb), (f"dl:{'b' * 11}:d:d", handlers.download_cb)):
+        c = cb(data, uid=2)                                       # Telegram не принял «в очереди…»
+        c.message.answer.side_effect = TelegramNetworkError(method=MagicMock(), message="timeout")
+        with pytest.raises(TelegramNetworkError):
+            await handler(c, ST, sm, arq)
     async with sm() as s:
         assert [j.status for j in (await s.execute(select(Job))).scalars()] == ["failed", "failed"]
-        assert await limits.available(s, ST, 2, "summary") == 2
+        assert await limits.available(s, ST, 2) == 2
 
     c = cb(f"s:{VID}", uid=2)                                     # очередь недоступна
     arq.enqueue_job.side_effect = ConnectionError("redis")
     with pytest.raises(ConnectionError):
         await handlers.summary_cb(c, ST, sm, arq)
     async with sm() as s:
-        assert await limits.available(s, ST, 2, "summary") == 2
+        assert await limits.available(s, ST, 2) == 2
 
 
 async def test_cancelled_worker_job_is_released_and_user_is_told(sm):
     async with sm() as s:
-        assert await limits.reserve(s, ST, 2, "summary") is None
+        assert await limits.reserve(s, ST, 2, VID) is None
         job = await repo.create_job(s, 2, VID)
         s.add(Video(id=VID, title="Т", segments=[[0, "x"]], language="en", is_generated=True))
         await s.commit()
@@ -202,7 +203,7 @@ async def test_cancelled_worker_job_is_released_and_user_is_told(sm):
         await task
     async with sm() as s:
         assert (await s.get(Job, job.id)).status == "failed"
-        assert await limits.available(s, ST, 2, "summary") == 2
+        assert await limits.available(s, ST, 2) == 2
     assert "лимит не потрачен" in bot.edit_message_text.await_args.args[0]
 
 
@@ -215,10 +216,10 @@ async def test_demo_deep_dive_is_free_for_newcomers(sm):
         await handlers.deep_cb(cb(f"dd:{VID}:{i}", uid=2), ST, sm, arq)
     assert arq.enqueue_job.await_count == 4
     async with sm() as s:
-        assert (await limits.usage(s, ST, 2)).used["summary"] == 0 and await s.get(UsageWindow, 2) is None
+        assert (await limits.usage(s, ST, 2)).used == 0 and await s.get(UsageWindow, 2) is None
     await handlers.deep_cb(cb(f"dd:{'z' * 11}:0", uid=2), ST, sm, arq)   # обычное видео — считается
     async with sm() as s:
-        assert (await limits.usage(s, ST, 2)).used["summary"] == 1
+        assert (await limits.usage(s, ST, 2)).used == 1
 
 
 # ---------- сводка приходит сама ----------
@@ -386,16 +387,16 @@ async def test_tester_gets_owner_model_but_user_limits(sm, monkeypatch):
         assert await runtime.is_allowed(s, CLOSED, 2) and await runtime.is_tester(s, 2)
         assert (await plans.plan_for(s, ST, 2)).key == "free"               # лимиты — как у бесплатного
         assert await plans.llm_key_for(s, ST, 2) == "owner"                  # а модель — ваша
-        await limits.reserve(s, ST, 2, "summary")
+        await limits.reserve(s, ST, 2, VID)
         job = await repo.create_job(s, 2, VID)
         await s.commit()
     await tasks.process_youtube(ctx, job_id=job.id, user_id=2, chat_id=10, video_id=VID, status_message_id=5)
     assert (owner_llm.calls, free_llm.calls) == (1, 0)
     assert ctx["bot"].send_rich_message.await_count == 1                     # конспект пришёл
 
-    for _ in range(ST.free_summaries - 1):                                   # лимит у тестового настоящий
-        await handlers.summary_cb(cb(f"s:{VID}", uid=2), ST, sm, AsyncMock())
-    c = cb(f"s:{VID}", uid=2)
+    for i in range(ST.free_videos - 1):                                      # лимит у тестового настоящий
+        await handlers.summary_cb(cb(f"s:{i:011d}", uid=2), ST, sm, AsyncMock())
+    c = cb(f"s:{'n' * 11}", uid=2)
     await handlers.summary_cb(c, ST, sm, AsyncMock())
     assert "закончились" in c.message.answer.await_args.args[0]
 

@@ -56,11 +56,12 @@ def chapters_for_part(chapters: list, offset: int, duration: int | None) -> list
 
 def video_caption(*, title: str, url: str, author: str | None = None, description: str = "",
                   chapters: list | None = None, summary_link: str | None = None, bot_link: str | None = None,
-                  bot_name: str = "", promo: str = "", part: int | None = None, parts: int | None = None) -> str:
+                  bot_name: str = "", promo: str = "", part: int | None = None, parts: int | None = None,
+                  tag: str | None = None) -> str:
     """HTML-подпись не длиннее 1024 символов:
 
     🎬 Название (ссылка на YouTube)
-    Канал · Часть 2 из 3
+    Канал · часть 2 из 3 · #v012 (номер в библиотеке — нажатие ищет по чату)
     📝 Конспект этого видео (ссылка в бота — сразу откроет конспект)
 
     Короткое описание
@@ -76,6 +77,8 @@ def video_caption(*, title: str, url: str, author: str | None = None, descriptio
     sub = [f"<i>{html.escape(author[:80])}</i>"] if author else []
     if part and parts:
         sub.append(f"часть {part} из {parts}")
+    if tag:
+        sub.append(tag)
     if sub:
         top.append(" · ".join(sub))
     if summary_link:

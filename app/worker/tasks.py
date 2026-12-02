@@ -43,13 +43,11 @@ async def _download_kb(ctx, user_id: int, video_id: str, summary: bool = False):
         us = await repo.get_user_settings(db, user_id, s.default_quality, s.default_audio)
         plan = await plans.plan_for(db, s, user_id)
         quality = plans.cap_quality(plan, us.quality)  # на кнопке — то качество, которое реально скачается
-        if summary:
-            it = await library.by_video(db, user_id, video_id)
-            video = await db.get(Video, video_id)
+        video = await db.get(Video, video_id) if summary else None
     if summary:
         username, _ = await referrals.bot_identity(ctx["bot"])
         share = referrals.summary_share_url(username, video_id, user_id, video.title if video else "")
-        return kb.summary_actions(video_id, quality, us.audio, read=bool(it and it.read_at), share=share)
+        return kb.summary_actions(video_id, quality, us.audio, share=share)
     return kb.video_actions(video_id, quality, us.audio)
 
 
@@ -153,32 +151,108 @@ async def _cancelled(ctx, job_id: int, chat_id: int, status_message_id: int):
         log.exception("could not mark cancelled job %s", job_id)
 
 
-async def _send_transcript(bot: Bot, chat_id: int, title: str, data: bytes, filename: str, reply_to: int | None):
+async def _send_transcript(bot: Bot, chat_id: int, title: str, data: bytes, filename: str, reply_to: int | None,
+                           tag: str | None = None, reply_markup=None):
     """Файл расшифровки + инструкция и промпт для своей нейросети (свёрнутая цитата, копируется нажатием)."""
-    caption = byo_prompt.caption_html(title)
+    caption = byo_prompt.caption_html(title, tag)
     doc = BufferedInputFile(data, filename=filename)
     # если человек удалил своё сообщение со ссылкой — отправляем без «ответа на»
     reply = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True) if reply_to else None
     if byo_prompt.fits_caption(caption):
         try:
-            await bot.send_document(chat_id, doc, caption=caption, reply_parameters=reply)
+            await bot.send_document(chat_id, doc, caption=caption, reply_parameters=reply, reply_markup=reply_markup)
             return
         except TelegramBadRequest as e:
             log.warning("transcript caption rejected (%s)", e)
             doc = BufferedInputFile(data, filename=filename)
-    await bot.send_document(chat_id, doc, caption="📄 Расшифровка", reply_parameters=reply)
+    await bot.send_document(chat_id, doc, caption="📄 Расшифровка" + (f" · 🔖 {tag}" if tag else ""),
+                            reply_parameters=reply)
     try:
-        await bot.send_message(chat_id, caption, disable_web_page_preview=True)
+        await bot.send_message(chat_id, caption, disable_web_page_preview=True, reply_markup=reply_markup)
     except TelegramBadRequest:
-        await bot.send_message(chat_id, byo_prompt.INTRO + "\n\n<pre>" + html.escape(byo_prompt.prompt_for(title)) + "</pre>")
+        await bot.send_message(chat_id, byo_prompt.INTRO + "\n\n<pre>" + html.escape(byo_prompt.prompt_for(title)) + "</pre>",
+                               reply_markup=reply_markup)
+
+
+async def _get_transcript(ctx, video_id: str):
+    """Расшифровка из кэша или с YouTube → (VideoMeta, Transcript)."""
+    sm = ctx["sessionmaker"]
+    async with sm() as db:
+        video = await db.get(Video, video_id)
+        transcript = repo.video_transcript(video)
+        meta = VideoMeta(video_id, video.title, video.author) if video else None
+    if transcript is None:
+        if meta is None or meta.title == video_id:
+            meta = await fetch_meta(video_id, ctx["settings"].generic_proxy_url or None)
+        transcript = await ctx["transcripts"].get(video_id)
+        async with sm() as db:
+            await repo.save_transcript(db, meta, transcript)
+            await db.commit()
+    return meta, transcript
+
+
+def _transcript_file(meta: VideoMeta, transcript) -> tuple[bytes, str]:
+    kind = "авто-субтитры" if transcript.is_generated else "субтитры автора"
+    header = f"{meta.title}\n{meta.url}\nЯзык: {transcript.language} ({kind})\n\n"
+    return (header + transcript.as_timestamped()).encode(), safe_filename(meta.title, "расшифровка.txt")
+
+
+async def _library_tag(ctx, user_id: int, video_id: str, kind: str, detail: str | None = None) -> str:
+    """Отметить в библиотеке, что сделано с видео, и вернуть его номер-хештег (#v012)."""
+    async with ctx["sessionmaker"]() as db:
+        await library.mark(db, user_id, video_id, kind, detail)
+        tag = await library.tag_for(db, user_id, video_id)
+        await db.commit()
+    return tag
+
+
+async def make_transcript(ctx, *, job_id: int, user_id: int, chat_id: int, video_id: str,
+                          status_message_id: int, reply_to: int | None = None):
+    """Только расшифровка: файл с текстом видео и таймкодами + промпт для своей нейросети."""
+    bot: Bot = ctx["bot"]
+    sm = ctx["sessionmaker"]
+
+    async def finish(ok: bool, err: str | None = None):
+        async with sm() as db:
+            await repo.finish_job(db, job_id, ok, None, err)
+            await db.commit()
+
+    try:
+        await _status(bot, chat_id, status_message_id, "⏳ Получаю расшифровку…")
+        meta, transcript = await _get_transcript(ctx, video_id)
+        tag = await _library_tag(ctx, user_id, video_id, "transcript")
+        data, name = _transcript_file(meta, transcript)
+        st = ctx["settings"]
+        async with sm() as db:
+            us = await repo.get_user_settings(db, user_id, st.default_quality, st.default_audio)
+            quality = plans.cap_quality(await plans.plan_for(db, st, user_id), us.quality)
+            has_summary = await library.has(db, user_id, video_id, "summary")
+        await _send_transcript(bot, chat_id, meta.title, data, name, reply_to, tag=tag,
+                               reply_markup=kb.after_transcript(video_id, quality, us.audio, has_summary))
+        try:
+            await bot.delete_message(chat_id, status_message_id)
+        except TelegramBadRequest:
+            pass
+        await finish(True)
+        await _referral_activated(ctx, user_id)
+    except asyncio.CancelledError:
+        await asyncio.shield(_cancelled(ctx, job_id, chat_id, status_message_id))
+        raise
+    except TranscriptError as e:
+        await _status(bot, chat_id, status_message_id, f"❌ {e}\nЛимит не потрачен.")
+        await finish(False, repr(e))
+    except Exception as e:  # noqa: BLE001
+        log.exception("transcript job %s failed", job_id)
+        await _status(bot, chat_id, status_message_id, "❌ Не получилось получить расшифровку. Попробуйте позже.")
+        await finish(False, repr(e))
 
 
 async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video_id: str,
                           status_message_id: int, reply_to: int | None = None):
     bot: Bot = ctx["bot"]
     sm = ctx["sessionmaker"]
-    s = ctx["settings"]
     llm_name = None
+    meta = transcript = None
 
     async def fail(text: str, err: str):
         await _status(bot, chat_id, status_message_id, f"❌ {text}",
@@ -188,23 +262,9 @@ async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video
             await db.commit()
 
     try:
-        # 1. Расшифровка (из кэша или с YouTube)
+        # 1. Расшифровка (из кэша или с YouTube) — конспект пишется по ней; сам файл присылается отдельной кнопкой
         await _status(bot, chat_id, status_message_id, "⏳ Получаю расшифровку…")
-        async with sm() as db:
-            video = await db.get(Video, video_id)
-            transcript = repo.video_transcript(video)
-            meta = VideoMeta(video_id, video.title, video.author) if video else None
-        if transcript is None:
-            meta = await fetch_meta(video_id, s.generic_proxy_url or None)
-            transcript = await ctx["transcripts"].get(video_id)
-            async with sm() as db:
-                await repo.save_transcript(db, meta, transcript)
-                await db.commit()
-
-        kind = "авто-субтитры" if transcript.is_generated else "субтитры автора"
-        header = f"{meta.title}\n{meta.url}\nЯзык: {transcript.language} ({kind})\n\n"
-        await _send_transcript(bot, chat_id, meta.title, (header + transcript.as_timestamped()).encode(),
-                               safe_filename(meta.title, "расшифровка.txt"), reply_to)
+        meta, transcript = await _get_transcript(ctx, video_id)
 
         # 2. Конспект (из кэша или от модели)
         await _status(bot, chat_id, status_message_id, texts.WRITING_SUMMARY)
@@ -232,18 +292,17 @@ async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video
                     await db.execute(delete(SectionDeepDive).where(SectionDeepDive.video_id == video_id))
                     await db.commit()
 
+        tag = await _library_tag(ctx, user_id, video_id, "summary")
         await bot.send_document(
             chat_id,
             BufferedInputFile(render.summary_markdown(meta, summary).encode(),
                               filename=safe_filename(meta.title, "конспект.md")),
+            caption=f"📝 Конспект файлом · 🔖 {tag}",
         )
-        async with sm() as db:
-            await library.add(db, user_id, video_id)
-            await db.commit()
         note = " (авто-субтитры)" if transcript.is_generated else ""
         cover = await pick_thumbnail(video_id)
-        await send_article(bot, chat_id, render.summary_blocks(meta, summary, note, cover),
-                           render.summary_html(meta, summary),
+        await send_article(bot, chat_id, render.summary_blocks(meta, summary, note, cover, tag),
+                           render.summary_html(meta, summary, tag),
                            reply_markup=await _download_kb(ctx, user_id, video_id, summary=True),
                            reply_to=reply_to)
         try:
@@ -262,7 +321,18 @@ async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video
     except TranscriptError as e:
         await fail(f"{e}\nВ лимит эта попытка не засчитана — пришлите другую ссылку.", repr(e))
     except LLMError as e:
-        await fail(f"Расшифровку отправил, а конспект не получился: {e}", repr(e))
+        # конспект не получился — отдаём хотя бы расшифровку: её можно разобрать в своей нейросети
+        sent = False
+        if transcript is not None:
+            try:
+                data, name = _transcript_file(meta, transcript)
+                await _send_transcript(bot, chat_id, meta.title, data, name, reply_to)
+                sent = True
+            except Exception:  # noqa: BLE001
+                log.exception("fallback transcript for %s failed", video_id)
+        await fail(f"Конспект не получился: {e}" + ("\nПрислал расшифровку — её можно разобрать в своей нейросети "
+                                                    "по промпту из подписи." if sent else "")
+                   + "\nЛимит не потрачен.", repr(e))
     except Exception as e:  # noqa: BLE001
         log.exception("job %s failed", job_id)
         await fail("Что-то пошло не так. Попробуйте ещё раз позже.", repr(e))
@@ -333,7 +403,25 @@ async def _send_media(bot: Bot, chat_id: int, media, *, is_audio: bool, caption:
             caption = fallback_caption
 
 
-async def _captioner(ctx, user_id: int, video_id: str, f=None):
+async def _mark_download(ctx, user_id: int, video_id: str, quality: str, title: str | None = None,
+                         author: str | None = None) -> str | None:
+    """Скачанное видео — в библиотеку с отметкой ⬇️ и качеством; вернуть номер-хештег."""
+    try:
+        async with ctx["sessionmaker"]() as db:
+            if title is None and (extra := await db.get(VideoExtra, video_id)):
+                title, author = extra.title, extra.author
+            await repo.ensure_video(db, video_id, title, author)
+            await library.mark(db, user_id, video_id, "download", "звук" if quality == "audio" else
+                               QUALITY_LABELS.get(quality, quality))
+            tag = await library.tag_for(db, user_id, video_id)
+            await db.commit()
+        return tag
+    except Exception:  # noqa: BLE001 — библиотека не должна мешать отправке видео
+        log.exception("library mark for %s failed", video_id)
+        return None
+
+
+async def _captioner(ctx, user_id: int, video_id: str, f=None, tag: str | None = None):
     """Готовит подписи к видео: название, описание, таймкоды, ссылки на конспект и на бота.
     f — только что скачанный файл (его описание и главы сохраняем для повторных отправок из кэша)."""
     settings = ctx["settings"]
@@ -370,15 +458,15 @@ async def _captioner(ctx, user_id: int, video_id: str, f=None):
             title=title, url=url + (f"&t={offset}s" if parts and offset else ""), author=author, description=desc,
             chapters=chaps, summary_link=referrals.summary_link(username, video_id, user_id) if username else None,
             bot_link=referrals.ref_link(username, user_id) if username else None, bot_name=name,
-            promo=rt.promo_text, part=part, parts=parts)
+            promo=rt.promo_text, part=part, parts=parts, tag=tag)
 
     return make, captions.simple_caption(title, url)
 
 
-async def _captions_or_plain(ctx, user_id: int, video_id: str, f=None):
+async def _captions_or_plain(ctx, user_id: int, video_id: str, f=None, tag: str | None = None):
     """Подпись не должна мешать отправке видео: при любой ошибке — простая подпись с названием."""
     try:
-        return await _captioner(ctx, user_id, video_id, f)
+        return await _captioner(ctx, user_id, video_id, f, tag)
     except Exception:  # noqa: BLE001
         log.exception("caption for %s failed", video_id)
         plain = captions.simple_caption(f.title if f else video_id, f"https://www.youtube.com/watch?v={video_id}")
@@ -418,7 +506,8 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
         cached = await repo.find_video_file(db, video_id, quality, audio)
     if cached:
         items = _cached_parts(cached.file_id)
-        make, short = await _captions_or_plain(ctx, user_id, video_id)
+        tag = await _mark_download(ctx, user_id, video_id, quality)
+        make, short = await _captions_or_plain(ctx, user_id, video_id, tag=tag)
         n = len(items)
         try:
             for i, (fid, start, dur) in enumerate(items, 1):
@@ -458,7 +547,8 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
         os.makedirs(job_dir, exist_ok=True)
         path = os.path.join(job_dir, f"{nice_name(f.title)}.{ext}")
         os.replace(f.path, path)
-        make, short = await _captions_or_plain(ctx, user_id, video_id, f)
+        tag = await _mark_download(ctx, user_id, video_id, quality, f.title, f.author)
+        make, short = await _captions_or_plain(ctx, user_id, video_id, f, tag)
         if f.size <= settings.max_upload_bytes:
             await _status(bot, chat_id, status_message_id, f"⬆️ Отправляю в Telegram ({human_size(f.size)})…")
             media = f"file://{path}" if settings.telegram_api_url else FSInputFile(path)

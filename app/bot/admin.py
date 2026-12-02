@@ -86,11 +86,10 @@ async def admin_view(s, settings: Settings, owner_id: int):
         f"{_mark(demo_ok, warn=True)} Видео-пример для новичков" + ("" if demo_ok else " — задайте: /demo ссылка"),
         f"{_mark(bool(rt.support_contact), warn=True)} Контакт поддержки" + (f": {html.escape(rt.support_contact)}" if rt.support_contact else " — /set support_contact @ваш_ник"),
         "⭐ Оплата звёздами: настройка не нужна, но проверьте её тестовой покупкой — /as free, затем /premium", "",
-        "<b>Тарифы</b> (окно — " + texts.n_days(rt.window_days) + ")",
-        f"🆓 Бесплатный: {texts.n_summaries(rt.free_summaries)}, {texts.n_downloads(rt.free_downloads)} "
-        f"до {texts.quality_label(rt.free_quality)}, {texts.n_channels(rt.free_channels)}",
-        f"⭐ Премиум: {texts.n_summaries(rt.premium_summaries)}, {texts.n_downloads(rt.premium_downloads)}, "
-        f"{texts.n_channels(rt.premium_channels)} — {texts.price(rt)}",
+        "<b>Тарифы</b> (лимит — новые видео за " + texts.period(rt.limit_days) + "; с видео дальше можно всё)",
+        f"🆓 Бесплатный: {texts.n_videos(rt.free_videos)}, качество до {texts.quality_label(rt.free_quality)}, "
+        f"{texts.n_channels(rt.free_channels)}",
+        f"⭐ Премиум: {texts.n_videos(rt.premium_videos)}, {texts.n_channels(rt.premium_channels)} — {texts.price(rt)}",
         f"🤖 Модели: бесплатный — <code>{free_model}</code>, Премиум — <code>{prem_model}</code>", "",
         "<b>Команды</b>",
         "/allow id · /deny id — пустить в закрытый бот или убрать",
@@ -163,7 +162,7 @@ async def set_cmd(m: Message, command: CommandObject, settings: Settings, sessio
             rows = [f"<code>{k}</code> = <b>{html.escape(str(getattr(rt, k)) or '—')}</b> — {o.title}"
                     for k, o in runtime.OPTIONS.items()]
             await m.answer("⚙️ <b>Настройки</b>\n\n" + "\n".join(rows) +
-                           "\n\nИзменить: <code>/set free_summaries 5</code>")
+                           "\n\nИзменить: <code>/set free_videos 5</code>")
             return
         try:
             value = await runtime.set_value(s, args[0], args[1])

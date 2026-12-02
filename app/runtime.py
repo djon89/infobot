@@ -28,23 +28,19 @@ class Opt:
 
 OPTIONS: dict[str, Opt] = {
     "access_mode": Opt("choice", "Кто может пользоваться ботом", choices=("public", "allowlist")),
-    "window_days": Opt("int", "Длина окна лимитов, дней", 1, 30),
-    "free_summaries": Opt("int", "Бесплатно: конспектов за окно", 0, 1000),
-    "free_downloads": Opt("int", "Бесплатно: скачиваний за окно", 0, 1000),
+    "limit_days": Opt("int", "Длина окна лимитов, дней", 1, 60),
+    "free_videos": Opt("int", "Бесплатно: новых видео за окно", 0, 1000),
     "free_quality": Opt("choice", "Бесплатно: максимум качества", choices=QUALITY_CAPS),
     "free_channels": Opt("int", "Бесплатно: каналов", 0, 5000),
-    "premium_summaries": Opt("int", "Премиум: конспектов за окно", 1, 10000),
-    "premium_downloads": Opt("int", "Премиум: скачиваний за окно", 1, 10000),
+    "premium_videos": Opt("int", "Премиум: новых видео за окно", 1, 10000),
     "premium_channels": Opt("int", "Премиум: каналов", 1, 5000),
     "price_stars": Opt("int", "Цена Премиума, звёзд за 30 дней", 1, 10000),
     "price_rub": Opt("int", "Цена в рублях (только для показа)", 1, 1000000),
     "demo_video_id": Opt("video", "Демо-видео для новых пользователей"),
     "support_contact": Opt("text", "Контакт поддержки (@username)"),
     "stars_help": Opt("text", "Подсказка «как купить звёзды» в /premium", hi=400),
-    "ref_bonus_summaries": Opt("int", "Приглашение: пригласившему конспектов", 0, 1000),
-    "ref_bonus_downloads": Opt("int", "Приглашение: пригласившему скачиваний", 0, 1000),
-    "ref_friend_summaries": Opt("int", "Приглашение: другу конспектов в подарок", 0, 1000),
-    "ref_friend_downloads": Opt("int", "Приглашение: другу скачиваний в подарок", 0, 1000),
+    "ref_bonus_videos": Opt("int", "Приглашение: пригласившему видео в подарок", 0, 1000),
+    "ref_friend_videos": Opt("int", "Приглашение: другу видео в подарок", 0, 1000),
     "ref_month_cap": Opt("int", "Приглашение: максимум бонусов за 30 дней на человека", 0, 10000),
     "share_every": Opt("int", "Напоминать «поделитесь» после каждого N-го конспекта (0 — нет)", 0, 1000),
     "promo_text": Opt("text", "Подпись под скачанным видео: что умеет бот", hi=200),
@@ -52,7 +48,7 @@ OPTIONS: dict[str, Opt] = {
 
 
 class Runtime:
-    """Снимок действующих настроек: rt.free_summaries, rt.access_mode, …"""
+    """Снимок действующих настроек: rt.free_videos, rt.access_mode, …"""
 
     def __init__(self, values: dict):
         self._v = values

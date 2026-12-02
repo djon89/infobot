@@ -16,13 +16,12 @@ async def _invite_view(bot, user, settings: Settings, sessionmaker):
         await repo.upsert_user(s, user)
         rt = await runtime.load(s, settings)
         invited, active = await referrals.stats(s, user.id)
-        bonus_s = await limits.bonus_left(s, user.id, "summary")
-        bonus_d = await limits.bonus_left(s, user.id, "download")
+        bonus = await limits.bonus_left(s, user.id)
         await s.commit()
     if not username:
         return "Не получилось собрать ссылку — попробуйте через минуту.", None
     link = referrals.ref_link(username, user.id)
-    text = referrals.invite_message(rt, link, invited, active, bonus_s, bonus_d)
+    text = referrals.invite_message(rt, link, invited, active, bonus)
     markup = InlineKeyboardMarkup(inline_keyboard=[[
         B(text="📤 Отправить другу", url=referrals.share_url(link, referrals.share_text_bot(rt)))]])
     return text, markup

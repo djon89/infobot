@@ -55,7 +55,7 @@ async def start(m: Message, command: CommandObject, settings: Settings, sessionm
             v = await s.get(Video, shared)
             shared_ready = bool(v and load_summary(v.summary))
             if shared_ready:
-                await library.add(s, uid, shared)  # конспект, которым поделились, — сразу в /library
+                await library.mark(s, uid, shared, "summary")  # конспект, которым поделились, — сразу в /library
         u = await limits.usage(s, settings, uid, rt)
         sub = await plans.active_subscription(s, uid)
         await s.commit()

@@ -16,8 +16,7 @@ SIM_PREFIX = "sim:"  # владелец смотрит на бота глаза�
 class Plan:
     key: str                  # free | premium | owner
     title: str
-    summaries: int | None     # за окно; None — без лимита
-    downloads: int | None
+    videos: int | None        # новых видео за окно; None — без лимита
     max_quality: str | None   # None — любое
     channels: int | None
 
@@ -28,10 +27,10 @@ class Plan:
 
 def build(rt: runtime.Runtime, key: str) -> Plan:
     if key == "owner":
-        return Plan("owner", "Владелец", None, None, None, None)
+        return Plan("owner", "Владелец", None, None, None)
     if key == "premium":
-        return Plan("premium", "Премиум", rt.premium_summaries, rt.premium_downloads, None, rt.premium_channels)
-    return Plan("free", "Бесплатный", rt.free_summaries, rt.free_downloads, rt.free_quality, rt.free_channels)
+        return Plan("premium", "Премиум", rt.premium_videos, None, rt.premium_channels)
+    return Plan("free", "Бесплатный", rt.free_videos, rt.free_quality, rt.free_channels)
 
 
 def _aware(dt: datetime | None) -> datetime | None:

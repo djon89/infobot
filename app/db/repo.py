@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.services.transcript.base import Segment, Transcript
 from app.services.youtube import VideoMeta
 
-from .models import JOB_BUCKETS, Job, JobBonus, User, UserSettings, Video, VideoFile, utcnow
+from .models import Job, JobBonus, User, UserSettings, Video, VideoFile, utcnow
 
 
 async def upsert_user(s: AsyncSession, tg_user) -> User:
@@ -29,16 +29,28 @@ async def jobs_last_24h(s: AsyncSession, user_id: int) -> int:
     return (await s.execute(q)).scalar_one()
 
 
+async def ensure_video(s: AsyncSession, video_id: str, title: str | None, author: str | None = None) -> Video:
+    """Запись о видео (для библиотеки), даже если конспекта и расшифровки ещё нет — например, только скачали."""
+    v = await s.get(Video, video_id)
+    if v is None:
+        v = Video(id=video_id, title=(title or video_id)[:500], author=author)
+        s.add(v)
+        await s.flush()
+    elif title and v.title == video_id:
+        v.title = title[:500]
+    return v
+
+
 async def create_job(s: AsyncSession, user_id: int, target: str, kind: str = "youtube_summary") -> Job:
     j = Job(user_id=user_id, target=target, kind=kind)
     s.add(j)
     await s.flush()
-    # limits.reserve_up_to отметил, сколько задач в этой транзакции оплачено бонусом, — помечаем их
-    bucket = JOB_BUCKETS.get(kind)
-    pending = s.info.get("bonus_pending") or {}
-    if bucket and pending.get((user_id, bucket), 0) > 0:
-        pending[(user_id, bucket)] -= 1
-        s.add(JobBonus(job_id=j.id, user_id=user_id, bucket=bucket))
+    # limits.reserve отметил, что это видео в этой транзакции оплачено бонусом, — помечаем первую задачу по нему
+    key = (user_id, target[:11])
+    pending = s.info.get("bonus_pending") or set()
+    if key in pending:
+        pending.discard(key)
+        s.add(JobBonus(job_id=j.id, user_id=user_id, bucket="video"))
         await s.flush()
     return j
 

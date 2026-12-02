@@ -20,6 +20,7 @@ from aiogram.types import (
     InputRichBlockTable,
     RichBlockTableCell,
     RichTextBold,
+    RichTextHashtag,
     RichTextItalic,
     RichTextUrl,
 )
@@ -90,13 +91,25 @@ def _header_blocks(meta: VideoMeta, d: dict, title_prefix: str = ""):
     return [_h(title_prefix + d["headline"], 1), _p(RichTextItalic(type="italic", text=by))]
 
 
+def tag_block(tag: str):
+    """«🔖 #v012» — номер видео в библиотеке; нажатие ищет по чату всё по этому видео."""
+    return InputRichBlockParagraph(type="paragraph", text=[
+        "🔖 ", RichTextHashtag(type="hashtag", text=tag, hashtag=tag.lstrip("#"))])
+
+
+def is_tag_block(b) -> bool:
+    t = getattr(b, "text", None)
+    return isinstance(t, list) and any(isinstance(x, RichTextHashtag) for x in t)
+
+
 def cover_block(url: str):
     return InputRichBlockPhoto(type="photo", photo=InputMediaPhoto(media=url))
 
 
-def summary_blocks(meta: VideoMeta, d: dict, transcript_note: str = "", cover_url: str | None = None) -> list:
+def summary_blocks(meta: VideoMeta, d: dict, transcript_note: str = "", cover_url: str | None = None,
+                   tag: str | None = None) -> list:
     vid = meta.video_id
-    b = ([cover_block(cover_url)] if cover_url else []) + _header_blocks(meta, d)
+    b = ([cover_block(cover_url)] if cover_url else []) + _header_blocks(meta, d) + ([tag_block(tag)] if tag else [])
     b.append(InputRichBlockBlockQuotation(type="blockquote", blocks=[_p(d["tldr"])]))
 
     # Ключевые идеи: суть видна сразу, пояснение и доводы — под раскрывающимся пунктом
@@ -183,9 +196,10 @@ def _tl(vid: str, sec: int | None) -> str:
     return f'  <a href="{ts_url(vid, sec)}">▶ {ts(sec)}</a>' if sec is not None else ""
 
 
-def summary_html(meta: VideoMeta, d: dict) -> str:
+def summary_html(meta: VideoMeta, d: dict, tag: str | None = None) -> str:
     vid = meta.video_id
-    out = [f"<b>📝 {_e(d['headline'])}</b>", f'<i><a href="{meta.url}">{_e(meta.title)}</a></i>', "",
+    out = [f"<b>📝 {_e(d['headline'])}</b>", f'<i><a href="{meta.url}">{_e(meta.title)}</a></i>'
+           + (f" · 🔖 {tag}" if tag else ""), "",
            f"<blockquote>{_e(d['tldr'])}</blockquote>", "", "<b>💡 Ключевые идеи</b>"]
     for i, idea in enumerate(d["ideas"], 1):
         out += ["", f"<b>{i}. {_e(idea_title(idea['title']))}</b> {_e(idea['essence'])}"]

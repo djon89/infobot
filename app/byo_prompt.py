@@ -20,15 +20,16 @@ def prompt_for(title: str) -> str:
 
 
 INTRO = (
-    "📄 <b>Расшифровка</b> — полный текст видео с таймкодами. Конспект придёт следующим сообщением.\n\n"
+    "📄 <b>Расшифровка</b> — полный текст видео с таймкодами.\n\n"
     "Хотите разобрать видео в своей нейросети (Claude, ChatGPT, Gemini)? Загрузите туда этот файл "
     "и вставьте промпт ниже — получите подробный разбор. Нажмите на цитату, чтобы раскрыть, "
     "и на текст промпта — чтобы скопировать 👇"
 )
 
 
-def caption_html(title: str) -> str:
-    return f"{INTRO}\n<blockquote expandable><code>{html.escape(prompt_for(title))}</code></blockquote>"
+def caption_html(title: str, tag: str | None = None) -> str:
+    head = f"{INTRO}\n<blockquote expandable><code>{html.escape(prompt_for(title))}</code></blockquote>"
+    return head + (f"\n🔖 {tag}" if tag else "")
 
 
 def visible_len(h: str) -> int:

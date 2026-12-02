@@ -22,8 +22,8 @@ async def create_link(bot, rt) -> str:
     from aiogram.types import LabeledPrice
     return await bot.create_invoice_link(
         title="Премиум на 30 дней",
-        description=(f"{rt.premium_summaries} конспектов и {rt.premium_downloads} скачиваний "
-                     f"каждые {rt.window_days} дн., полное качество видео. Автопродление, отмена в любой момент."),
+        description=(f"{rt.premium_videos} видео за {rt.limit_days} дн.: конспект, расшифровка, скачивание в полном "
+                     "качестве. Автопродление, отмена в любой момент."),
         payload=PAYLOAD,
         currency="XTR",
         prices=[LabeledPrice(label="Премиум на 30 дней", amount=rt.price_stars)],

@@ -1,9 +1,10 @@
+import asyncio
 import html
 import json
 
 from aiogram import F, Router
-from aiogram.filters import Command
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.filters import Command, CommandObject
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 from arq.connections import ArqRedis
 
 from app.bot import keyboards as kb
@@ -13,9 +14,9 @@ from app.db import repo
 from app.db import subs_repo as sr
 from app import library, limits, plans, referrals, render, runtime, texts
 from app import posts as pst
-from app.db.models import Digest, Post, Video, utcnow
+from app.db.models import Digest, Post, Video, VideoExtra
 from app.services.summarizer import load_summary
-from app.services.youtube import VideoMeta, pick_thumbnail
+from app.services.youtube import VideoMeta, fetch_meta, pick_thumbnail
 from app.stats import build_stats
 from app.telegram_send import send_article, send_or_edit_rich
 from app.services.downloader import AUDIO_DEFAULTS, QUALITY_LABELS
@@ -26,15 +27,16 @@ router = Router()
 MAX_LINKS = 10  # видео за одно сообщение
 
 HELP = (
-    "Пришлите ссылку на YouTube-видео — я верну:\n"
-    "• 📝 конспект с ключевыми мыслями;\n"
-    "• 📄 полную расшифровку файлом;\n"
-    "• ⬇️ кнопку, чтобы скачать само видео или звук.\n"
+    "Пришлите ссылку на YouTube-видео и выберите, что нужно:\n"
+    "• 📝 конспект с ключевыми мыслями и таймкодами;\n"
+    "• 📄 расшифровка — полный текст видео файлом;\n"
+    "• ⬇️ скачать само видео или звук.\n"
+    "Лимит — на новые видео: с уже обработанным видео дальше можно всё. "
     "Можно прислать сразу несколько ссылок — до 10 за раз.\n\n"
     "Пришлите ссылку на канал — буду следить за новыми видео (без Shorts) "
     "и раз в день присылать одну сводку.\n\n"
     "/digest — что нового на каналах прямо сейчас\n"
-    "/library — все ваши конспекты, отметки «прочитано»\n"
+    "/library — история ваших видео; /library слово — поиск по названию\n"
     "/channels — за кем я слежу\n"
     "/import — взять каналы из подписок вашего YouTube\n"
     "/settings — качество, аудиодорожка, время сводки\n"
@@ -103,19 +105,19 @@ async def settings_cb(c: CallbackQuery, settings: Settings, sessionmaker):
 class Origin:
     """Откуда пришло действие: кнопка или команда /sum_…, /dl_… — дальше обрабатываются одинаково."""
 
-    def __init__(self, user, chat_id: int, reply, alert, ack):
-        self.user, self.chat_id, self.reply, self.alert, self.ack = user, chat_id, reply, alert, ack
+    def __init__(self, user, chat_id: int, reply, alert, ack, bot=None):
+        self.user, self.chat_id, self.reply, self.alert, self.ack, self.bot = user, chat_id, reply, alert, ack, bot
 
     @classmethod
     def from_cb(cls, c: CallbackQuery):
         async def alert(t): await c.answer(t, show_alert=True)
         async def ack(t): await c.answer(t)
-        return cls(c.from_user, c.message.chat.id, c.message.answer, alert, ack)
+        return cls(c.from_user, c.message.chat.id, c.message.answer, alert, ack, c.bot)
 
     @classmethod
     def from_msg(cls, m: Message):
         async def ack(t): pass
-        return cls(m.from_user, m.chat.id, m.answer, m.answer, ack)
+        return cls(m.from_user, m.chat.id, m.answer, m.answer, ack, m.bot)
 
 
 async def _drop_jobs(sessionmaker, jobs) -> None:
@@ -165,7 +167,7 @@ async def _enqueue_download(o, settings: Settings, sessionmaker, arq: ArqRedis,
                 await _deny_quality(o, plan, rt, video_id)
                 return
             quality, capped = plans.cap_quality(plan, quality), True
-        if d := await limits.reserve(s, settings, o.user.id, "download"):
+        if d := await limits.reserve(s, settings, o.user.id, video_id):
             await s.commit()
             await _deny(o, settings, rt, d)
             return
@@ -187,7 +189,15 @@ async def _enqueue_download(o, settings: Settings, sessionmaker, arq: ArqRedis,
 async def _enqueue_summary(o: Origin, settings: Settings, sessionmaker, arq: ArqRedis, vid: str):
     async with sessionmaker() as s:
         await repo.upsert_user(s, o.user)
-        if d := await limits.reserve(s, settings, o.user.id, "summary"):
+        v = await s.get(Video, vid)
+        ready = bool(v and load_summary(v.summary)) and await library.has(s, o.user.id, vid, "summary")
+        await s.commit()
+    if ready:  # конспект у человека уже есть — просто открываем, без очереди
+        await o.ack("Открываю конспект…")
+        await _open_summary(o.bot, o.chat_id, o.user, settings, sessionmaker, vid)
+        return
+    async with sessionmaker() as s:
+        if d := await limits.reserve(s, settings, o.user.id, vid):
             rt = await runtime.load(s, settings)
             await s.commit()
             await _deny(o, settings, rt, d)
@@ -202,6 +212,31 @@ async def _enqueue_summary(o: Origin, settings: Settings, sessionmaker, arq: Arq
     except Exception:
         await _drop_jobs(sessionmaker, [job])
         raise
+
+
+async def _enqueue_transcript(o: Origin, settings: Settings, sessionmaker, arq: ArqRedis, vid: str):
+    async with sessionmaker() as s:
+        await repo.upsert_user(s, o.user)
+        if d := await limits.reserve(s, settings, o.user.id, vid):
+            rt = await runtime.load(s, settings)
+            await s.commit()
+            await _deny(o, settings, rt, d)
+            return
+        job = await repo.create_job(s, o.user.id, vid, kind="transcript")
+        await s.commit()
+    try:
+        await o.ack("Готовлю расшифровку…")
+        status = await o.reply(f"⏳ Расшифровка: https://youtu.be/{vid}", disable_web_page_preview=True)
+        await arq.enqueue_job("make_transcript", job_id=job.id, user_id=o.user.id, chat_id=o.chat_id,
+                              video_id=vid, status_message_id=status.message_id, reply_to=status.message_id)
+    except Exception:
+        await _drop_jobs(sessionmaker, [job])
+        raise
+
+
+@router.callback_query(F.data.startswith("tr:"))
+async def transcript_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRedis):
+    await _enqueue_transcript(Origin.from_cb(c), settings, sessionmaker, arq, c.data.split(":", 1)[1])
 
 
 @router.callback_query(F.data.startswith("dl:"))
@@ -447,14 +482,8 @@ async def sections_cb(c: CallbackQuery, settings: Settings, sessionmaker):
     if not d:
         await c.answer("Конспект устарел — пришлите ссылку ещё раз.", show_alert=True)
         return
-    async with sessionmaker() as s:
-        rt = await runtime.load(s, settings)
-        plan = await plans.plan_for(s, settings, c.from_user.id, rt)
-    note = ""
-    if plan.summaries is not None and vid != rt.demo_video_id:
-        note = "\n<i>Разбор считается как один конспект из лимита.</i>"
     await c.answer()
-    await c.message.answer(f"🔍 Какую часть «{html.escape(meta.title)}» разобрать подробно?{note}",
+    await c.message.answer(f"🔍 Какую часть «{html.escape(meta.title)}» разобрать подробно?",
                            reply_markup=kb.sections_picker(vid, d["sections"]))
 
 
@@ -466,7 +495,7 @@ async def deep_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRe
         rt = await runtime.load(s, settings)
         is_demo = bool(rt.demo_video_id) and vid == rt.demo_video_id
         # разборы в примере для новичков лимит не тратят: человек ещё не сделал ни одного своего конспекта
-        if not is_demo and (d := await limits.reserve(s, settings, c.from_user.id, "summary")):
+        if not is_demo and (d := await limits.reserve(s, settings, c.from_user.id, vid)):
             await s.commit()
             await _deny(Origin.from_cb(c), settings, rt, d)
             return
@@ -497,7 +526,7 @@ async def _open_summary(bot, chat_id: int, user, settings: Settings, sessionmake
     async with sessionmaker() as s:
         v = await s.get(Video, video_id)
         d = load_summary(v.summary if v else None)
-        it = await library.by_video(s, user.id, video_id)
+        tag = await library.tag_for(s, user.id, video_id, create=False)
         quality, audio = await _dl_defaults(s, settings, user.id)
     if not d:
         await bot.send_message(chat_id, f"Конспект «{html.escape(v.title if v else video_id)}» сделан в старом формате.",
@@ -508,62 +537,75 @@ async def _open_summary(bot, chat_id: int, user, settings: Settings, sessionmake
     note = " (авто-субтитры)" if v.is_generated else ""
     username, _ = await referrals.bot_identity(bot)
     share = referrals.summary_share_url(username, video_id, user.id, v.title)
-    await send_article(bot, chat_id, render.summary_blocks(meta, d, note, await pick_thumbnail(video_id)),
-                       render.summary_html(meta, d),
-                       reply_markup=kb.summary_actions(video_id, quality, audio, read=bool(it and it.read_at),
-                                                       share=share))
+    await send_article(bot, chat_id, render.summary_blocks(meta, d, note, await pick_thumbnail(video_id), tag),
+                       render.summary_html(meta, d, tag),
+                       reply_markup=kb.summary_actions(video_id, quality, audio, share=share))
 
 
-async def _library_view(sessionmaker, user_id: int, unread_only: bool, page_no: int):
+async def _video_card(sessionmaker, settings: Settings, user_id: int, vid: str, meta: VideoMeta | None = None,
+                      from_library: bool = False):
+    """Карточка видео: название, описание, что уже сделано, номер-хештег и кнопки действий."""
     async with sessionmaker() as s:
-        rows, total, unread, page_no, pages = await library.page(s, user_id, unread_only, page_no)
-        if unread_only and unread == 0 and total:
-            rows, total, unread, page_no, pages = await library.page(s, user_id, False, 0)
-            unread_only = False  # всё прочитано — показываем все
-    return library.render(rows, total, unread, unread_only, page_no, pages)
+        v = await s.get(Video, vid)
+        ex = await s.get(VideoExtra, vid)
+        mk = (await library.marks_for(s, user_id, [vid])).get(vid, {})
+        tag = await library.tag_for(s, user_id, vid, create=False) if mk else None
+        quality, audio = await _dl_defaults(s, settings, user_id)
+    title = (meta and meta.title != vid and meta.title) or (v and v.title) or (ex and ex.title) or "Видео на YouTube"
+    author = (meta and meta.author) or (v and v.author) or (ex and ex.author)
+    has_summary = "summary" in mk and bool(v and load_summary(v.summary))
+    text = library.card_text(vid, title, author, library.blurb(v, ex, 280), mk, tag)
+    return text, kb.video_card(vid, quality, audio, has_summary, from_library)
+
+
+CARD_PREVIEW = LinkPreviewOptions(prefer_small_media=True)  # обложка видео маленькой картинкой
+
+
+async def _library_view(sessionmaker, user_id: int, flt: str = "a", page_no: int = 0, query: str | None = None):
+    flt = flt if flt in library.FILTERS else "a"  # «u» (непрочитанные) из старых сообщений — теперь просто все
+    async with sessionmaker() as s:
+        rows, counts, page_no, pages = await library.page(s, user_id, flt, page_no, query)
+    return library.render(rows, counts, flt, page_no, pages, query)
 
 
 @router.message(Command("library"))
-async def library_cmd(m: Message, sessionmaker):
+async def library_cmd(m: Message, sessionmaker, command: CommandObject | None = None):
     async with sessionmaker() as s:
         await repo.upsert_user(s, m.from_user)
         await s.commit()
-    text, markup = await _library_view(sessionmaker, m.from_user.id, True, 0)
-    await m.answer(text, reply_markup=markup)
+    query = ((command.args if command else None) or "").strip()[:60] or None
+    text, markup = await _library_view(sessionmaker, m.from_user.id, query=query)
+    await m.answer(text, reply_markup=markup, disable_web_page_preview=True)
 
 
 @router.callback_query(F.data.startswith("lib:"))
 async def library_cb(c: CallbackQuery, sessionmaker):
     _, f, page_no = c.data.split(":")
-    text, markup = await _library_view(sessionmaker, c.from_user.id, f == "u", int(page_no))
+    text, markup = await _library_view(sessionmaker, c.from_user.id, f, int(page_no))
     await c.answer()
-    if c.message.text and c.message.text.startswith("📚"):
+    if c.message.text and c.message.text.startswith(("📚", "🔍")):
         try:
-            await c.message.edit_text(text, reply_markup=markup)
+            await c.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
             return
         except Exception:  # noqa: BLE001 — «не изменилось» и т.п.
             return
-    await c.message.answer(text, reply_markup=markup)
+    await c.message.answer(text, reply_markup=markup, disable_web_page_preview=True)
 
 
 @router.callback_query(F.data.startswith("lr:"))
 async def library_read_cb(c: CallbackQuery, sessionmaker):
-    _, item_id, f, page_no = c.data.split(":")
-    async with sessionmaker() as s:
-        it = await library.get(s, c.from_user.id, int(item_id))
-        if it:
-            it.read_at = None if it.read_at else utcnow()
-            read = bool(it.read_at)
-            await s.commit()
-    if not it:
-        await c.answer()
-        return
-    text, markup = await _library_view(sessionmaker, c.from_user.id, f == "u", int(page_no))
-    await c.answer("✅ Прочитано" if read else "↩️ Вернул в непрочитанные")
+    """Кнопки «прочитано» из старых сообщений: отметок больше нет — просто показываем библиотеку."""
+    text, markup = await _library_view(sessionmaker, c.from_user.id)
+    await c.answer("Отметок «прочитано» больше нет — библиотека теперь история ваших видео")
     try:
-        await c.message.edit_text(text, reply_markup=markup)
+        await c.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
     except Exception:  # noqa: BLE001
         pass
+
+
+async def _open_card(bot, chat_id: int, user, settings: Settings, sessionmaker, video_id: str):
+    text, markup = await _video_card(sessionmaker, settings, user.id, video_id, from_library=True)
+    await bot.send_message(chat_id, text, reply_markup=markup, link_preview_options=CARD_PREVIEW)
 
 
 @router.callback_query(F.data.startswith("lo:"))
@@ -573,8 +615,8 @@ async def library_open_cb(c: CallbackQuery, settings: Settings, sessionmaker):
     if not it:
         await c.answer("Не нашёл в библиотеке", show_alert=True)
         return
-    await c.answer("Открываю…")
-    await _open_summary(c.bot, c.message.chat.id, c.from_user, settings, sessionmaker, it.video_id)
+    await c.answer()
+    await _open_card(c.bot, c.message.chat.id, c.from_user, settings, sessionmaker, it.video_id)
 
 
 @router.message(F.text.regexp(r"^/o_\d+(@\w+)?$"))
@@ -583,28 +625,25 @@ async def library_open_cmd(m: Message, settings: Settings, sessionmaker):
     async with sessionmaker() as s:
         it = await library.get(s, m.from_user.id, item_id)
     if not it:
-        await m.answer("Не нашёл этот конспект в вашей библиотеке.")
+        await m.answer("Не нашёл это видео в вашей библиотеке.")
         return
-    await _open_summary(m.bot, m.chat.id, m.from_user, settings, sessionmaker, it.video_id)
+    await _open_card(m.bot, m.chat.id, m.from_user, settings, sessionmaker, it.video_id)
 
 
 @router.callback_query(F.data.startswith("rd:"))
 async def read_toggle_cb(c: CallbackQuery, settings: Settings, sessionmaker):
-    _, vid, val = c.data.split(":")
+    """Кнопка «прочитано» под старыми конспектами: отметок больше нет — меняем кнопки на новые."""
+    vid = c.data.split(":")[1]
     async with sessionmaker() as s:
-        await repo.upsert_user(s, c.from_user)
-        if not (v := await s.get(Video, vid)):
-            await c.answer()
-            return
-        await library.set_read(s, c.from_user.id, vid, val == "1")
+        v = await s.get(Video, vid)
         quality, audio = await _dl_defaults(s, settings, c.from_user.id)
-        await s.commit()
-    await c.answer("✅ Отмечено прочитанным" if val == "1" else "↩️ Снова в непрочитанных")
+    await c.answer("Отметок «прочитано» больше нет — все видео в /library")
+    if not v:
+        return
     username, _ = await referrals.bot_identity(c.bot)
     share = referrals.summary_share_url(username, vid, c.from_user.id, v.title)
     try:
-        await c.message.edit_reply_markup(reply_markup=kb.summary_actions(vid, quality, audio, read=val == "1",
-                                                                          share=share))
+        await c.message.edit_reply_markup(reply_markup=kb.summary_actions(vid, quality, audio, share=share))
     except Exception:  # noqa: BLE001
         pass
 
@@ -629,40 +668,23 @@ async def on_text(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
         return
     skipped_over_max = max(0, len(ids) - MAX_LINKS)
     ids = ids[:MAX_LINKS]
-    user = m.from_user
-
     async with sessionmaker() as s:
-        await repo.upsert_user(s, user)
-        # берём столько, сколько помещается в лимит тарифа (под блокировкой — параллельные сообщения его не превысят)
-        allowed, d = await limits.reserve_up_to(s, settings, user.id, "summary", len(ids))
-        if d:
-            rt = await runtime.load(s, settings)
-            await s.commit()
-            await _deny(Origin.from_msg(m), settings, rt, d)
-            return
-        jobs = [await repo.create_job(s, user.id, vid) for vid in ids[:allowed]]
+        await repo.upsert_user(s, m.from_user)
+        known = {v.id: v for v in (await s.execute(Video.__table__.select().where(Video.id.in_(ids)))).all()}
         await s.commit()
 
-    started = 0
-    try:
-        if len(ids) > 1 or skipped_over_max:
-            note = f"📥 Беру в работу {len(jobs)} видео — конспекты придут по мере готовности."
-            if allowed < len(ids):
-                note += f"\n⚠️ Ещё {len(ids) - allowed} не влезли в лимит тарифа — /premium."
-            if skipped_over_max:
-                note += f"\n⚠️ За раз — не больше {MAX_LINKS} ссылок, остальные {skipped_over_max} пришлите отдельно."
-            await m.answer(note)
+    async def meta_for(vid: str) -> VideoMeta | None:
+        v = known.get(vid)
+        if v and v.title and v.title != vid:
+            return VideoMeta(vid, v.title, v.author)
+        try:  # название и канал — чтобы человек видел, что это за видео (oEmbed, без ключей)
+            return await asyncio.wait_for(fetch_meta(vid, settings.generic_proxy_url or None), 6)
+        except Exception:  # noqa: BLE001
+            return None
 
-        for job, vid in zip(jobs, ids):
-            status = await m.answer(f"⏳ В очереди: https://youtu.be/{vid}" if len(jobs) > 1 else "⏳ В очереди…",
-                                    disable_web_page_preview=True)
-            await arq.enqueue_job(
-                "process_youtube",
-                job_id=job.id, user_id=user.id, chat_id=m.chat.id,
-                video_id=vid, status_message_id=status.message_id,
-                reply_to=m.message_id,
-            )
-            started += 1
-    except Exception:
-        await _drop_jobs(sessionmaker, jobs[started:])  # что не запустилось — не должно тратить лимит
-        raise
+    metas = await asyncio.gather(*(meta_for(v) for v in ids))
+    if skipped_over_max:
+        await m.answer(f"⚠️ За раз — не больше {MAX_LINKS} ссылок, остальные {skipped_over_max} пришлите отдельно.")
+    for vid, meta in zip(ids, metas):  # на каждое видео — карточка с выбором: конспект, расшифровка, скачать
+        text, markup = await _video_card(sessionmaker, settings, m.from_user.id, vid, meta)
+        await m.answer(text, reply_markup=markup, link_preview_options=CARD_PREVIEW)

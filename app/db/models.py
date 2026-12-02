@@ -225,7 +225,6 @@ class UserProfile(Base):
 
 
 # какая задача в какую «корзину» лимита попадает
-JOB_BUCKETS = {"youtube_summary": "summary", "deep_dive": "summary", "youtube_video": "download"}
 
 
 class Referral(Base):
@@ -240,18 +239,20 @@ class Referral(Base):
 
 
 class BonusGrant(Base):
-    """Начисленные бонусные конспекты и скачивания (за приглашения, подарки). Тратятся, когда кончился лимит окна."""
+    """Начисленные бонусные видео (за приглашения, подарки). Тратятся, когда кончился лимит окна.
+    Колонка в базе называется summaries (с версии 1.12, когда бонусы были отдельно на конспекты и скачивания);
+    downloads больше не используется."""
     __tablename__ = "bonus_grants"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), index=True)
-    summaries: Mapped[int] = mapped_column(Integer, default=0)
+    videos: Mapped[int] = mapped_column("summaries", Integer, default=0)
     downloads: Mapped[int] = mapped_column(Integer, default=0)
     reason: Mapped[str] = mapped_column(String(32))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class JobBonus(Base):
-    """Задача, оплаченная бонусом. Неудачная задача бонус не тратит (считаются только выполненные)."""
+    """Первая задача по новому видео, оплаченному бонусом. Неудачная задача бонус не тратит."""
     __tablename__ = "job_bonus"
     job_id: Mapped[int] = mapped_column(Integer, ForeignKey("jobs.id"), primary_key=True)
     user_id: Mapped[int] = mapped_column(BigInteger, index=True)
@@ -266,3 +267,14 @@ class VideoExtra(Base):
     author: Mapped[str | None] = mapped_column(Text)
     description: Mapped[str | None] = mapped_column(Text)
     chapters: Mapped[list | None] = mapped_column(JSON)  # [[секунда, название], ...]
+
+
+class LibraryMark(Base):
+    """Что человек делал с видео из своей библиотеки: summary — конспект, transcript — расшифровка,
+    download — скачал (detail — качество). По этим отметкам библиотека рисует значки 📝 📄 ⬇️."""
+    __tablename__ = "library_marks"
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), primary_key=True)
+    video_id: Mapped[str] = mapped_column(String(16), ForeignKey("videos.id"), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), primary_key=True)
+    detail: Mapped[str | None] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

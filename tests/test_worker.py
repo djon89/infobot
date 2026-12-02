@@ -8,6 +8,7 @@ from app.db.models import Job, Video
 from app.db.session import init_db, make_engine, make_sessionmaker
 from app.services.transcript.base import NoTranscript, Segment, Transcript
 from app.services.youtube import VideoMeta
+from app import library, render
 from app.worker import tasks
 from tests.helpers import FakeRouter
 
@@ -52,19 +53,19 @@ async def test_full_flow_and_cache(ctx):
     kw = dict(user_id=1, chat_id=10, video_id="dQw4w9WgXcQ", status_message_id=5, reply_to=4)
     await tasks.process_youtube(ctx, job_id=1, **kw)
     bot = ctx["bot"]
-    assert bot.send_document.await_count == 2
-    names = [c.args[1].filename for c in bot.send_document.await_args_list]
-    assert names == ["Тест — расшифровка.txt", "Тест — конспект.md"]
-    txt = bot.send_document.await_args_list[0].args[1].data.decode()
-    assert "[01:01] world" in txt
+    assert bot.send_document.await_count == 1                       # расшифровку конспект больше не присылает
+    doc = bot.send_document.await_args_list[0]
+    assert doc.args[1].filename == "Тест — конспект.md" and "#v001" in doc.kwargs["caption"]
     rich = bot.send_rich_message.await_args
     blocks = rich.kwargs["rich_message"].blocks
     assert blocks[0].type == "photo" and blocks[0].photo.media.endswith("/dQw4w9WgXcQ/maxresdefault.jpg")
     assert blocks[1].type == "heading" and blocks[1].text.startswith("Сон важнее")
+    assert render.is_tag_block(blocks[3]) and blocks[3].text[1].hashtag == "v001"   # «🔖 #v001» — поиск по чату
     assert any(b.type == "table" for b in blocks)
     cbs = [b.callback_data for row in rich.kwargs["reply_markup"].inline_keyboard for b in row]
-    assert cbs[:2] == ["sh:dQw4w9WgXcQ", "dp:dQw4w9WgXcQ"]
-    md = bot.send_document.await_args_list[1].args[1].data.decode()
+    assert cbs[:2] == ["sh:dQw4w9WgXcQ", "dp:dQw4w9WgXcQ"] and "tr:dQw4w9WgXcQ" in cbs
+    assert not any((x or "").startswith("rd:") for x in cbs)       # отметок «прочитано» больше нет
+    md = doc.args[1].data.decode()
     assert "## 💡 Ключевые идеи" in md and "## ⚡ Коротко" in md and "(https://youtu.be/dQw4w9WgXcQ?t=75)" in md
 
     # второй запрос того же видео — из кэша, без YouTube и без LLM
@@ -90,8 +91,31 @@ async def test_no_api_key_still_sends_transcript(ctx):
     from app.services.llm.factory import LLMRouter
     ctx["llm"] = LLMRouter(Settings(bot_token="1:x", owner_ids=[999], anthropic_api_key=None))
     await tasks.process_youtube(ctx, job_id=1, user_id=1, chat_id=10, video_id="dQw4w9WgXcQ", status_message_id=5)
-    assert ctx["bot"].send_document.await_count == 1  # расшифровка ушла
-    assert "не настроены" in ctx["bot"].edit_message_text.await_args.args[0]
+    doc = ctx["bot"].send_document.await_args
+    assert ctx["bot"].send_document.await_count == 1 and doc.args[1].filename.endswith("расшифровка.txt")  # хоть так
+    status = ctx["bot"].edit_message_text.await_args.args[0]
+    assert "не настроены" in status and "Прислал расшифровку" in status and "Лимит не потрачен" in status
+    async with ctx["sessionmaker"]() as s:
+        assert (await library.page(s, 1))[1]["a"] == 0                # не получилось — в историю не попадает
+
+
+async def test_transcript_only(ctx):
+    await tasks.make_transcript(ctx, job_id=1, user_id=1, chat_id=10, video_id="dQw4w9WgXcQ", status_message_id=5)
+    doc = ctx["bot"].send_document.await_args
+    assert "[01:01] world" in doc.args[1].data.decode() and doc.args[1].filename == "Тест — расшифровка.txt"
+    assert "🔖 #v001" in doc.kwargs["caption"] and "Сделай подробный разбор" in doc.kwargs["caption"]
+    assert [b.callback_data for row in doc.kwargs["reply_markup"].inline_keyboard for b in row] == [
+        "s:dQw4w9WgXcQ", "dl:dQw4w9WgXcQ:d:d"]                     # что ещё можно сделать с видео
+    assert ctx["_llm"].calls == 0                                     # нейросеть не нужна
+    async with ctx["sessionmaker"]() as s:
+        assert (await s.get(Job, 1)).status == "done"
+        assert (await library.marks_for(s, 1, ["dQw4w9WgXcQ"]))["dQw4w9WgXcQ"] == {"transcript": None}
+
+    ctx["transcripts"].get = AsyncMock(side_effect=NoTranscript("У этого видео нет субтитров."))
+    await tasks.make_transcript(ctx, job_id=2, user_id=1, chat_id=10, video_id="x" * 11, status_message_id=5)
+    assert "нет субтитров" in ctx["bot"].edit_message_text.await_args.args[0]
+    async with ctx["sessionmaker"]() as s:
+        assert (await s.get(Job, 2)).status == "failed"
 
 
 
@@ -148,6 +172,20 @@ async def test_cover_rejected_retries_without_it(ctx):
         return MagicMock()
     ctx["bot"].send_rich_message.side_effect = fake_rich
     await tasks.process_youtube(ctx, job_id=1, user_id=1, chat_id=10, video_id="dQw4w9WgXcQ", status_message_id=5)
-    assert calls[0][0] == "photo" and "photo" not in calls[1]
+    assert calls[0][0] == "photo" and "photo" not in calls[1] and len(calls) == 2   # хештег не трогали
     sent = [c.args[1] for c in ctx["bot"].send_message.await_args_list]
     assert not any("Ключевые идеи" in t for t in sent)  # до HTML-запасного дело не дошло
+
+
+async def test_rejected_hashtag_is_dropped_but_cover_kept(ctx):
+    from aiogram.exceptions import TelegramBadRequest
+    calls = []
+
+    async def fake_rich(chat_id, rich_message, **kw):
+        calls.append(rich_message.blocks)
+        if any(render.is_tag_block(b) for b in rich_message.blocks):
+            raise TelegramBadRequest(method=MagicMock(), message="ENTITY_TEXT_INVALID")
+        return MagicMock()
+    ctx["bot"].send_rich_message.side_effect = fake_rich
+    await tasks.process_youtube(ctx, job_id=1, user_id=1, chat_id=10, video_id="dQw4w9WgXcQ", status_message_id=5)
+    assert len(calls) == 2 and calls[1][0].type == "photo" and not any(render.is_tag_block(b) for b in calls[1])

@@ -19,13 +19,13 @@ class Settings(BaseSettings):
     allowlist_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
 
     # Тарифы и лимиты — значения по умолчанию; владелец меняет их в боте командой /set (см. app/runtime.py)
-    window_days: int = 3            # длина окна лимитов
-    free_summaries: int = 3         # конспектов и разборов за окно, бесплатный тариф
-    free_downloads: int = 2         # скачиваний за окно
+    # Лимит — на видео: новое видео тратит одну единицу, а дальше с ним можно всё (конспект, расшифровка,
+    # скачивание, разборы). Окно лимитов открывается первым запросом и длится limit_days дней.
+    limit_days: int = 7             # длина окна лимитов
+    free_videos: int = 3            # новых видео за окно, бесплатный тариф
     free_quality: str = "360"       # максимум качества скачивания
     free_channels: int = 5          # каналов под наблюдением
-    premium_summaries: int = 20
-    premium_downloads: int = 10
+    premium_videos: int = 50
     premium_channels: int = 100
     price_stars: int = 150          # цена Премиума за 30 дней в Telegram Stars
     price_rub: int = 290            # сколько это примерно в рублях — только для показа
@@ -33,10 +33,8 @@ class Settings(BaseSettings):
     stars_help: str | None = None       # подсказка «как купить звёзды» в /premium
 
     # «Приведи друга»: бонусы тратятся, когда кончился лимит окна
-    ref_bonus_summaries: int = 5    # пригласившему — когда друг сделал первый конспект или скачивание
-    ref_bonus_downloads: int = 5
-    ref_friend_summaries: int = 2   # другу — сразу при первом запуске по ссылке
-    ref_friend_downloads: int = 2
+    ref_bonus_videos: int = 5       # пригласившему — когда друг обработал первое видео
+    ref_friend_videos: int = 2      # другу — сразу при первом запуске по ссылке
     ref_month_cap: int = 20         # сколько приглашений за 30 дней приносят бонус одному человеку
     share_every: int = 5            # напоминать «поделитесь» после каждого N-го конспекта (0 — не напоминать)
     promo_text: str = "конспекты YouTube-видео, расшифровки и скачивание видео в Telegram"

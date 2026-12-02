@@ -1,4 +1,6 @@
 """Инлайн-кнопки. callback_data ≤ 64 байт:
+s:<vid>                — конспект (если уже есть у человека — открыть)
+tr:<vid>               — расшифровка
 dl:<vid>:<q|d>:<a|d>   — скачать (d = по умолчанию)
 pick:<vid>             — выбрать качество
 q:<vid>:<q>            — выбрано качество → выбор дорожки или сразу скачивание
@@ -11,11 +13,8 @@ from app.services.downloader import AUDIO_DEFAULTS, QUALITY_LABELS, AudioTrack, 
 
 
 def video_actions(video_id: str, quality: str, audio: str) -> InlineKeyboardMarkup:
-    label = QUALITY_LABELS.get(quality, quality)
-    if quality != "audio" and audio != "orig":
-        label += f", {AUDIO_DEFAULTS.get(audio, audio)}"
     return InlineKeyboardMarkup(inline_keyboard=[
-        [B(text=f"⬇️ Скачать ({label})", callback_data=f"dl:{video_id}:d:d"),
+        [B(text=f"⬇️ Скачать ({_dl_label(quality, audio)})", callback_data=f"dl:{video_id}:d:d"),
          B(text="🎚 Выбрать качество", callback_data=f"pick:{video_id}")],
         [B(text="➕ Следить за каналом", callback_data=f"fv:{video_id}")],
     ])
@@ -96,22 +95,48 @@ def settings_text(quality: str, audio: str, hour: int | None = None, tz: str = "
 
 
 
-def read_button(video_id: str, read: bool) -> B:
-    return (B(text="✅ Прочитано · вернуть", callback_data=f"rd:{video_id}:0") if read
-            else B(text="☑️ Отметить прочитанным", callback_data=f"rd:{video_id}:1"))
+def _dl_label(quality: str, audio: str) -> str:
+    label = QUALITY_LABELS.get(quality, quality)
+    if quality != "audio" and audio != "orig":
+        label += f", {AUDIO_DEFAULTS.get(audio, audio)}"
+    return label
 
 
-def summary_actions(video_id: str, quality: str, audio: str, read: bool = False,
-                    share: str | None = None) -> InlineKeyboardMarkup:
-    """share — ссылка t.me/share с личной ссылкой на конспект: кнопка «Поделиться» рядом со «Следить»."""
-    dl = [list(row) for row in video_actions(video_id, quality, audio).inline_keyboard]
+def video_card(video_id: str, quality: str, audio: str, has_summary: bool = False,
+               from_library: bool = False) -> InlineKeyboardMarkup:
+    """Что сделать с видео: конспект, расшифровка или скачать. Показывается на каждую присланную ссылку
+    и в карточке видео из библиотеки."""
+    rows = [
+        [B(text="📝 Открыть конспект" if has_summary else "📝 Конспект", callback_data=f"s:{video_id}"),
+         B(text="📄 Расшифровка", callback_data=f"tr:{video_id}")],
+        [B(text=f"⬇️ Скачать ({_dl_label(quality, audio)})", callback_data=f"dl:{video_id}:d:d"),
+         B(text="🎚 Качество", callback_data=f"pick:{video_id}")],
+    ]
+    if from_library:
+        rows.append([B(text="📚 К библиотеке", callback_data="lib:a:0")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def after_transcript(video_id: str, quality: str, audio: str, has_summary: bool = False) -> InlineKeyboardMarkup:
+    """Под расшифровкой — что ещё можно сделать с этим видео (уже без лимита)."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [B(text="📝 Открыть конспект" if has_summary else "📝 Конспект", callback_data=f"s:{video_id}"),
+         B(text=f"⬇️ Скачать ({_dl_label(quality, audio)})", callback_data=f"dl:{video_id}:d:d")]])
+
+
+def summary_actions(video_id: str, quality: str, audio: str, share: str | None = None) -> InlineKeyboardMarkup:
+    """Под конспектом. share — ссылка t.me/share с личной ссылкой на конспект (кнопка «Поделиться»)."""
+    third = [B(text="📄 Расшифровка", callback_data=f"tr:{video_id}")]
     if share:
-        dl[-1].append(B(text="📤 Поделиться", url=share))
+        third.append(B(text="📤 Поделиться", url=share))
     return InlineKeyboardMarkup(inline_keyboard=[
         [B(text="⚡ Коротко", callback_data=f"sh:{video_id}"),
          B(text="🔍 Подробнее о части", callback_data=f"dp:{video_id}")],
-        *dl,
-        [read_button(video_id, read), B(text="📚 Библиотека", callback_data="lib:u:0")],
+        [B(text=f"⬇️ Скачать ({_dl_label(quality, audio)})", callback_data=f"dl:{video_id}:d:d"),
+         B(text="🎚 Качество", callback_data=f"pick:{video_id}")],
+        third,
+        [B(text="➕ Следить за каналом", callback_data=f"fv:{video_id}"),
+         B(text="📚 Библиотека", callback_data="lib:a:0")],
     ])
 
 

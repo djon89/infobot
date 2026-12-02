@@ -6,7 +6,7 @@ from aiogram.types import BotCommand
 from arq import create_pool
 from arq.connections import RedisSettings
 
-from app import alerts, texts
+from app import alerts, library, texts
 from app.config import get_settings
 from app.db.session import init_db, make_engine, make_sessionmaker
 from app.telegram_client import make_bot
@@ -17,11 +17,24 @@ from .handlers import router
 from .middlewares import AccessMiddleware
 
 
+async def _migrate(sessionmaker):
+    """Разовые переносы данных между версиями (схема сама создаётся в init_db)."""
+    try:
+        async with sessionmaker() as db:
+            n = await library.backfill_marks(db)
+            await db.commit()
+        if n:
+            logging.info("library: marked %s old summaries", n)
+    except Exception:  # noqa: BLE001 — не мешаем запуску бота
+        logging.exception("library backfill failed")
+
+
 async def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     s = get_settings()
     engine = make_engine(s.database_url)
     await init_db(engine)
+    await _migrate(make_sessionmaker(engine))
     arq = await create_pool(RedisSettings.from_dsn(s.redis_url))
 
     bot = make_bot(s)

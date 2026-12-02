@@ -96,8 +96,7 @@ async def _referrals(s) -> list[str]:
         func.count(), func.count(Referral.activated_at), func.count().filter(Referral.rewarded)))).one()
     if not invited:
         return []
-    granted_s, granted_d = (await s.execute(select(
-        func.coalesce(func.sum(BonusGrant.summaries), 0), func.coalesce(func.sum(BonusGrant.downloads), 0)))).one()
+    granted = (await s.execute(select(func.coalesce(func.sum(BonusGrant.videos), 0)))).scalar_one()
     spent = (await s.execute(select(func.count()).select_from(JobBonus).join(Job, Job.id == JobBonus.job_id)
                              .where(Job.status == "done"))).scalar_one()
     top = (await s.execute(select(Referral.inviter_id, User.username, func.count(Referral.activated_at))
@@ -106,7 +105,7 @@ async def _referrals(s) -> list[str]:
                            .order_by(func.count(Referral.activated_at).desc()).limit(3))).all()
     out = ["", "<b>Приведи друга</b>",
            f"👋 Пришли по приглашениям: {invited}, начали пользоваться: {active}, бонус выдан: {rewarded}",
-           f"🎁 Бонусов начислено: конспектов {granted_s}, скачиваний {granted_d}; потрачено: {spent}"]
+           f"🎁 Бонусных видео начислено: {granted}, потрачено: {spent}"]
     leaders = [f"@{name}" if name else str(uid) for uid, name, n in top if n]
     if leaders:
         out.append("🏆 Больше всех привели: " + ", ".join(leaders))
