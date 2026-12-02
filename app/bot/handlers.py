@@ -12,7 +12,7 @@ from app.config import DOWNLOAD_QUEUE, Settings
 from app import digest as dg
 from app.db import repo
 from app.db import subs_repo as sr
-from app import library, limits, plans, referrals, render, runtime, texts
+from app import downloads, library, limits, plans, referrals, render, runtime, texts
 from app import posts as pst
 from app.db.models import Digest, Post, Video, VideoExtra
 from app.services.summarizer import load_summary
@@ -43,14 +43,6 @@ HELP = (
     "/premium — тариф, лимиты и Премиум\n"
     "/invite — пригласить друга и получить бесплатные конспекты"
 )
-
-
-async def _dl_defaults(s, settings: Settings, user_id: int) -> tuple[str, str]:
-    """Качество и дорожка для кнопки «Скачать»: настройки пользователя, но не выше, чем разрешает тариф."""
-    us = await repo.get_user_settings(s, user_id, settings.default_quality, settings.default_audio)
-    plan = await plans.plan_for(s, settings, user_id)
-    return plans.cap_quality(plan, us.quality), us.audio
-
 
 
 # ---------- настройки ----------
@@ -194,7 +186,7 @@ async def _enqueue_summary(o: Origin, settings: Settings, sessionmaker, arq: Arq
         await s.commit()
     if ready:  # конспект у человека уже есть — просто открываем, без очереди
         await o.ack("Открываю конспект…")
-        await _open_summary(o.bot, o.chat_id, o.user, settings, sessionmaker, vid)
+        await _open_summary(o.bot, o.chat_id, o.user, settings, sessionmaker, vid, redis=arq)
         return
     async with sessionmaker() as s:
         if d := await limits.reserve(s, settings, o.user.id, vid):
@@ -522,12 +514,13 @@ async def stats_cmd(m: Message, settings: Settings, sessionmaker):
 
 # ---------- библиотека конспектов ----------
 
-async def _open_summary(bot, chat_id: int, user, settings: Settings, sessionmaker, video_id: str):
+async def _open_summary(bot, chat_id: int, user, settings: Settings, sessionmaker, video_id: str, redis=None):
+    sizes = await downloads.cached_sizes(redis, video_id)
     async with sessionmaker() as s:
         v = await s.get(Video, video_id)
         d = load_summary(v.summary if v else None)
         tag = await library.tag_for(s, user.id, video_id, create=False)
-        quality, audio = await _dl_defaults(s, settings, user.id)
+        dl, extras = await downloads.options(s, settings, user.id, video_id, sizes)
     if not d:
         await bot.send_message(chat_id, f"Конспект «{html.escape(v.title if v else video_id)}» сделан в старом формате.",
                                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
@@ -539,23 +532,38 @@ async def _open_summary(bot, chat_id: int, user, settings: Settings, sessionmake
     share = referrals.summary_share_url(username, video_id, user.id, v.title)
     await send_article(bot, chat_id, render.summary_blocks(meta, d, note, await pick_thumbnail(video_id), tag),
                        render.summary_html(meta, d, tag),
-                       reply_markup=kb.summary_actions(video_id, quality, audio, share=share))
+                       reply_markup=kb.summary_actions(video_id, dl, extras, share=share))
 
 
 async def _video_card(sessionmaker, settings: Settings, user_id: int, vid: str, meta: VideoMeta | None = None,
-                      from_library: bool = False):
-    """Карточка видео: название, описание, что уже сделано, номер-хештег и кнопки действий."""
+                      from_library: bool = False, redis=None):
+    """Карточка видео: название, описание, что уже сделано, номер-хештег и кнопки действий.
+    Третье значение — размер по умолчанию ещё не известен (его досчитает фоновая задача card_sizes)."""
+    sizes = await downloads.cached_sizes(redis, vid)
     async with sessionmaker() as s:
         v = await s.get(Video, vid)
         ex = await s.get(VideoExtra, vid)
         mk = (await library.marks_for(s, user_id, [vid])).get(vid, {})
         tag = await library.tag_for(s, user_id, vid, create=False) if mk else None
-        quality, audio = await _dl_defaults(s, settings, user_id)
+        markup, dl = await downloads.card_markup(s, settings, user_id, vid, sizes, from_library)
     title = (meta and meta.title != vid and meta.title) or (v and v.title) or (ex and ex.title) or "Видео на YouTube"
     author = (meta and meta.author) or (v and v.author) or (ex and ex.author)
-    has_summary = "summary" in mk and bool(v and load_summary(v.summary))
     text = library.card_text(vid, title, author, library.blurb(v, ex, 280), mk, tag)
-    return text, kb.video_card(vid, quality, audio, has_summary, from_library)
+    return text, markup, not dl.size
+
+
+async def _send_card(send, chat_id: int, user_id: int, settings: Settings, sessionmaker, arq, vid: str,
+                     meta: VideoMeta | None = None, from_library: bool = False):
+    """Отправить карточку видео (send — m.answer или аналог); если размер скачивания ещё не известен —
+    узнать его в фоне и дописать на кнопку."""
+    text, markup, need_size = await _video_card(sessionmaker, settings, user_id, vid, meta, from_library, arq)
+    card = await send(text, reply_markup=markup, link_preview_options=CARD_PREVIEW)
+    if need_size and arq is not None:
+        try:
+            await arq.enqueue_job("card_sizes", chat_id=chat_id, message_id=card.message_id, user_id=user_id,
+                                  video_id=vid, from_library=from_library)
+        except Exception:  # noqa: BLE001 — без размера кнопка всё равно работает
+            pass
 
 
 CARD_PREVIEW = LinkPreviewOptions(prefer_small_media=True)  # обложка видео маленькой картинкой
@@ -603,47 +611,49 @@ async def library_read_cb(c: CallbackQuery, sessionmaker):
         pass
 
 
-async def _open_card(bot, chat_id: int, user, settings: Settings, sessionmaker, video_id: str):
-    text, markup = await _video_card(sessionmaker, settings, user.id, video_id, from_library=True)
-    await bot.send_message(chat_id, text, reply_markup=markup, link_preview_options=CARD_PREVIEW)
+async def _open_card(bot, chat_id: int, user, settings: Settings, sessionmaker, video_id: str, arq=None):
+    async def send(text, **kw):
+        return await bot.send_message(chat_id, text, **kw)
+    await _send_card(send, chat_id, user.id, settings, sessionmaker, arq, video_id, from_library=True)
 
 
 @router.callback_query(F.data.startswith("lo:"))
-async def library_open_cb(c: CallbackQuery, settings: Settings, sessionmaker):
+async def library_open_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRedis | None = None):
     async with sessionmaker() as s:
         it = await library.get(s, c.from_user.id, int(c.data.split(":")[1]))
     if not it:
         await c.answer("Не нашёл в библиотеке", show_alert=True)
         return
     await c.answer()
-    await _open_card(c.bot, c.message.chat.id, c.from_user, settings, sessionmaker, it.video_id)
+    await _open_card(c.bot, c.message.chat.id, c.from_user, settings, sessionmaker, it.video_id, arq)
 
 
 @router.message(F.text.regexp(r"^/o_\d+(@\w+)?$"))
-async def library_open_cmd(m: Message, settings: Settings, sessionmaker):
+async def library_open_cmd(m: Message, settings: Settings, sessionmaker, arq: ArqRedis | None = None):
     item_id = int(m.text.split("@")[0][3:])
     async with sessionmaker() as s:
         it = await library.get(s, m.from_user.id, item_id)
     if not it:
         await m.answer("Не нашёл это видео в вашей библиотеке.")
         return
-    await _open_card(m.bot, m.chat.id, m.from_user, settings, sessionmaker, it.video_id)
+    await _open_card(m.bot, m.chat.id, m.from_user, settings, sessionmaker, it.video_id, arq)
 
 
 @router.callback_query(F.data.startswith("rd:"))
-async def read_toggle_cb(c: CallbackQuery, settings: Settings, sessionmaker):
+async def read_toggle_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRedis | None = None):
     """Кнопка «прочитано» под старыми конспектами: отметок больше нет — меняем кнопки на новые."""
     vid = c.data.split(":")[1]
+    sizes = await downloads.cached_sizes(arq, vid)
     async with sessionmaker() as s:
         v = await s.get(Video, vid)
-        quality, audio = await _dl_defaults(s, settings, c.from_user.id)
+        dl, extras = await downloads.options(s, settings, c.from_user.id, vid, sizes)
     await c.answer("Отметок «прочитано» больше нет — все видео в /library")
     if not v:
         return
     username, _ = await referrals.bot_identity(c.bot)
     share = referrals.summary_share_url(username, vid, c.from_user.id, v.title)
     try:
-        await c.message.edit_reply_markup(reply_markup=kb.summary_actions(vid, quality, audio, share=share))
+        await c.message.edit_reply_markup(reply_markup=kb.summary_actions(vid, dl, extras, share=share))
     except Exception:  # noqa: BLE001
         pass
 
@@ -686,5 +696,4 @@ async def on_text(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
     if skipped_over_max:
         await m.answer(f"⚠️ За раз — не больше {MAX_LINKS} ссылок, остальные {skipped_over_max} пришлите отдельно.")
     for vid, meta in zip(ids, metas):  # на каждое видео — карточка с выбором: конспект, расшифровка, скачать
-        text, markup = await _video_card(sessionmaker, settings, m.from_user.id, vid, meta)
-        await m.answer(text, reply_markup=markup, link_preview_options=CARD_PREVIEW)
+        await _send_card(m.answer, m.chat.id, m.from_user.id, settings, sessionmaker, arq, vid, meta)

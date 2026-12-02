@@ -60,7 +60,7 @@ async def start(m: Message, command: CommandObject, settings: Settings, sessionm
         sub = await plans.active_subscription(s, uid)
         await s.commit()
     if shared and shared_ready:  # пришёл за конспектом — сначала он, знакомство потом
-        await _open_summary(m.bot, m.chat.id, m.from_user, settings, sessionmaker, shared)
+        await _open_summary(m.bot, m.chat.id, m.from_user, settings, sessionmaker, shared, redis=arq)
         if is_new:
             await m.answer(texts.welcome_shared(rt, gift))
         return

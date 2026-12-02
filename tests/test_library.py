@@ -140,7 +140,9 @@ async def test_link_shows_choice_instead_of_starting_summary(env, monkeypatch):
     m = _msg(" ".join(f"https://youtu.be/{c * 11}" for c in "ab") + " https://youtu.be/v0000000001")
     arq = AsyncMock()
     await handlers.on_text(m, Settings(bot_token="1:x", owner_ids=[]), env["sessionmaker"], arq)
-    assert arq.enqueue_job.await_count == 0                            # ничего не запускаем без выбора
+    jobs = arq.enqueue_job.await_args_list                             # ничего не запускаем без выбора —
+    assert [j.args[0] for j in jobs] == ["card_sizes"] * 3                # только узнаём размер для кнопки
+    assert jobs[0].kwargs == {"chat_id": 10, "message_id": 7, "user_id": 1, "video_id": "a" * 11, "from_library": False}
     cards = m.answer.await_args_list
     assert len(cards) == 3
     assert "Ролик a" in cards[0].args[0] and "<i>Автор</i>" in cards[0].args[0] and "Что сделать с видео?" in cards[0].args[0]

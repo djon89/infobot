@@ -9,6 +9,7 @@ from app.config import Settings
 from app.db import repo
 from app.db.models import Job, VideoFile
 from app.db.session import init_db, make_engine, make_sessionmaker
+from app.downloads import DlOption
 from app.services.downloader import DownloadedFile, DownloadError, format_selector, summarize_formats
 from app.worker import tasks
 
@@ -48,7 +49,9 @@ def test_summarize_formats():
 def test_callback_data_fits_64_bytes():
     vid = "dQw4w9WgXcQ"
     p = summarize_formats(INFO)
-    boards = [kb.video_actions(vid, "1080", "ru"), kb.quality_picker(vid, p.sizes, 50 * 2**20),
+    extras = [DlOption("best", "en-US-very-long", 10**9, True, True), DlOption("audio", "orig", 10**6, True, True)]
+    boards = [kb.video_actions(vid, DlOption("1080", "ru"), extras), kb.video_card(vid, DlOption("720"), extras, True, True),
+              kb.summary_actions(vid, DlOption("720"), extras), kb.quality_picker(vid, p.sizes, 50 * 2**20),
               kb.audio_picker(vid, "1080", p.audio_tracks), kb.settings_kb("720", "orig")]
     for b in boards:
         for row in b.inline_keyboard:
@@ -273,3 +276,111 @@ def test_progress_counts_video_and_audio_together():
     p({"status": "downloading", "filename": "a.m4a", "downloaded_bytes": 24, "total_bytes": 48})
     assert seen == [(40, 128), (80, 128), (104, 128)]          # раньше было бы «24 из 48» — по одной звуковой дорожке
     OverallProgress(None)({"status": "downloading"})             # без получателя — тихо
+
+
+# ---------- размер на кнопке, ⚡ готовые файлы, прогресс отправки ----------
+
+class FakeRedis:
+    def __init__(self):
+        self.d = {}
+
+    async def get(self, key):
+        return self.d.get(key)
+
+    async def set(self, key, value, ex=None):
+        self.d[key] = value.encode() if isinstance(value, str) else value
+
+
+async def test_download_button_shows_size_and_ready_files(ctx):
+    from app import downloads, plans
+    sm, st, vid = ctx["sessionmaker"], ctx["settings"], "dQw4w9WgXcQ"
+    async with sm() as s:
+        dl, extras = await downloads.options(s, st, 1, vid)
+        assert (dl.quality, dl.size, dl.cached, extras) == ("360", None, False, [])   # бесплатный: 360p, размер неизвестен
+        dl, _ = await downloads.options(s, st, 1, vid, {"360": 30 * 2**20, "720": 90 * 2**20})
+        assert dl.label() == "360p · ~30 МБ" and dl.icon == "⬇️"
+        for q, a, size in (("360", "orig", 28 * 2**20), ("1080", "orig", 200 * 2**20), ("audio", "orig", 5 * 2**20),
+                           ("480", "ru", 50 * 2**20)):
+            s.add(VideoFile(video_id=vid, quality=q, audio=a, is_audio=q == "audio", size=size, file_id="F"))
+        await s.flush()
+        dl, extras = await downloads.options(s, st, 1, vid, {"360": 30 * 2**20})
+        assert dl.cached and dl.label() == "360p · 28 МБ" and dl.icon == "⚡"           # готовый файл — точный размер
+        assert [o.label() for o in extras] == ["Только звук · 5 МБ"]                     # 1080p и 480p не по тарифу
+        await plans.grant(s, 1, 30)
+        dl, extras = await downloads.options(s, st, 1, vid)                              # Премиум: по умолчанию 720p
+        assert (dl.quality, dl.cached) == ("720", False)
+        assert [o.label() for o in extras] == ["1080p · 200 МБ", "480p, Русская · 50 МБ"]   # готовое в другом качестве
+        markup = kb.video_card(vid, dl, extras)
+        texts = [b.text for row in markup.inline_keyboard for b in row]
+        assert "⬇️ Скачать (720p)" in texts and "⚡ 1080p · 200 МБ — сразу" in texts
+        assert any(b.callback_data == f"dl:{vid}:480:ru" for row in markup.inline_keyboard for b in row)
+
+
+async def test_card_sizes_probes_once_and_updates_buttons(ctx):
+    ctx["redis"] = FakeRedis()
+    ctx["downloader"].probe = AsyncMock(return_value=summarize_formats(INFO))
+    kw = dict(chat_id=10, message_id=77, user_id=1, video_id="dQw4w9WgXcQ")
+    await tasks.card_sizes(ctx, **kw)
+    a = ctx["bot"].edit_message_reply_markup.await_args.kwargs
+    assert a["message_id"] == 77
+    texts = [b.text for row in a["reply_markup"].inline_keyboard for b in row]
+    assert any(t.startswith("⬇️ Скачать (360p · ~") for t in texts)
+    await tasks.card_sizes(ctx, **kw)                                  # второй раз — из Redis, без yt-dlp
+    assert ctx["downloader"].probe.await_count == 1
+    ctx["downloader"].probe = AsyncMock(side_effect=DownloadError("недоступно"))
+    await tasks.card_sizes(ctx, **{**kw, "video_id": "x" * 11})          # не вышло — карточку не трогаем
+    assert ctx["bot"].edit_message_reply_markup.await_count == 2
+
+
+async def test_upload_progress_real_and_estimated(ctx, monkeypatch, tmp_path):
+    import asyncio
+    monkeypatch.setattr(tasks, "PROGRESS_EVERY", 0.01)
+    big = 30 * 2**20
+
+    class BigDownloader(FakeDownloader):
+        async def download(self, video_id, quality, audio, on_progress=None):
+            p = os.path.join(self.tmp, f"{video_id}.mp4")
+            with open(p, "wb") as fh:
+                fh.truncate(big)
+            return DownloadedFile(p, False, "Большое", 60, 1280, 720, big)
+
+    async def slow_upload(chat_id, media, **kw):                       # «сеть»: читаем файл кусками с паузами
+        async for _ in media.read(ctx["bot"]):
+            await asyncio.sleep(0.002)
+        return MagicMock(video=MagicMock(file_id="F"))
+    ctx["downloader"] = BigDownloader(str(tmp_path))
+    ctx["bot"].send_video.side_effect = slow_upload
+    monkeypatch.setattr(Settings, "max_upload_bytes", property(lambda self: 2 * big))
+    await tasks.download_video(ctx, job_id=1, user_id=1, chat_id=10, video_id="dQw4w9WgXcQ", quality="360",
+                               audio="orig", status_message_id=5)
+    shown = [c.args[0] for c in ctx["bot"].edit_message_text.await_args_list if c.args[0].startswith("⬆️")]
+    assert shown[0].startswith("⬆️ Отправляю в Telegram · 30 МБ\n▱▱▱▱▱▱▱▱▱▱ 0%")
+    assert any("%" in t and "▰" in t and " из 30 МБ" in t and "~" not in t.split("·")[1] for t in shown[1:])
+
+    # свой сервер Bot API: сколько ушло, не видно — оценка по скорости прошлых отправок
+    ctx["redis"] = FakeRedis()
+    ctx["redis"].d[tasks.UPLOAD_SPEED_KEY] = str(big * 4).encode()     # ~0,25 с на файл
+    ctx["settings"] = Settings(bot_token="1:x", telegram_api_url="http://telegram-bot-api:8081")
+    ctx["bot"].edit_message_text.reset_mock()
+
+    async def local_upload(chat_id, media, **kw):
+        await asyncio.sleep(0.15)
+        return MagicMock(video=MagicMock(file_id="F2"))
+    ctx["bot"].send_video.side_effect = local_upload
+    await tasks.download_video(ctx, job_id=2, user_id=1, chat_id=10, video_id="dQw4w9WgXcQ", quality="720",
+                               audio="orig", status_message_id=5)
+    shown = [c.args[0] for c in ctx["bot"].edit_message_text.await_args_list if c.args[0].startswith("⬆️")]
+    assert any("▰" in t and "% · осталось ~" in t.split("\n")[1] and "~" in t for t in shown)
+    assert float(ctx["redis"].d[tasks.UPLOAD_SPEED_KEY]) == big * 4     # меньше секунды — слишком мало, чтобы учиться
+
+    import time
+    up = tasks.UploadProgress({**ctx, "redis": FakeRedis()}, 10, 5, big, estimate=True)
+    up.started = time.monotonic() - 10                                 # 30 МБ за 10 с — запомним ~3 МБ/с
+    up._task = asyncio.create_task(asyncio.sleep(0))
+    await up.__aexit__(None, None, None)
+    assert abs(float(up.ctx["redis"].d[tasks.UPLOAD_SPEED_KEY]) - big / 10) < big / 100
+
+
+def test_progress_bar():
+    assert tasks.progress_bar(0) == "▱" * 10 and tasks.progress_bar(0.5) == "▰" * 5 + "▱" * 5
+    assert tasks.progress_bar(1.3) == "▰" * 10 and tasks._eta(75) == "1 мин 15 с" and tasks._eta(30) == "30 с"

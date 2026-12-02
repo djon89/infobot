@@ -19,7 +19,7 @@ from app.services.downloader import QUALITY_LABELS, DownloadError, human_size
 from app.services.llm.base import LLMError
 from app.services.splitter import split_media
 from app.services.llm.factory import RANK_OWNER
-from app import byo_prompt, captions, library, limits, plans, referrals, render, runtime, texts
+from app import byo_prompt, captions, downloads, library, limits, plans, referrals, render, runtime, texts
 from app.services.summarizer import deep_dive as llm_deep_dive
 from app.services.summarizer import load_summary, summarize
 from app.services.transcript.base import TranscriptError
@@ -37,18 +37,23 @@ async def _status(bot: Bot, chat_id: int, msg_id: int, text: str, reply_markup=N
         pass
 
 
-async def _download_kb(ctx, user_id: int, video_id: str, summary: bool = False):
-    s = ctx["settings"]
+async def _dl_options(ctx, user_id: int, video_id: str):
+    """Вариант скачивания по умолчанию (качество — то, что реально скачается по тарифу; размер; ⚡ если готов)
+    и готовые файлы в другом качестве."""
+    sizes = await downloads.cached_sizes(ctx.get("redis"), video_id)
     async with ctx["sessionmaker"]() as db:
-        us = await repo.get_user_settings(db, user_id, s.default_quality, s.default_audio)
-        plan = await plans.plan_for(db, s, user_id)
-        quality = plans.cap_quality(plan, us.quality)  # на кнопке — то качество, которое реально скачается
-        video = await db.get(Video, video_id) if summary else None
+        return await downloads.options(db, ctx["settings"], user_id, video_id, sizes)
+
+
+async def _download_kb(ctx, user_id: int, video_id: str, summary: bool = False):
+    dl, extras = await _dl_options(ctx, user_id, video_id)
     if summary:
+        async with ctx["sessionmaker"]() as db:
+            video = await db.get(Video, video_id)
         username, _ = await referrals.bot_identity(ctx["bot"])
         share = referrals.summary_share_url(username, video_id, user_id, video.title if video else "")
-        return kb.summary_actions(video_id, quality, us.audio, share=share)
-    return kb.video_actions(video_id, quality, us.audio)
+        return kb.summary_actions(video_id, dl, extras, share=share)
+    return kb.video_actions(video_id, dl, extras)
 
 
 async def _plan_key(ctx, user_id: int) -> str:
@@ -222,13 +227,11 @@ async def make_transcript(ctx, *, job_id: int, user_id: int, chat_id: int, video
         meta, transcript = await _get_transcript(ctx, video_id)
         tag = await _library_tag(ctx, user_id, video_id, "transcript")
         data, name = _transcript_file(meta, transcript)
-        st = ctx["settings"]
+        dl, _ = await _dl_options(ctx, user_id, video_id)
         async with sm() as db:
-            us = await repo.get_user_settings(db, user_id, st.default_quality, st.default_audio)
-            quality = plans.cap_quality(await plans.plan_for(db, st, user_id), us.quality)
             has_summary = await library.has(db, user_id, video_id, "summary")
         await _send_transcript(bot, chat_id, meta.title, data, name, reply_to, tag=tag,
-                               reply_markup=kb.after_transcript(video_id, quality, us.audio, has_summary))
+                               reply_markup=kb.after_transcript(video_id, dl, has_summary))
         try:
             await bot.delete_message(chat_id, status_message_id)
         except TelegramBadRequest:
@@ -359,7 +362,7 @@ async def probe_video(ctx, *, chat_id: int, video_id: str, status_message_id: in
         log.exception("probe %s failed", video_id)
         await _status(bot, chat_id, status_message_id, "❌ Не удалось получить список качеств.")
         return
-    await ctx["redis"].set(f"probe:{video_id}", json.dumps(dataclasses.asdict(p)), ex=3600)
+    await ctx["redis"].set(downloads.probe_key(video_id), json.dumps(dataclasses.asdict(p)), ex=downloads.PROBE_TTL)
     st = ctx["settings"]
     part = None if st.telegram_api_url else st.max_upload_bytes  # сколько помещается в один файл
     text = f"🎚 <b>{_esc(p.title)}</b>\nВыберите качество:"
@@ -373,6 +376,141 @@ async def probe_video(ctx, *, chat_id: int, video_id: str, status_message_id: in
         return
     await _status(bot, chat_id, status_message_id, text,
                   reply_markup=kb.quality_picker(video_id, p.sizes, st.max_download_bytes, max_quality, part))
+
+
+async def card_sizes(ctx, *, chat_id: int, message_id: int, user_id: int, video_id: str, from_library: bool = False):
+    """Карточка видео пришла сразу, а размер скачивания узнаём в фоне (yt-dlp, несколько секунд) и дописываем
+    на кнопку: «⬇️ Скачать (720p · ~85 МБ)». Не вышло — кнопка остаётся без размера."""
+    sizes = await downloads.cached_sizes(ctx.get("redis"), video_id)
+    if sizes is None:
+        try:
+            p = await ctx["downloader"].probe(video_id)
+        except Exception as e:  # noqa: BLE001 — видео недоступно, YouTube не ответил и т.п.
+            log.info("card sizes for %s: %s", video_id, e)
+            return
+        sizes = p.sizes
+        try:
+            await ctx["redis"].set(downloads.probe_key(video_id), json.dumps(dataclasses.asdict(p)),
+                                   ex=downloads.PROBE_TTL)
+        except Exception:  # noqa: BLE001
+            pass
+    async with ctx["sessionmaker"]() as db:
+        markup, dl = await downloads.card_markup(db, ctx["settings"], user_id, video_id, sizes, from_library)
+    if not dl.size:
+        return
+    try:
+        await ctx["bot"].edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=markup)
+    except TelegramAPIError:
+        pass  # карточку удалили или кнопки уже те же
+
+
+# ---------- прогресс ----------
+
+PROGRESS_EVERY = 4.0                      # как часто обновлять сообщение о прогрессе, секунд
+UPLOAD_SPEED_KEY = "stat:upload_bps"      # средняя скорость отправки в Telegram — для оценки прогресса
+DEFAULT_UPLOAD_BPS = 10 * 2**20
+
+
+def progress_bar(frac: float, width: int = 10) -> str:
+    n = max(0, min(width, round(frac * width)))
+    return "▰" * n + "▱" * (width - n)
+
+
+def _eta(sec: float) -> str:
+    sec = max(1, int(sec))
+    return f"{sec} с" if sec < 60 else f"{sec // 60} мин" + (f" {sec % 60} с" if sec < 600 and sec % 60 else "")
+
+
+class CountingFile(FSInputFile):
+    """Файл, который считает отправленные байты: так виден настоящий прогресс отправки."""
+
+    def __init__(self, path: str, on_start, on_chunk, **kw):
+        super().__init__(path, **kw)
+        self._on_start, self._on_chunk = on_start, on_chunk
+
+    async def read(self, bot):
+        self._on_start()  # при повторной попытке счёт этого файла начинается заново
+        async for chunk in super().read(bot):
+            self._on_chunk(len(chunk))
+            yield chunk
+
+
+class UploadProgress:
+    """Сообщение «⬆️ Отправляю в Telegram» с полосой прогресса, обновляется раз в несколько секунд.
+
+    Через обычный Bot API файл уходит от нас частями — прогресс точный. Через свой сервер Bot API (видео до 2 ГБ)
+    файл передаётся по пути на диске, и сколько уже ушло, сервер не сообщает: тогда прогресс оценивается
+    по средней скорости прошлых отправок и помечается «~»."""
+
+    def __init__(self, ctx, chat_id: int, message_id: int, total: int, estimate: bool):
+        self.ctx, self.chat_id, self.message_id, self.total, self.estimate = ctx, chat_id, message_id, total, estimate
+        self.base = 0          # байты уже отправленных частей
+        self.current = 0       # байты текущего файла
+        self.part = ""         # «часть 2 из 4»
+        self.speed = DEFAULT_UPLOAD_BPS
+        self.started = time.monotonic()
+        self._task = None
+
+    def file(self, path: str):
+        def start():
+            self.current = 0
+
+        def chunk(n: int):
+            self.current += n
+        return CountingFile(path, start, chunk)
+
+    def part_done(self, size: int):
+        self.base += size
+        self.current = 0
+
+    def text(self) -> str:
+        head = f"⬆️ Отправляю в Telegram · {human_size(self.total)}" + (f" · {self.part}" if self.part else "")
+        elapsed = time.monotonic() - self.started
+        if self.estimate:
+            frac = elapsed * self.speed / max(1, self.total)
+            if frac >= 0.95:
+                return f"{head}\n{progress_bar(0.95)} почти готово…"
+            left = (self.total - elapsed * self.speed) / self.speed
+            return f"{head}\n{progress_bar(frac)} ~{int(frac * 100)}% · осталось ~{_eta(left)}"
+        done = min(self.total, self.base + self.current)
+        frac = done / max(1, self.total)
+        line = f"{progress_bar(frac)} {int(frac * 100)}% · {human_size(done)} из {human_size(self.total)}"
+        if done and elapsed > 2 and frac < 1:
+            line += f" · осталось ~{_eta((self.total - done) / (done / elapsed))}"
+        return f"{head}\n{line}"
+
+    async def _loop(self):
+        while True:
+            await asyncio.sleep(PROGRESS_EVERY)
+            await _status(self.ctx["bot"], self.chat_id, self.message_id, self.text())
+
+    async def __aenter__(self):
+        if self.estimate:
+            try:
+                raw = await self.ctx["redis"].get(UPLOAD_SPEED_KEY)
+                self.speed = float(raw) if isinstance(raw, (bytes, str)) and float(raw) > 0 else self.speed
+            except Exception:  # noqa: BLE001
+                pass
+        await _status(self.ctx["bot"], self.chat_id, self.message_id, self.text())
+        self._task = asyncio.create_task(self._loop())
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self._task.cancel()
+        try:
+            await self._task
+        except asyncio.CancelledError:
+            pass
+        elapsed = time.monotonic() - self.started
+        if exc_type is None and self.estimate and self.total >= 20 * 2**20 and elapsed > 1:
+            try:  # запоминаем скорость, чтобы следующая оценка была точнее
+                speed = self.total / elapsed
+                if self.speed != DEFAULT_UPLOAD_BPS:
+                    speed = (speed + self.speed) / 2
+                await self.ctx["redis"].set(UPLOAD_SPEED_KEY, str(int(speed)))
+            except Exception:  # noqa: BLE001
+                pass
+        return False
 
 
 async def _send_media(bot: Bot, chat_id: int, media, *, is_audio: bool, caption: str | None = None,
@@ -533,8 +671,9 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
         if now - last["t"] < 4 or not total:
             return
         last["t"] = now
-        pct = min(99, int(done * 100 / total))
-        text = f"⬇️ Скачиваю ({label})… {pct}% из ~{human_size(total)}"
+        frac = min(0.99, done / total)
+        text = (f"⬇️ Скачиваю с YouTube · {label}\n"
+                f"{progress_bar(frac)} {int(frac * 100)}% · {human_size(done)} из ~{human_size(total)}")
         asyncio.run_coroutine_threadsafe(_status(bot, chat_id, status_message_id, text), loop)
 
     await _status(bot, chat_id, status_message_id, f"⬇️ Скачиваю ({label})…")
@@ -550,27 +689,30 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
         tag = await _mark_download(ctx, user_id, video_id, quality, f.title, f.author)
         make, short = await _captions_or_plain(ctx, user_id, video_id, f, tag)
         if f.size <= settings.max_upload_bytes:
-            await _status(bot, chat_id, status_message_id, f"⬆️ Отправляю в Telegram ({human_size(f.size)})…")
-            media = f"file://{path}" if settings.telegram_api_url else FSInputFile(path)
-            stored = await _send_media(bot, chat_id, media, is_audio=f.is_audio, caption=make(), title=f.title,
-                                       duration=f.duration, width=f.width, height=f.height, fallback_caption=short)
+            local = bool(settings.telegram_api_url)
+            async with UploadProgress(ctx, chat_id, status_message_id, f.size, estimate=local) as up:
+                media = f"file://{path}" if local else up.file(path)
+                stored = await _send_media(bot, chat_id, media, is_audio=f.is_audio, caption=make(), title=f.title,
+                                           duration=f.duration, width=f.width, height=f.height, fallback_caption=short)
         else:
             # Telegram принимает от бота файл до 50 МБ — большое видео режем на части без потери качества
             await _status(bot, chat_id, status_message_id,
                           f"✂️ Файл {human_size(f.size)} — больше, чем Telegram принимает одним куском. Делю на части…")
             parts = await split_media(path, os.path.join(job_dir, "parts"), settings.part_bytes, f.duration, f.is_audio)
             sent, n, start = [], len(parts), 0
-            for i, part in enumerate(parts, 1):
-                await _status(bot, chat_id, status_message_id, f"⬆️ Отправляю часть {i} из {n}…")
-                named = os.path.join(job_dir, f"{nice_name(f.title)} — часть {i} из {n}.{ext}")
-                os.replace(part.path, named)
-                fid = await _send_media(
-                    bot, chat_id, FSInputFile(named), is_audio=f.is_audio, caption=make(i, n, start, part.duration),
-                    title=f"{f.title} — часть {i} из {n}", duration=part.duration, width=f.width, height=f.height,
-                    silent=i > 1, fallback_caption=f"{short}\nЧасть {i} из {n}")
-                sent.append([fid, start, part.duration])  # начало части — чтобы из кэша подписать её так же
-                start += part.duration
-                os.remove(named)  # освобождаем диск по ходу отправки
+            async with UploadProgress(ctx, chat_id, status_message_id, sum(p.size for p in parts), estimate=False) as up:
+                for i, part in enumerate(parts, 1):
+                    up.part = f"часть {i} из {n}"
+                    named = os.path.join(job_dir, f"{nice_name(f.title)} — часть {i} из {n}.{ext}")
+                    os.replace(part.path, named)
+                    fid = await _send_media(
+                        bot, chat_id, up.file(named), is_audio=f.is_audio, caption=make(i, n, start, part.duration),
+                        title=f"{f.title} — часть {i} из {n}", duration=part.duration, width=f.width, height=f.height,
+                        silent=i > 1, fallback_caption=f"{short}\nЧасть {i} из {n}")
+                    up.part_done(part.size)
+                    sent.append([fid, start, part.duration])  # начало части — чтобы из кэша подписать её так же
+                    start += part.duration
+                    os.remove(named)  # освобождаем диск по ходу отправки
             stored = json.dumps(sent)
         async with sm() as db:
             db.add(VideoFile(video_id=video_id, quality=quality, audio=audio, is_audio=f.is_audio, size=f.size,

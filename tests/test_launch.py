@@ -214,7 +214,8 @@ async def test_links_over_max_get_cards_and_a_note(sm, monkeypatch):
     m = msg(" ".join(f"https://youtu.be/{i:011d}" for i in range(12)), uid=2)
     await handlers.on_text(m, ST, sm, arq)
     answers = [c.args[0] for c in m.answer.await_args_list]
-    assert "не больше 10 ссылок" in answers[0] and len(answers) == 11 and arq.enqueue_job.await_count == 0
+    assert "не больше 10 ссылок" in answers[0] and len(answers) == 11
+    assert {j.args[0] for j in arq.enqueue_job.await_args_list} == {"card_sizes"}
     assert "Видео на YouTube" in answers[1]                          # названия не узнали — понятная заглушка
 
 
