@@ -1,7 +1,8 @@
 from typing import Any, Awaitable, Callable
 
 from aiogram import BaseMiddleware
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import (ChosenInlineResult, InlineQuery, InlineQueryResultArticle,
+                           InlineQueryResultsButton, InputTextMessageContent, Message)
 
 from app import plans, runtime
 from app.config import Settings
@@ -27,7 +28,7 @@ class AccessMiddleware(BaseMiddleware):
     def __init__(self, settings: Settings):
         self.s = settings
 
-    async def __call__(self, handler: Callable[[Any, dict], Awaitable[Any]], event: Message | CallbackQuery, data: dict):
+    async def __call__(self, handler: Callable[[Any, dict], Awaitable[Any]], event, data: dict):
         u = event.from_user
         if u is None:
             return None
@@ -49,6 +50,23 @@ class AccessMiddleware(BaseMiddleware):
                         active = await plans.active_subscription(s, u.id)
         if mode == "allowlist" and not allowed:
             if not active and not (sub and _about_payment(event)):
-                await event.answer(f"Бот пока работает в закрытом режиме. Загляните позже.\nВаш ID: {u.id}")
+                await _closed(event, u.id)
                 return None
         return await handler(event, data)
+
+
+CLOSED = "Бот пока работает в закрытом режиме. Загляните позже."
+
+
+async def _closed(event, user_id: int) -> None:
+    """Сказать, что бот закрыт, — способом, который подходит этому событию."""
+    if isinstance(event, InlineQuery):  # «@бот ссылка» в чужом чате
+        await event.answer([], cache_time=60, is_personal=True,
+                           button=InlineQueryResultsButton(text="Бот пока в закрытом режиме", start_parameter="closed"))
+    elif isinstance(event, ChosenInlineResult):
+        return
+    elif isinstance(event, Message) and event.guest_query_id:  # позвали через @ в чате, где бота нет
+        await event.bot.answer_guest_query(guest_query_id=event.guest_query_id, result=InlineQueryResultArticle(
+            id="closed", title=CLOSED, input_message_content=InputTextMessageContent(message_text=CLOSED)))
+    else:
+        await event.answer(f"{CLOSED}\nВаш ID: {user_id}")

@@ -55,7 +55,21 @@ async def _resolve_user(s, token: str) -> User | None:
     return (await s.execute(select(User).where(func.lower(User.username) == name))).scalar_one_or_none()
 
 
-async def admin_view(s, settings: Settings, owner_id: int):
+async def _elsewhere_line(bot) -> str | None:
+    """Видно ли бота в чужих чатах: inline «@бот ссылка» и гостевой вызов через @ (бот включает это сам при запуске)."""
+    try:
+        info = await bot.get_me()
+        inline_ok, guest_ok = info.supports_inline_queries is True, info.supports_guest_queries is True
+    except Exception:  # noqa: BLE001
+        return None
+    if inline_ok and guest_ok:
+        return "✅ Бот в чужих чатах: «@бот ссылка» и вызов через @ ответом на сообщение со ссылкой"
+    missing = " и ".join(x for x, ok in (("inline «@бот ссылка»", inline_ok), ("вызов через @", guest_ok)) if not ok)
+    return (f"⚠️ Бот в чужих чатах: не включено {missing}. Бот включает это сам при запуске — перезапустите его; "
+            "если не помогло, в @BotFather: /setinline и /setinlinefeedback")
+
+
+async def admin_view(s, settings: Settings, owner_id: int, bot=None):
     rt = await runtime.load(s, settings)
     users = (await s.execute(select(func.count()).select_from(User))).scalar_one()
     premium = (await s.execute(select(func.count()).select_from(Subscription)
@@ -83,6 +97,7 @@ async def admin_view(s, settings: Settings, owner_id: int):
             "Это не коды Telegram с my.telegram.org"),
         f"{_mark(proxy_ok, warn=True)} Прокси для расшифровок" + ("" if proxy_ok else " — YouTube может блокировать сервер"),
         _big_files_line(settings),
+        *([line] if bot is not None and (line := await _elsewhere_line(bot)) else []),
         f"{_mark(demo_ok, warn=True)} Видео-пример для новичков" + ("" if demo_ok else " — задайте: /demo ссылка"),
         f"{_mark(bool(rt.support_contact), warn=True)} Контакт поддержки" + (f": {html.escape(rt.support_contact)}" if rt.support_contact else " — /set support_contact @ваш_ник"),
         "⭐ Оплата звёздами: настройка не нужна, но проверьте её тестовой покупкой — /as free, затем /premium", "",
@@ -117,7 +132,7 @@ async def admin_cmd(m: Message, settings: Settings, sessionmaker):
         return
     async with sessionmaker() as s:
         await repo.upsert_user(s, m.from_user)
-        text, kb = await admin_view(s, settings, m.from_user.id)
+        text, kb = await admin_view(s, settings, m.from_user.id, m.bot)
         await s.commit()
     await m.answer(text, reply_markup=kb)
 
@@ -142,7 +157,7 @@ async def admin_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqR
             note = "Бот открыт для всех" if new == "public" else "Бот закрыт (подписчики Премиума сохраняют доступ)"
             if new == "public" and settings.llm_provider_public == "anthropic" and not settings.anthropic_api_key:
                 note = "Бот открыт, но ключа API нет: люди получат только расшифровку, без конспекта."
-        text, kb = await admin_view(s, settings, c.from_user.id)
+        text, kb = await admin_view(s, settings, c.from_user.id, c.bot)
         await s.commit()
     await c.answer(note, show_alert=bool(note and "ключа API нет" in note))
     try:

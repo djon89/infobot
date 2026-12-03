@@ -11,7 +11,7 @@ from app.config import get_settings
 from app.db.session import init_db, make_engine, make_sessionmaker
 from app.telegram_client import make_bot
 
-from . import admin, invite, onboarding, premium
+from . import admin, inline, invite, onboarding, premium
 from .announce import announce_update
 from .handlers import router
 from .middlewares import AccessMiddleware
@@ -41,10 +41,10 @@ async def main():
     alerts.install(bot, s.owner_ids, "бот")
     sessionmaker = make_sessionmaker(engine)
     dp = Dispatcher(settings=s, sessionmaker=sessionmaker, arq=arq)
-    dp.message.middleware(AccessMiddleware(s))
-    dp.callback_query.middleware(AccessMiddleware(s))
+    for observer in (dp.message, dp.callback_query, dp.inline_query, dp.chosen_inline_result, dp.guest_message):
+        observer.middleware(AccessMiddleware(s))
     # порядок важен: основной router последним — в нём обработчик «любой текст»
-    dp.include_routers(admin.router, premium.router, onboarding.router, invite.router, router)
+    dp.include_routers(admin.router, premium.router, onboarding.router, invite.router, inline.router, router)
     await bot.set_my_commands([BotCommand(command="digest", description="Что нового на каналах"),
                                BotCommand(command="library", description="Мои конспекты"),
                                BotCommand(command="channels", description="За кем я слежу"),
@@ -61,6 +61,11 @@ async def main():
             await bot.set_my_short_description(short_description=texts.BOT_SHORT_DESCRIPTION)
     except Exception:  # noqa: BLE001
         logging.exception("cannot set bot description")
+    try:  # бот в чужих чатах: «@бот ссылка» (inline) и вызов через @ там, где бота нет (гостевой режим)
+        await bot.set_my_settings(supports_inline_queries=True, inline_query_placeholder="ссылка на YouTube-видео",
+                                  inline_feedback_share_denominator=1, supports_guest_queries=True)
+    except Exception:  # noqa: BLE001 — без этого бот работает как раньше, в личном чате
+        logging.exception("cannot enable inline and guest modes")
     try:
         await announce_update(bot, sessionmaker, s.owner_ids)
     except Exception:  # noqa: BLE001 — объявление не должно мешать запуску

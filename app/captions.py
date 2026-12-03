@@ -119,3 +119,35 @@ def video_caption(*, title: str, url: str, author: str | None = None, descriptio
 def simple_caption(title: str, url: str) -> str:
     """Запасная подпись, если Telegram не принял полную."""
     return f"🎬 <a href=\"{html.escape(url, quote=True)}\">{html.escape(title[:200])}</a>"
+
+
+def maker(video_id: str, extra, video, promo: str, username: str, bot_name: str, user_id: int, tag: str | None = None):
+    """Подписи к этому видео для этого человека → (make(part, parts, offset, duration), запасная подпись).
+    extra — VideoExtra (описание и главы с YouTube), video — Video (конспект); любое из них может быть None.
+    Ссылки в подписи — личные: на конспект и на бота с приглашением от user_id."""
+    from app import referrals
+    from app.services.summarizer import load_summary
+    summary = load_summary(video.summary if video else None)
+    title = (extra and extra.title) or (video and video.title) or video_id
+    author = (extra and extra.author) or (video and video.author) or None
+    # описание: суть из конспекта, если он уже есть, иначе начало описания автора
+    desc = short_description(summary.get("tldr") if summary else None, 320) or \
+        short_description(extra.description if extra else None)
+    # таймкоды: главы автора, иначе разделы конспекта
+    chapters = list(extra.chapters or []) if extra else []
+    if not chapters and summary:
+        chapters = [[int(sec.get("start") or 0), sec.get("title") or ""] for sec in summary.get("sections") or []]
+    url = f"https://www.youtube.com/watch?v={video_id}"
+
+    def make(part: int | None = None, parts: int | None = None, offset: int | None = 0,
+             duration: int | None = None) -> str:
+        chaps = chapters
+        if parts:  # у части свои таймкоды — от её начала; без данных о частях (старый кэш) — без таймкодов
+            chaps = chapters_for_part(chapters, offset, duration) if offset is not None else []
+        return video_caption(
+            title=title, url=url + (f"&t={offset}s" if parts and offset else ""), author=author, description=desc,
+            chapters=chaps, summary_link=referrals.summary_link(username, video_id, user_id) if username else None,
+            bot_link=referrals.ref_link(username, user_id) if username else None, bot_name=bot_name,
+            promo=promo, part=part, parts=parts, tag=tag)
+
+    return make, simple_caption(title, url)

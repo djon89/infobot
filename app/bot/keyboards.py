@@ -34,6 +34,40 @@ def share_nudge(summary_share: str | None, bonuses: bool) -> InlineKeyboardMarku
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+# ---------- сообщения в чужих чатах (inline-режим и гостевой режим) ----------
+# ig:s:<vid> — конспект, ig:d:<vid> — скачать; нажатие приходит с inline_message_id, без самого сообщения
+
+def _open_bot(url: str | None, text: str = "🤖 Открыть бота") -> list[B]:
+    return [B(text=text, url=url)] if url else []
+
+
+def inline_wait(open_url: str | None) -> InlineKeyboardMarkup:
+    """Пока задача работает. Кнопка нужна обязательно: без неё Telegram не даст править отправленное сообщение."""
+    return InlineKeyboardMarkup(inline_keyboard=[[B(text="⏳ Готовлю…", callback_data="noop"), *_open_bot(open_url)]])
+
+
+def inline_card(video_id: str, dl_label: str, open_url: str | None) -> InlineKeyboardMarkup:
+    rows = [[B(text="📝 Конспект", callback_data=f"ig:s:{video_id}"),
+             B(text=f"⬇️ Скачать ({dl_label})", callback_data=f"ig:d:{video_id}")]]
+    if open_url:
+        rows.append(_open_bot(open_url, "🤖 Открыть в боте"))
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def inline_summary(video_id: str, open_url: str | None) -> InlineKeyboardMarkup:
+    """Под конспектом в чужом чате. «Видео сюда» не заменяет конспект, а открывает выбор «@бот ссылка»:
+    видео придёт отдельным сообщением."""
+    rows = [_open_bot(open_url, "📖 Открыть в боте — подробности и разборы")] if open_url else []
+    rows.append([B(text="⬇️ Видео сюда", switch_inline_query_current_chat=f"https://youtu.be/{video_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def inline_video(video_id: str, open_url: str | None) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        B(text="📝 Конспект сюда", switch_inline_query_current_chat=f"https://youtu.be/{video_id}"),
+        *_open_bot(open_url)]])
+
+
 def upsell(rt) -> InlineKeyboardMarkup:
     """Кнопка «Премиум» под сообщениями о лимитах."""
     return InlineKeyboardMarkup(inline_keyboard=[[

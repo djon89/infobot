@@ -91,4 +91,5 @@ async def demo_cb(c: CallbackQuery, settings: Settings, sessionmaker):
 @router.message(Command("help"))
 async def help_(m: Message, settings: Settings):
     extra = "\n/admin — панель владельца" if m.from_user.id in settings.owner_ids else ""
-    await m.answer(HELP + extra + f"\n\nВерсия бота: {VERSION}")
+    username, _ = await referrals.bot_identity(m.bot)
+    await m.answer(HELP.format(bot=username or "имя_бота") + extra + f"\n\nВерсия бота: {VERSION}")

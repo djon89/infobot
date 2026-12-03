@@ -127,6 +127,29 @@ async def activate(s, settings: Settings, rt, invitee_id: int) -> tuple[int, boo
     return ref.inviter_id, rewarded, total
 
 
+async def notify_first_use(bot, sessionmaker, settings: Settings, user_id: int) -> None:
+    """Человек обработал первое видео: если его пригласили — начислить бонус пригласившему и сообщить ему.
+    Ошибки не мешают выдаче результата."""
+    import logging
+
+    from aiogram.exceptions import TelegramAPIError
+
+    from app import runtime
+    from app.bot import keyboards as kb
+    try:
+        async with sessionmaker() as s:
+            rt = await runtime.load(s, settings)
+            res = await activate(s, settings, rt, user_id)
+            await s.commit()
+        if res and res[1]:
+            inviter, _, total = res
+            await bot.send_message(inviter, reward_message(rt, total), reply_markup=kb.invite_button())
+    except TelegramAPIError:
+        pass  # пригласивший мог заблокировать бота — бонус всё равно начислен
+    except Exception:  # noqa: BLE001
+        logging.getLogger(__name__).exception("referral activation failed")
+
+
 async def stats(s, user_id: int) -> tuple[int, int]:
     """(сколько пришло по ссылкам, сколько из них сделали первый конспект)."""
     invited, active = (await s.execute(select(

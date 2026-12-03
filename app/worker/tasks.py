@@ -88,20 +88,8 @@ async def _first_summary_tip(ctx, user_id: int, chat_id: int, video_id: str):
 
 
 async def _referral_activated(ctx, user_id: int):
-    """Приглашённый сделал первый конспект или скачивание — бонус тому, кто его пригласил."""
-    try:
-        settings = ctx["settings"]
-        async with ctx["sessionmaker"]() as db:
-            rt = await runtime.load(db, settings)
-            res = await referrals.activate(db, settings, rt, user_id)
-            await db.commit()
-        if res and res[1]:
-            inviter, _, total = res
-            await ctx["bot"].send_message(inviter, referrals.reward_message(rt, total), reply_markup=kb.invite_button())
-    except TelegramAPIError:
-        pass  # пригласивший мог заблокировать бота — бонус всё равно начислен
-    except Exception:  # noqa: BLE001 — бонус не должен ломать выдачу результата
-        log.exception("referral activation failed")
+    """Приглашённый обработал первое видео — бонус тому, кто его пригласил."""
+    await referrals.notify_first_use(ctx["bot"], ctx["sessionmaker"], ctx["settings"], user_id)
 
 
 SHARE_FIRST_AT = 3                 # первое напоминание «поделитесь» — после третьего конспекта
@@ -250,6 +238,36 @@ async def make_transcript(ctx, *, job_id: int, user_id: int, chat_id: int, video
         await finish(False, repr(e))
 
 
+async def _ensure_summary(ctx, user_id: int, video_id: str, meta: VideoMeta, transcript, used: dict | None = None) -> dict:
+    """Конспект из кэша или от модели. Готовый конспект отдаём всем; пересоздаём, только если его делала
+    модель слабее, чем положена тарифу. used["llm"] — какой моделью делали (для учёта)."""
+    sm = ctx["sessionmaker"]
+    plan_key = await _plan_key(ctx, user_id)
+    need_rank = ctx["llm"].rank_for(plan_key)
+    async with sm() as db:
+        video = await db.get(Video, video_id)
+        summary = load_summary(video.summary if video else None)
+    if summary is None or summary.get("rank", RANK_OWNER) < need_rank:
+        try:
+            llm = ctx["llm"].for_plan(plan_key)
+            if used is not None:
+                used["llm"] = llm.name
+            fresh = await summarize(llm, meta, transcript)
+        except LLMError:
+            if summary is None:
+                raise
+            log.warning("summary upgrade for %s failed, serving the cached one", video_id)
+        else:
+            summary = {**fresh, "rank": need_rank, "model": llm.name}
+            async with sm() as db:
+                video = await db.get(Video, video_id)
+                video.summary = json.dumps(summary, ensure_ascii=False)
+                # разборы частей относились к старому оглавлению — сбрасываем
+                await db.execute(delete(SectionDeepDive).where(SectionDeepDive.video_id == video_id))
+                await db.commit()
+    return summary
+
+
 async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video_id: str,
                           status_message_id: int, reply_to: int | None = None):
     bot: Bot = ctx["bot"]
@@ -271,29 +289,11 @@ async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video
 
         # 2. Конспект (из кэша или от модели)
         await _status(bot, chat_id, status_message_id, texts.WRITING_SUMMARY)
-        plan_key = await _plan_key(ctx, user_id)
-        need_rank = ctx["llm"].rank_for(plan_key)
-        async with sm() as db:
-            video = await db.get(Video, video_id)
-            summary = load_summary(video.summary if video else None)
-        # готовый конспект отдаём всем; пересоздаём, только если его делала модель слабее, чем положена тарифу
-        if summary is None or summary.get("rank", RANK_OWNER) < need_rank:
-            try:
-                llm = ctx["llm"].for_plan(plan_key)
-                llm_name = llm.name
-                fresh = await summarize(llm, meta, transcript)
-            except LLMError:
-                if summary is None:
-                    raise
-                log.warning("summary upgrade for %s failed, serving the cached one", video_id)
-            else:
-                summary = {**fresh, "rank": need_rank, "model": llm.name}
-                async with sm() as db:
-                    video = await db.get(Video, video_id)
-                    video.summary = json.dumps(summary, ensure_ascii=False)
-                    # разборы частей относились к старому оглавлению — сбрасываем
-                    await db.execute(delete(SectionDeepDive).where(SectionDeepDive.video_id == video_id))
-                    await db.commit()
+        used = {}
+        try:
+            summary = await _ensure_summary(ctx, user_id, video_id, meta, transcript, used)
+        finally:
+            llm_name = used.get("llm")
 
         tag = await _library_tag(ctx, user_id, video_id, "summary")
         await bot.send_document(
@@ -442,8 +442,10 @@ class UploadProgress:
     файл передаётся по пути на диске, и сколько уже ушло, сервер не сообщает: тогда прогресс оценивается
     по средней скорости прошлых отправок и помечается «~»."""
 
-    def __init__(self, ctx, chat_id: int, message_id: int, total: int, estimate: bool):
+    def __init__(self, ctx, chat_id: int | None, message_id: int | None, total: int, estimate: bool, show=None):
         self.ctx, self.chat_id, self.message_id, self.total, self.estimate = ctx, chat_id, message_id, total, estimate
+        # show(text) — как показать прогресс; по умолчанию правим сообщение о статусе в чате
+        self.show = show or (lambda text: _status(ctx["bot"], chat_id, message_id, text))
         self.base = 0          # байты уже отправленных частей
         self.current = 0       # байты текущего файла
         self.part = ""         # «часть 2 из 4»
@@ -482,7 +484,7 @@ class UploadProgress:
     async def _loop(self):
         while True:
             await asyncio.sleep(PROGRESS_EVERY)
-            await _status(self.ctx["bot"], self.chat_id, self.message_id, self.text())
+            await self.show(self.text())
 
     async def __aenter__(self):
         if self.estimate:
@@ -491,7 +493,7 @@ class UploadProgress:
                 self.speed = float(raw) if isinstance(raw, (bytes, str)) and float(raw) > 0 else self.speed
             except Exception:  # noqa: BLE001
                 pass
-        await _status(self.ctx["bot"], self.chat_id, self.message_id, self.text())
+        await self.show(self.text())
         self._task = asyncio.create_task(self._loop())
         return self
 
@@ -513,9 +515,15 @@ class UploadProgress:
         return False
 
 
-async def _send_media(bot: Bot, chat_id: int, media, *, is_audio: bool, caption: str | None = None,
-                      title: str | None = None, duration: int | None = None, width: int | None = None,
-                      height: int | None = None, silent: bool = False, fallback_caption: str | None = None) -> str:
+async def _send_media(bot: Bot, chat_id: int, media, **kw) -> str:
+    """Отправить видео или аудио и вернуть его file_id."""
+    return (await _send_media_msg(bot, chat_id, media, **kw))[0]
+
+
+async def _send_media_msg(bot: Bot, chat_id: int, media, *, is_audio: bool, caption: str | None = None,
+                          title: str | None = None, duration: int | None = None, width: int | None = None,
+                          height: int | None = None, silent: bool = False,
+                          fallback_caption: str | None = None) -> tuple[str, object]:
     """Отправить видео или аудио и вернуть его file_id. Если Telegram просит подождать — ждём и повторяем.
     Если не принял подпись (слишком длинная, ошибка разметки) — отправляем с запасной, короткой."""
     for attempt in range(4):
@@ -523,11 +531,11 @@ async def _send_media(bot: Bot, chat_id: int, media, *, is_audio: bool, caption:
             if is_audio:
                 msg = await bot.send_audio(chat_id, media, caption=caption, title=title, duration=duration or None,
                                            request_timeout=3600, disable_notification=silent)
-                return (msg.audio or msg.document).file_id
+                return (msg.audio or msg.document).file_id, msg
             msg = await bot.send_video(chat_id, media, caption=caption, supports_streaming=True,
                                        width=width, height=height, duration=duration or None,
                                        request_timeout=3600, disable_notification=silent)
-            return (msg.video or msg.document).file_id
+            return (msg.video or msg.document).file_id, msg
         except TelegramRetryAfter as e:
             if attempt >= 2:
                 raise
@@ -574,31 +582,8 @@ async def _captioner(ctx, user_id: int, video_id: str, f=None, tag: str | None =
         video = await db.get(Video, video_id)
         rt = await runtime.load(db, settings)
         await db.commit()
-    summary = load_summary(video.summary if video else None)
-    title = (extra and extra.title) or (video and video.title) or video_id
-    author = (extra and extra.author) or (video and video.author) or None
-    # описание: суть из конспекта, если он уже есть, иначе начало описания автора
-    desc = captions.short_description(summary.get("tldr") if summary else None, 320) or \
-        captions.short_description(extra.description if extra else None)
-    # таймкоды: главы автора, иначе разделы конспекта
-    chapters = list(extra.chapters or []) if extra else []
-    if not chapters and summary:
-        chapters = [[int(sec.get("start") or 0), sec.get("title") or ""] for sec in summary.get("sections") or []]
     username, name = await referrals.bot_identity(ctx["bot"])
-    url = f"https://www.youtube.com/watch?v={video_id}"
-
-    def make(part: int | None = None, parts: int | None = None, offset: int | None = 0,
-             duration: int | None = None) -> str:
-        chaps = chapters
-        if parts:  # у части свои таймкоды — от её начала; без данных о частях (старый кэш) — без таймкодов
-            chaps = captions.chapters_for_part(chapters, offset, duration) if offset is not None else []
-        return captions.video_caption(
-            title=title, url=url + (f"&t={offset}s" if parts and offset else ""), author=author, description=desc,
-            chapters=chaps, summary_link=referrals.summary_link(username, video_id, user_id) if username else None,
-            bot_link=referrals.ref_link(username, user_id) if username else None, bot_name=name,
-            promo=rt.promo_text, part=part, parts=parts, tag=tag)
-
-    return make, captions.simple_caption(title, url)
+    return captions.maker(video_id, extra, video, rt.promo_text, username, name, user_id, tag)
 
 
 async def _captions_or_plain(ctx, user_id: int, video_id: str, f=None, tag: str | None = None):

@@ -16,6 +16,7 @@ from app.telegram_client import make_bot
 from .maintenance import send_backup
 from .subs_tasks import (browse_channel, follow_channel, import_youtube, make_digest, notify_limit_resets,
                          poll_feeds, send_due_digests, sync_youtube_subs)
+from .inline_tasks import inline_download, inline_summary
 from .tasks import card_sizes, deep_dive, make_transcript, download_video, probe_video, process_youtube, self_test
 
 settings = get_settings()
@@ -53,7 +54,7 @@ async def shutdown(ctx):
 
 class WorkerSettings:
     """Основной воркер: конспекты, разборы, каналы, сводки."""
-    functions = [process_youtube, func(make_transcript, timeout=300), func(card_sizes, timeout=90), func(follow_channel, timeout=180), func(browse_channel, timeout=180), func(make_digest, timeout=600),
+    functions = [process_youtube, func(inline_summary, timeout=900), func(make_transcript, timeout=300), func(card_sizes, timeout=90), func(follow_channel, timeout=180), func(browse_channel, timeout=180), func(make_digest, timeout=600),
                  func(import_youtube, timeout=2400), func(deep_dive, timeout=900), func(self_test, timeout=420)]
     cron_jobs = [
         cron(poll_feeds, minute={5, 20, 35, 50}, timeout=900),  # каналы — порциями, каждый ~раз в час
@@ -78,7 +79,8 @@ async def download_startup(ctx):
 class DownloadWorkerSettings:
     """Отдельный воркер для скачиваний: долгие загрузки не задерживают конспекты."""
     queue_name = DOWNLOAD_QUEUE
-    functions = [func(probe_video, timeout=120), func(download_video, timeout=3600)]
+    functions = [func(probe_video, timeout=120), func(download_video, timeout=3600),
+                 func(inline_download, timeout=3600)]
     on_startup = download_startup
     on_shutdown = shutdown
     redis_settings = RedisSettings.from_dsn(settings.redis_url)
