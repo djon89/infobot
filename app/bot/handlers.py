@@ -351,6 +351,15 @@ async def digest_cmd(m: Message, sessionmaker, arq: ArqRedis):
                           status_message_id=status.message_id)
 
 
+@router.callback_query(F.data.startswith("rec:"))
+async def recent_videos_cb(c: CallbackQuery, sessionmaker, arq: ArqRedis):
+    """«📺 Ещё видео с ваших каналов» под сводкой и «Ещё 10 видео ▶️» под списком последних видео."""
+    _, pid, offset = c.data.split(":")
+    await c.answer("Загружаю видео…")
+    await arq.enqueue_job("recent_videos", user_id=c.from_user.id, chat_id=c.message.chat.id,
+                          exclude_post_id=int(pid), offset=int(offset))
+
+
 @router.callback_query(F.data.startswith("dg:"))
 async def digest_page_cb(c: CallbackQuery, sessionmaker):
     _, did, page = c.data.split(":")

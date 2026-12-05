@@ -250,3 +250,65 @@ async def test_channel_title_comes_from_feed_instead_of_id(ctx):
     await st.poll_channels(ctx, [CID])
     async with ctx["sessionmaker"]() as s:
         assert (await s.get(Channel, CID)).title == "Канал Тест"
+
+
+async def test_digest_without_new_shows_recent_and_more_button(ctx):
+    async with ctx["sessionmaker"]() as s:
+        await sr.follow(s, 1, CID, "Канал Тест")
+        ds = await sr.get_digest_settings(s, 1, "Europe/Moscow", 9)
+        ds.cursor = datetime.now(timezone.utc)                         # всё, что есть, уже было показано
+        await s.commit()
+    await st.make_digest(ctx, user_id=1, chat_id=1, manual=True, status_message_id=6)
+    assert "Новых видео нет" in ctx["bot"].edit_message_text.await_args.args[0]
+    blocks, kb = _rich(ctx["bot"])                                     # …но вот последние видео каналов
+    t = _texts(blocks)
+    assert "Последние видео ваших каналов" in t and "Второе" in t and "Первое" in t
+    assert not any(b.callback_data.startswith("rec:") for row in kb.inline_keyboard for b in row)   # больше нет
+
+    # вышло одно видео — в сводке кнопка «ещё видео с ваших каналов», и там его не повторяем
+    ctx["feeds"].entries[CID].append(FeedEntry("vid00000003", CID, "Свежак", datetime.now(timezone.utc)))
+    async with ctx["sessionmaker"]() as s:
+        for ch in await sr.user_channels(s, 1):
+            ch.checked_at = None
+        (await s.get(DigestSettings, 1)).cursor = datetime.now(timezone.utc) - timedelta(minutes=1)
+        await s.commit()
+    await st.make_digest(ctx, user_id=1, chat_id=1, manual=True, status_message_id=7)
+    blocks, kb = _rich(ctx["bot"])
+    assert "Свежак" in _texts(blocks)
+    more = kb.inline_keyboard[-1][0]
+    assert more.text == "📺 Ещё видео с ваших каналов" and more.callback_data.startswith("rec:")
+    _, pid, offset = more.callback_data.split(":")
+    await st.recent_videos(ctx, user_id=1, chat_id=1, exclude_post_id=int(pid), offset=int(offset))
+    t = _texts(_rich(ctx["bot"])[0])
+    assert "Свежак" not in t and "Второе" in t
+
+
+async def test_recent_videos_pages_by_ten(ctx):
+    from app.db.models import Channel, FeedVideo
+    now = datetime.now(timezone.utc)
+    async with ctx["sessionmaker"]() as s:
+        await sr.follow(s, 1, CID, "Канал Тест")
+        s.add(Channel(id="UC" + "b" * 22, title="Чужой"))              # на него не подписаны — его видео не покажем
+        await s.flush()
+        for i in range(13):
+            s.add(FeedVideo(video_id=f"old{i:08d}", channel_id=CID, title=f"Видео {i}", published_at=now - timedelta(days=i)))
+        s.add(FeedVideo(video_id="other000001", channel_id="UC" + "b" * 22, title="Чужое", published_at=now))
+        (await s.get(Channel, CID)).checked_at = now
+        await s.commit()
+    await st.recent_videos(ctx, user_id=1, chat_id=1)
+    blocks, kb = _rich(ctx["bot"])
+    t = _texts(blocks)
+    assert "Видео 0" in t and "Видео 9" not in t and "Чужое" not in t     # 10 штук, по 6 на странице
+    more = kb.inline_keyboard[-1][0]
+    assert more.text == "Ещё 10 видео ▶️" and more.callback_data == "rec:0:10"
+    await st.recent_videos(ctx, user_id=1, chat_id=1, offset=10)
+    blocks, kb = _rich(ctx["bot"])
+    assert "Видео 12" in _texts(blocks) and not any((b.callback_data or "").startswith("rec:")
+                                                     for row in kb.inline_keyboard for b in row)
+
+    from app.bot import handlers
+    from tests.helpers import cb
+    arq = AsyncMock()
+    await handlers.recent_videos_cb(cb("rec:7:10"), ctx["sessionmaker"], arq)
+    a = arq.enqueue_job.await_args
+    assert a.args[0] == "recent_videos" and (a.kwargs["exclude_post_id"], a.kwargs["offset"]) == (7, 10)

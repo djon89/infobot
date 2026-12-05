@@ -233,6 +233,60 @@ async def follow_channel(ctx, *, user_id: int, chat_id: int, channel_url: str | 
 
 # ---------- сводка ----------
 
+RECENT_N = 10  # сколько последних видео показывать по кнопке «Ещё видео с ваших каналов»
+MORE_FROM_CHANNELS = "📺 Ещё видео с ваших каналов"
+
+
+async def _refresh_stale(ctx, channel_ids: list[str]) -> None:
+    """Свежие данные по каналам, которые давно не проверялись."""
+    async with ctx["sessionmaker"]() as db:
+        stale_before = utcnow() - timedelta(minutes=45)
+        rows = (await db.execute(select(Channel).where(Channel.id.in_(channel_ids)))).scalars()
+        stale = [c.id for c in rows if not c.checked_at or _aware(c.checked_at) < stale_before]
+    if stale:
+        await poll_channels(ctx, stale)
+
+
+async def show_recent(ctx, *, user_id: int, chat_id: int, exclude_post_id: int = 0, offset: int = 0,
+                      refresh: bool = True) -> bool:
+    """Последние видео каналов, за которыми человек следит, — даже если они уже были в сводке.
+    exclude_post_id — сводка, видео которой не повторяем. Возвращает, было ли что показать."""
+    bot, sm = ctx["bot"], ctx["sessionmaker"]
+    async with sm() as db:
+        channel_ids = await sr.channels_to_poll(db, user_id)
+        shown = await db.get(Post, exclude_post_id) if exclude_post_id else None
+    if not channel_ids:
+        await bot.send_message(chat_id, dg.render_channels([], 0)[0])
+        return False
+    if refresh and offset == 0:
+        await _refresh_stale(ctx, channel_ids)
+    exclude = [it["id"] for it in shown.items] if shown and shown.user_id == user_id else []
+    async with sm() as db:
+        rows = await sr.recent_videos_for(db, user_id, RECENT_N + 1, offset, exclude)
+    if not rows:
+        await bot.send_message(chat_id, "Других видео у ваших каналов пока нет." if offset == 0 else
+                               "Это все видео ваших каналов, которые я знаю.")
+        return False
+    has_more, rows = len(rows) > RECENT_N, rows[:RECENT_N]
+    lines = await fill_blurbs(ctx, user_id, rows)
+    meta = {"title": "🕘 Последние видео ваших каналов"}
+    if has_more:
+        meta["more"] = {"text": f"Ещё {RECENT_N} видео ▶️", "data": f"rec:{exclude_post_id}:{offset + RECENT_N}"}
+    async with sm() as db:
+        post = Post(user_id=user_id, kind="digest", meta=meta, items=[
+            pst.item(v.video_id, v.title, c.title, _aware(v.published_at), blurb=lines.get(v.video_id),
+                     channel_id=c.id) for v, c in rows])
+        db.add(post)
+        await db.commit()
+    await send_or_edit_rich(bot, chat_id, pst.blocks(post), pst.as_html(post), pst.keyboard(post))
+    return True
+
+
+async def recent_videos(ctx, *, user_id: int, chat_id: int, exclude_post_id: int = 0, offset: int = 0):
+    """Кнопка «📺 Ещё видео с ваших каналов» под сводкой и «Ещё 10 видео ▶️» под списком."""
+    await show_recent(ctx, user_id=user_id, chat_id=chat_id, exclude_post_id=exclude_post_id, offset=offset)
+
+
 async def make_digest(ctx, *, user_id: int, chat_id: int, manual: bool = True,
                       status_message_id: int | None = None) -> bool:
     bot, sm, s = ctx["bot"], ctx["sessionmaker"], ctx["settings"]
@@ -245,13 +299,7 @@ async def make_digest(ctx, *, user_id: int, chat_id: int, manual: bool = True,
             await _send(bot, chat_id, status_message_id, dg.render_channels([], 0)[0])
         return False
 
-    # свежие данные по каналам, которые давно не проверялись
-    async with sm() as db:
-        stale_before = utcnow() - timedelta(minutes=45)
-        rows = (await db.execute(select(Channel).where(Channel.id.in_(channel_ids)))).scalars()
-        stale = [c.id for c in rows if not c.checked_at or _aware(c.checked_at) < stale_before]
-    if stale:
-        await poll_channels(ctx, stale)
+    await _refresh_stale(ctx, channel_ids)
 
     now = utcnow()
     since = _aware(ds.cursor) or now - timedelta(days=1)
@@ -261,10 +309,11 @@ async def make_digest(ctx, *, user_id: int, chat_id: int, manual: bool = True,
         ds.cursor = now
         await db.commit()
     if not items:
-        if manual:
+        if manual:  # новых нет — но покажем последние видео каналов, чтобы было что посмотреть
             await _send(bot, chat_id, status_message_id,
                         f"Новых видео нет (с {since.astimezone(ZoneInfo(ds.tz)):%d.%m %H:%M}). "
                         f"Слежу за каналами: {len(channel_ids)}.")
+            await show_recent(ctx, user_id=user_id, chat_id=chat_id, refresh=False)
         return False
     if status_message_id:
         await _edit(bot, chat_id, status_message_id, f"✍️ Смотрю, что внутри {len(items)} новых видео…")
@@ -275,6 +324,8 @@ async def make_digest(ctx, *, user_id: int, chat_id: int, manual: bool = True,
                      channel_id=c.id)
             for v, c in items], meta={})
         db.add(post)
+        await db.flush()  # номер сводки нужен для кнопки: её видео не повторяем
+        post.meta = {"more": {"text": MORE_FROM_CHANNELS, "data": f"rec:{post.id}:0"}}
         await db.commit()
     if status_message_id:
         try:

@@ -181,12 +181,15 @@ def keyboard(post, page: int = 0) -> InlineKeyboardMarkup:
             rows.append(nav)
         if not m.get("followed"):
             rows.append([B(text="🔔 Следить за каналом", callback_data=f"fc:{cid}:{post.id}")])
-    elif pages > 1:
-        rows.append([
-            B(text="◀️", callback_data=f"pg:{post.id}:{page - 1}" if page > 0 else "noop"),
-            B(text=f"{page + 1}/{pages}", callback_data="noop"),
-            B(text="▶️", callback_data=f"pg:{post.id}:{page + 1}" if page < pages - 1 else "noop"),
-        ])
+    else:
+        if pages > 1:
+            rows.append([
+                B(text="◀️", callback_data=f"pg:{post.id}:{page - 1}" if page > 0 else "noop"),
+                B(text=f"{page + 1}/{pages}", callback_data="noop"),
+                B(text="▶️", callback_data=f"pg:{post.id}:{page + 1}" if page < pages - 1 else "noop"),
+            ])
+        if more := m.get("more"):  # «📺 Ещё видео с ваших каналов» / «Ещё 10 видео ▶️»
+            rows.append([B(text=more["text"], callback_data=more["data"])])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

@@ -95,6 +95,19 @@ async def new_videos_for(s: AsyncSession, user_id: int, since: datetime, limit: 
     return [(v, c) for v, c in (await s.execute(q)).all()]
 
 
+async def recent_videos_for(s: AsyncSession, user_id: int, limit: int = 10, offset: int = 0,
+                            exclude: list[str] | tuple = ()):
+    """Последние видео всех каналов пользователя, вне зависимости от того, показывались ли они в сводке.
+    [(FeedVideo, Channel)] от новых к старым; exclude — какие видео не повторять."""
+    q = (select(FeedVideo, Channel)
+         .join(Channel, Channel.id == FeedVideo.channel_id)
+         .join(UserChannel, (UserChannel.channel_id == FeedVideo.channel_id) & (UserChannel.user_id == user_id)))
+    if exclude:
+        q = q.where(FeedVideo.video_id.not_in(list(exclude)))
+    q = q.order_by(FeedVideo.published_at.desc()).offset(offset).limit(limit)
+    return [(v, c) for v, c in (await s.execute(q)).all()]
+
+
 async def latest_for_channel(s: AsyncSession, channel_id: str, n: int = 5):
     q = (select(FeedVideo, Channel).join(Channel, Channel.id == FeedVideo.channel_id)
          .where(FeedVideo.channel_id == channel_id).order_by(FeedVideo.published_at.desc()).limit(n))
