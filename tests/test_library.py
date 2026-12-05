@@ -84,7 +84,7 @@ async def test_library_history_icons_tags_and_filters(env):
     text, kw = m.answer.await_args.args[0], m.answer.await_args.kwargs
     assert "Библиотека</b> · 10 видео" in text and "стр. 1/2" in text and "Пусто" not in text
     first = text.split("1️⃣", 1)[1].split("2️⃣")[0]
-    assert "Видео 2" in first and "#v003" in first and "📝 конспект · 📄 расшифровка · ⬇️ 720p" in first
+    assert "Видео 2" in first and "#v003" in first and "📝 конспект · 📄 текст · ⬇️ 720p" in first
     assert "<i>Автор разбирает исследования сна." in first            # описание — суть из конспекта
     cbs = [b.callback_data for row in kw["reply_markup"].inline_keyboard for b in row]
     assert all(len(x.encode()) <= 64 for x in cbs) and "lib:d:0" in cbs and "отмет" not in text.lower()
@@ -147,7 +147,9 @@ async def test_link_shows_choice_instead_of_starting_summary(env, monkeypatch):
     assert len(cards) == 3
     assert "Ролик a" in cards[0].args[0] and "<i>Автор</i>" in cards[0].args[0] and "Что сделать с видео?" in cards[0].args[0]
     assert buttons(cards[0].kwargs["reply_markup"]) == ["s:aaaaaaaaaaa", "tr:aaaaaaaaaaa", "dl:aaaaaaaaaaa:d:d",
-                                                        "pick:aaaaaaaaaaa"]
+                                                        "pick:aaaaaaaaaaa", "chx:aaaaaaaaaaa"]
+    texts = [b.text for row in cards[0].kwargs["reply_markup"].inline_keyboard for b in row]
+    assert "📄 Текст видео" in texts and "📺 Ещё видео канала" in texts and not any("асшифров" in t for t in texts)
     assert "Видео 1" in cards[2].args[0] and "Уже есть: 📝 конспект" in cards[2].args[0] and "#v" in cards[2].args[0]
     async with env["sessionmaker"]() as s:
         assert (await lib.page(s, 1))[1]["a"] == 10                     # просто посмотреть — в историю не попадает

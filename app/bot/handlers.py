@@ -29,7 +29,7 @@ MAX_LINKS = 10  # видео за одно сообщение
 HELP = (
     "Пришлите ссылку на YouTube-видео и выберите, что нужно:\n"
     "• 📝 конспект с ключевыми мыслями и таймкодами;\n"
-    "• 📄 расшифровка — полный текст видео файлом;\n"
+    "• 📄 текст видео — всё, что в нём говорят, файлом;\n"
     "• ⬇️ скачать само видео или звук.\n"
     "Лимит — на новые видео: с уже обработанным видео дальше можно всё. "
     "Можно прислать сразу несколько ссылок — до 10 за раз.\n\n"
@@ -219,8 +219,8 @@ async def _enqueue_transcript(o: Origin, settings: Settings, sessionmaker, arq: 
         job = await repo.create_job(s, o.user.id, vid, kind="transcript")
         await s.commit()
     try:
-        await o.ack("Готовлю расшифровку…")
-        status = await o.reply(f"⏳ Расшифровка: https://youtu.be/{vid}", disable_web_page_preview=True)
+        await o.ack("Готовлю текст видео…")
+        status = await o.reply(f"⏳ Текст видео: https://youtu.be/{vid}", disable_web_page_preview=True)
         await arq.enqueue_job("make_transcript", job_id=job.id, user_id=o.user.id, chat_id=o.chat_id,
                               video_id=vid, status_message_id=status.message_id, reply_to=status.message_id)
     except Exception:
@@ -300,6 +300,14 @@ async def follow_from_video_cb(c: CallbackQuery, sessionmaker, arq: ArqRedis):
     await _start_follow(c, arq, sessionmaker, c.from_user, c.message.chat.id, video_id=c.data.split(":", 1)[1])
 
 
+@router.callback_query(F.data.startswith("chx:"))
+async def channel_of_video_cb(c: CallbackQuery, sessionmaker, arq: ArqRedis):
+    """«📺 Ещё видео канала» под видео, конспектом или текстом: показать последние видео этого канала."""
+    await c.answer("Загружаю видео канала…")
+    await _start_follow(c, arq, sessionmaker, c.from_user, c.message.chat.id, video_id=c.data.split(":", 1)[1],
+                        follow=False)
+
+
 @router.message(Command("follow"))
 async def follow_cmd(m: Message, sessionmaker, arq: ArqRedis):
     ref = extract_channel_ref(m.text or "")
@@ -365,7 +373,7 @@ async def summary_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: Ar
 
 # ---------- посты со списком видео: команды, листание, каналы ----------
 
-@router.message(F.text.regexp(r"^/(sum|dl)_\d+_\d+"))
+@router.message(F.text.regexp(r"^/(sum|dl|ch)_\d+_\d+"))
 async def post_command(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
     action, pid, n = pst.parse_command(m.text)
     async with sessionmaker() as s:
@@ -373,10 +381,17 @@ async def post_command(m: Message, settings: Settings, sessionmaker, arq: ArqRed
     if not post or post.user_id != m.from_user.id or not 1 <= n <= len(post.items):
         await m.answer("Не нашёл это видео — возможно, команда из чужого или старого списка.")
         return
-    vid = post.items[n - 1]["id"]
+    it = post.items[n - 1]
+    vid = it["id"]
     o = Origin.from_msg(m)
     if action == "sum":
         await _enqueue_summary(o, settings, sessionmaker, arq, vid)
+    elif action == "ch":  # другие видео канала этого видео
+        if it.get("channel_id"):
+            await arq.enqueue_job("browse_channel", user_id=m.from_user.id, chat_id=m.chat.id,
+                                  channel_id=it["channel_id"], offset=0, message_id=None)
+        else:  # старые сводки — канал узнаём по видео
+            await _start_follow(m, arq, sessionmaker, m.from_user, m.chat.id, video_id=vid, follow=False)
     else:
         await _enqueue_download(o, settings, sessionmaker, arq, vid, "d", "d")
 

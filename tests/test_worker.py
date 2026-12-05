@@ -92,9 +92,9 @@ async def test_no_api_key_still_sends_transcript(ctx):
     ctx["llm"] = LLMRouter(Settings(bot_token="1:x", owner_ids=[999], anthropic_api_key=None))
     await tasks.process_youtube(ctx, job_id=1, user_id=1, chat_id=10, video_id="dQw4w9WgXcQ", status_message_id=5)
     doc = ctx["bot"].send_document.await_args
-    assert ctx["bot"].send_document.await_count == 1 and doc.args[1].filename.endswith("расшифровка.txt")  # хоть так
+    assert ctx["bot"].send_document.await_count == 1 and doc.args[1].filename.endswith("текст видео.txt")  # хоть так
     status = ctx["bot"].edit_message_text.await_args.args[0]
-    assert "не настроены" in status and "Прислал расшифровку" in status and "Лимит не потрачен" in status
+    assert "не настроены" in status and "Прислал текст видео" in status and "Лимит не потрачен" in status
     async with ctx["sessionmaker"]() as s:
         assert (await library.page(s, 1))[1]["a"] == 0                # не получилось — в историю не попадает
 
@@ -102,10 +102,10 @@ async def test_no_api_key_still_sends_transcript(ctx):
 async def test_transcript_only(ctx):
     await tasks.make_transcript(ctx, job_id=1, user_id=1, chat_id=10, video_id="dQw4w9WgXcQ", status_message_id=5)
     doc = ctx["bot"].send_document.await_args
-    assert "[01:01] world" in doc.args[1].data.decode() and doc.args[1].filename == "Тест — расшифровка.txt"
+    assert "[01:01] world" in doc.args[1].data.decode() and doc.args[1].filename == "Тест — текст видео.txt"
     assert "🔖 #v001" in doc.kwargs["caption"] and "Сделай подробный разбор" in doc.kwargs["caption"]
     assert [b.callback_data for row in doc.kwargs["reply_markup"].inline_keyboard for b in row] == [
-        "s:dQw4w9WgXcQ", "dl:dQw4w9WgXcQ:d:d"]                     # что ещё можно сделать с видео
+        "s:dQw4w9WgXcQ", "chx:dQw4w9WgXcQ", "dl:dQw4w9WgXcQ:d:d"]                     # что ещё можно сделать с видео
     assert ctx["_llm"].calls == 0                                     # нейросеть не нужна
     async with ctx["sessionmaker"]() as s:
         assert (await s.get(Job, 1)).status == "done"

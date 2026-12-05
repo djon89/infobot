@@ -143,7 +143,7 @@ def summary_blocks(meta: VideoMeta, d: dict, transcript_note: str = "", cover_ur
     if d.get("watch_advice"):
         b.append(_p([RichTextBold(type="bold", text="Смотреть ли целиком: "), d["watch_advice"]]))
     b.append(InputRichBlockDivider(type="divider"))
-    b.append(InputRichBlockFooter(type="footer", text=f"Конспект по расшифровке{transcript_note}. "
+    b.append(InputRichBlockFooter(type="footer", text=f"Конспект по тексту видео{transcript_note}. "
                                                       "Нажмите на идею, чтобы раскрыть подробности; ▶ — открыть видео на этом месте."))
     return b
 

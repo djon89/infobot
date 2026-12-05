@@ -19,7 +19,7 @@ from app.db.models import BotMeta, LibraryItem, LibraryMark, Video, VideoExtra, 
 PAGE = 6
 KINDS = ("summary", "transcript", "download")
 ICONS = {"summary": "📝", "transcript": "📄", "download": "⬇️"}
-WORDS = {"summary": "конспект", "transcript": "расшифровка", "download": "скачано"}
+WORDS = {"summary": "конспект", "transcript": "текст", "download": "скачано"}
 FILTERS = {"a": None, "s": "summary", "t": "transcript", "d": "download"}
 KEYCAPS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
 
@@ -126,7 +126,7 @@ def blurb(video: Video | None, extra: VideoExtra | None, limit: int = 120) -> st
 
 
 def done_line(marks: dict[str, str | None]) -> str:
-    """«📝 конспект · 📄 расшифровка · ⬇️ 720p»"""
+    """«📝 конспект · 📄 текст · ⬇️ 720p»"""
     parts = []
     for k in KINDS:
         if k in marks:
@@ -172,7 +172,7 @@ async def page(s, user_id: int, flt: str = "a", page_no: int = 0, query: str | N
 
 def render(rows, counts: dict, flt: str, page_no: int, pages: int, query: str | None = None):
     if counts["a"] == 0:
-        return ("📚 <b>Библиотека пока пуста</b>\n\nЗдесь будет история ваших видео: конспекты, расшифровки "
+        return ("📚 <b>Библиотека пока пуста</b>\n\nЗдесь будет история ваших видео: конспекты, тексты видео "
                 "и скачанные ролики — с описанием и номером, по которому их легко найти в чате.\n\n"
                 "Пришлите ссылку на YouTube-видео."), None
     if query:

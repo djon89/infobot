@@ -93,9 +93,9 @@ async def admin_view(s, settings: Settings, owner_id: int, bot=None):
         f"👥 Пользователей: {users}, с Премиумом: {premium}, тестовых аккаунтов: {len(await runtime.tester_ids(s))}", "",
         "<b>Готовность к запуску</b>",
         f"{_mark(api_ok)} Ключ Claude API (нейросеть) для конспектов другим людям" + ("" if api_ok else
-            " — без него они получат только расшифровку. Вам и тестовым аккаунтам /tester конспекты приходят. "
+            " — без него они получат только текст видео. Вам и тестовым аккаунтам /tester конспекты приходят. "
             "Это не коды Telegram с my.telegram.org"),
-        f"{_mark(proxy_ok, warn=True)} Прокси для расшифровок" + ("" if proxy_ok else " — YouTube может блокировать сервер"),
+        f"{_mark(proxy_ok, warn=True)} Прокси для текста видео" + ("" if proxy_ok else " — YouTube может блокировать сервер"),
         _big_files_line(settings),
         *([line] if bot is not None and (line := await _elsewhere_line(bot)) else []),
         f"{_mark(demo_ok, warn=True)} Видео-пример для новичков" + ("" if demo_ok else " — задайте: /demo ссылка"),
@@ -156,7 +156,7 @@ async def admin_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqR
             await runtime.set_value(s, "access_mode", new)
             note = "Бот открыт для всех" if new == "public" else "Бот закрыт (подписчики Премиума сохраняют доступ)"
             if new == "public" and settings.llm_provider_public == "anthropic" and not settings.anthropic_api_key:
-                note = "Бот открыт, но ключа API нет: люди получат только расшифровку, без конспекта."
+                note = "Бот открыт, но ключа API нет: люди получат только текст видео, без конспекта."
         text, kb = await admin_view(s, settings, c.from_user.id, c.bot)
         await s.commit()
     await c.answer(note, show_alert=bool(note and "ключа API нет" in note))
@@ -326,7 +326,7 @@ async def allow_cmd(m: Message, command: CommandObject, settings: Settings, sess
     if added and rt.access_mode == "public":
         lines.append("Бот сейчас открыт для всех — эти люди и так могут им пользоваться.")
     if added and settings.llm_provider_public == "anthropic" and not settings.anthropic_api_key:
-        lines.append("⚠️ Ключа API нет: конспекты им не придут, только расшифровка. Подключите ключ — см. /admin.")
+        lines.append("⚠️ Ключа API нет: конспекты им не придут, только текст видео. Подключите ключ — см. /admin.")
     await m.answer("\n".join(lines))
     for uid in added:  # если человек уже писал боту — сообщим, что можно пользоваться
         try:

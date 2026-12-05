@@ -82,6 +82,9 @@ async def poll_channels(ctx, channel_ids: list[str]) -> int:
                 ch = await db.get(Channel, cid)
                 if ch:
                     ch.checked_at, ch.last_error = utcnow(), err
+                    named = next((e.channel_title for e in entries if e.channel_title), None)
+                    if named and ch.title in (ch.id, "", None):  # вместо названия был id — в сводке непонятно, чьё видео
+                        ch.title = named
                 await db.commit()
 
     await asyncio.gather(*(one(c) for c in channel_ids))
@@ -115,10 +118,13 @@ async def channel_page(ctx, channel_id: str, offset: int) -> tuple[list[dict], b
     entries = await ctx["feeds"].uploads(channel_id)
     async with ctx["sessionmaker"]() as db:
         ch = await db.get(Channel, channel_id)
+        named = next((e.channel_title for e in entries if e.channel_title), None)
         if ch is None:
-            ch = Channel(id=channel_id, title=channel_id)
+            ch = Channel(id=channel_id, title=named or channel_id)
             db.add(ch)
             await db.flush()
+        elif named and ch.title == channel_id:
+            ch.title = named
         await sr.save_entries(db, entries)
         await db.commit()
     title = ch.title if ch else channel_id
@@ -190,24 +196,33 @@ async def follow_channel(ctx, *, user_id: int, chat_id: int, channel_url: str | 
             rt = await runtime.load(db, s)
             plan = await plans.plan_for(db, s, user_id, rt)
             already = await sr.is_following(db, user_id, info.id)
-            if follow and not already and await plans.channel_slots(db, plan, user_id) == 0:
+            ch = await db.get(Channel, info.id)
+            if ch is None:  # канал покажем в любом случае — ему нужна запись с настоящим названием
+                db.add(Channel(id=info.id, title=info.title))
+                await db.flush()
+            elif ch.title == ch.id and info.title != info.id:
+                ch.title = info.title
+            if not follow:
+                is_new = False
+            elif not already and await plans.channel_slots(db, plan, user_id) == 0:
                 full = texts.channels_full(plan, rt)
-                if not await db.get(Channel, info.id):  # канал всё равно покажем — ему нужна запись
-                    db.add(Channel(id=info.id, title=info.title))
                 is_new = False
             else:
-                is_new = await sr.follow(db, user_id, info.id, info.title) if follow else False
-                if follow:  # без этой записи ежедневная сводка не придёт, пока человек сам не откроет /digest
-                    await sr.get_digest_settings(db, user_id, s.default_tz, s.default_digest_hour)
+                is_new = await sr.follow(db, user_id, info.id, info.title)
+                # без этой записи ежедневная сводка не придёт, пока человек сам не откроет /digest
+                await sr.get_digest_settings(db, user_id, s.default_tz, s.default_digest_hour)
             await db.commit()
     except FeedError as e:
         await _edit(bot, chat_id, status_message_id, f"❌ {e}")
         return
     except Exception:  # noqa: BLE001
         log.exception("follow failed")
-        await _edit(bot, chat_id, status_message_id, "❌ Не удалось подписаться на канал.")
+        await _edit(bot, chat_id, status_message_id,
+                    "❌ Не удалось подписаться на канал." if follow else "❌ Не удалось открыть видео канала.")
         return
-    if full:
+    if not follow:  # «Ещё видео канала» — сразу список, без слов про подписку
+        head = ""
+    elif full:
         head = f"📺 «{info.title}» — вот последние видео.\n\n{full}"
     else:
         head = ("✅ Слежу за каналом" if is_new else "Вы уже следите за каналом") + f" «{info.title}».\n"
@@ -256,7 +271,8 @@ async def make_digest(ctx, *, user_id: int, chat_id: int, manual: bool = True,
     lines = await fill_blurbs(ctx, user_id, items)
     async with sm() as db:
         post = Post(user_id=user_id, kind="digest", items=[
-            pst.item(v.video_id, v.title, c.title, _aware(v.published_at), blurb=lines.get(v.video_id))
+            pst.item(v.video_id, v.title, c.title, _aware(v.published_at), blurb=lines.get(v.video_id),
+                     channel_id=c.id)
             for v, c in items], meta={})
         db.add(post)
         await db.commit()

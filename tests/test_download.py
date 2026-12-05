@@ -98,6 +98,8 @@ async def test_download_flow_and_file_id_cache(ctx):
     sent = ctx["bot"].send_video.await_args
     assert os.path.basename(sent.args[1].path) == "Видео тест.mp4"   # человеческое имя
     assert sent.kwargs["supports_streaming"] and sent.kwargs["height"] == 720
+    assert [b.callback_data for row in sent.kwargs["reply_markup"].inline_keyboard for b in row] == [
+        "s:dQw4w9WgXcQ", "chx:dQw4w9WgXcQ"]                          # под видео: конспект и ещё видео канала
     assert os.listdir(ctx["tmp"]) == []                                # файл удалён после отправки
     # второй раз — по file_id, без скачивания
     await tasks.download_video(ctx, job_id=2, **kw)
@@ -309,10 +311,11 @@ async def test_download_button_shows_size_and_ready_files(ctx):
         await plans.grant(s, 1, 30)
         dl, extras = await downloads.options(s, st, 1, vid)                              # Премиум: по умолчанию 720p
         assert (dl.quality, dl.cached) == ("720", False)
-        assert [o.label() for o in extras] == ["1080p · 200 МБ", "480p, Русская · 50 МБ"]   # готовое в другом качестве
+        assert [o.label() for o in extras] == ["1080p · 200 МБ", "480p · 50 МБ · Русская"]   # готовое в другом качестве
         markup = kb.video_card(vid, dl, extras)
         texts = [b.text for row in markup.inline_keyboard for b in row]
-        assert "⬇️ Скачать (720p)" in texts and "⚡ 1080p · 200 МБ — сразу" in texts
+        assert "⬇️ Скачать 720p" in texts and "⚡ 1080p · 200 МБ — сразу" in texts
+        assert [b.text for b in markup.inline_keyboard[1]] == ["⬇️ Скачать 720p"]   # на всю ширину — размер виден
         assert any(b.callback_data == f"dl:{vid}:480:ru" for row in markup.inline_keyboard for b in row)
 
 
@@ -324,7 +327,7 @@ async def test_card_sizes_probes_once_and_updates_buttons(ctx):
     a = ctx["bot"].edit_message_reply_markup.await_args.kwargs
     assert a["message_id"] == 77
     texts = [b.text for row in a["reply_markup"].inline_keyboard for b in row]
-    assert any(t.startswith("⬇️ Скачать (360p · ~") for t in texts)
+    assert any(t.startswith("⬇️ Скачать 360p · ~") for t in texts)
     await tasks.card_sizes(ctx, **kw)                                  # второй раз — из Redis, без yt-dlp
     assert ctx["downloader"].probe.await_count == 1
     ctx["downloader"].probe = AsyncMock(side_effect=DownloadError("недоступно"))

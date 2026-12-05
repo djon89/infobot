@@ -214,7 +214,7 @@ async def test_guest_mode(sm):
     await inline.guest_message(guest("@seven_ideas_bot", bot, reply=LINK), ST, sm, arq)      # ответом на ссылку — карточка
     r = bot.answer_guest_query.await_args.kwargs["result"]
     assert r.id == f"card:{VID}" and "Сон и спорт" in r.input_message_content.message_text
-    assert [b.callback_data for b in r.reply_markup.inline_keyboard[0]] == [f"ig:s:{VID}", f"ig:d:{VID}"]
+    assert [b.callback_data for row in r.reply_markup.inline_keyboard for b in row][:2] == [f"ig:s:{VID}", f"ig:d:{VID}"]
 
     await inline.guest_message(guest(f"@seven_ideas_bot конспект {LINK}", bot), ST, sm, arq)  # готовый конспект — сразу
     r = bot.answer_guest_query.await_args.kwargs["result"]

@@ -116,7 +116,8 @@ async def test_follow_then_digest_only_new(ctx):
     await st.make_digest(ctx, user_id=1, chat_id=1, manual=True, status_message_id=7)
     blocks, kb = _rich(ctx["bot"])
     t = _texts(blocks)
-    assert "Свежак" in t and "1 шт." in t and "Второе" not in t
+    assert "Свежак" in t and "1 видео" in t and "Второе" not in t
+    assert "📺 Канал Тест" in t and "/ch_" in t                   # чьё видео — над каждым, и «ещё видео канала»
     assert kb.inline_keyboard[0][0].callback_data == "s:vid00000003"
 
     # повторно — пусто
@@ -138,7 +139,7 @@ async def test_scheduled_digest_respects_hour(ctx):
         (await s.get(DigestSettings, 1)).hour = datetime.now(ZoneInfo("Europe/Moscow")).hour
         await s.commit()
     await st.send_due_digests(ctx)
-    assert "2 шт." in _texts(_rich(ctx["bot"])[0])
+    assert "2 видео" in _texts(_rich(ctx["bot"])[0])
     await st.send_due_digests(ctx)  # второй раз в тот же день — не шлём
     assert ctx["bot"].send_rich_message.await_count == 1
 
@@ -186,3 +187,66 @@ async def test_import_and_sync_youtube(ctx):
 async def test_import_without_keys(ctx):
     await st.import_youtube(ctx, user_id=1, chat_id=1, status_message_id=5)
     assert "не настроен" in ctx["bot"].edit_message_text.await_args.args[0]
+
+
+# ---------- «Ещё видео канала» и понятная сводка ----------
+
+async def test_more_videos_of_channel_without_following(ctx, monkeypatch):
+    monkeypatch.setattr(st, "channel_url_for_video", AsyncMock(return_value=f"https://www.youtube.com/channel/{CID}"))
+    await st.follow_channel(ctx, user_id=1, chat_id=1, video_id="vid00000001", status_message_id=5, follow=False)
+    e = ctx["bot"].edit_message_text.await_args                         # «🔎 Ищу канал…» превращается в список
+    blocks, kb = e.kwargs["rich_message"].blocks, e.kwargs["reply_markup"]
+    t = _texts(blocks)
+    assert "📺 Канал Тест" in t and "Второе" in t                       # сразу список видео канала
+    assert not any("Слежу" in str(c.args) for c in ctx["bot"].edit_message_text.await_args_list)
+    assert any(b.callback_data.startswith("fc:") for row in kb.inline_keyboard for b in row)   # подписаться — по желанию
+    async with ctx["sessionmaker"]() as s:
+        assert not await sr.is_following(s, 1, CID)
+
+
+async def test_more_videos_buttons_and_digest_command():
+    from app import posts as pst
+    from app.bot import handlers
+    from app.bot import keyboards as kb
+    from app.downloads import DlOption
+    from tests.helpers import cb, make_db, msg
+    engine, sm = await make_db(users=(1,))
+    arq = AsyncMock()
+    c = cb("chx:vid00000001")
+    await handlers.channel_of_video_cb(c, sm, arq)
+    a = arq.enqueue_job.await_args
+    assert a.args[0] == "follow_channel" and a.kwargs["video_id"] == "vid00000001" and a.kwargs["follow"] is False
+
+    from app.db.models import Post
+    async with sm() as s:
+        post = Post(user_id=1, kind="digest", items=[
+            pst.item("vid00000001", "Первое", "Канал Тест", datetime.now(timezone.utc), channel_id=CID),
+            pst.item("vid00000002", "Второе", "Другой", datetime.now(timezone.utc))], meta={})
+        s.add(post)
+        await s.commit()
+    await handlers.post_command(msg(f"/ch_{post.id}_1"), Settings(bot_token="1:x"), sm, arq)
+    a = arq.enqueue_job.await_args
+    assert a.args[0] == "browse_channel" and a.kwargs["channel_id"] == CID
+    await handlers.post_command(msg(f"/ch_{post.id}_2"), Settings(bot_token="1:x"), sm, arq)   # канал узнаём по видео
+    assert arq.enqueue_job.await_args.kwargs["follow"] is False
+
+    html = pst.as_html(post)
+    assert "Каналы: Канал Тест, Другой" in html and "📺 <b>Канал Тест</b>" in html and "📺 /ch_" in html
+    assert html.index("📺 <b>Канал Тест</b>") < html.index("Первое")    # канал — над названием видео
+
+    board = kb.summary_actions("vid00000001", DlOption("720", size=340 * 2**20), share="https://t.me/x")
+    rows = [[b.text for b in row] for row in board.inline_keyboard]
+    assert ["⬇️ Скачать 720p · ~340 МБ"] in rows                          # на всю ширину: размер не обрезается
+    assert any("📺 Ещё видео канала" in row for row in rows) and any("📄 Текст видео" in row for row in rows)
+    await engine.dispose()
+
+
+async def test_channel_title_comes_from_feed_instead_of_id(ctx):
+    from app.db.models import Channel
+    async with ctx["sessionmaker"]() as s:
+        s.add(Channel(id=CID, title=CID))                                  # канал добавили по id — названия не было
+        await s.commit()
+    assert parse_feed(FEED, CID)[0].channel_title == "Канал Тест"
+    await st.poll_channels(ctx, [CID])
+    async with ctx["sessionmaker"]() as s:
+        assert (await s.get(Channel, CID)).title == "Канал Тест"

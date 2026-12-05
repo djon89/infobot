@@ -50,6 +50,7 @@ class FeedEntry:
     title: str
     published: datetime
     description: str = ""
+    channel_title: str | None = None  # название канала из ленты
 
 
 def parse_channel_page(html: str) -> ChannelInfo | None:
@@ -66,6 +67,7 @@ def parse_channel_page(html: str) -> ChannelInfo | None:
 
 def parse_feed(xml_text: str, channel_id: str) -> list[FeedEntry]:
     root = ET.fromstring(xml_text)
+    channel_title = root.findtext("a:author/a:name", namespaces=_NS)
     out = []
     for e in root.findall("a:entry", _NS):
         vid = e.findtext("yt:videoId", namespaces=_NS)
@@ -75,7 +77,8 @@ def parse_feed(xml_text: str, channel_id: str) -> list[FeedEntry]:
         out.append(FeedEntry(vid, e.findtext("yt:channelId", default=channel_id, namespaces=_NS),
                              e.findtext("a:title", default=vid, namespaces=_NS),
                              datetime.fromisoformat(pub.replace("Z", "+00:00")),
-                             e.findtext("media:group/media:description", default="", namespaces=_NS)))
+                             e.findtext("media:group/media:description", default="", namespaces=_NS),
+                             e.findtext("a:author/a:name", namespaces=_NS) or channel_title))
     return out
 
 

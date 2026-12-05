@@ -33,12 +33,13 @@ class DlOption:
     cached: bool = False      # файл уже есть в Telegram — придёт мгновенно
 
     def label(self) -> str:
-        """«720p · ~85 МБ», «1080p, Русская · 210 МБ»."""
+        """«720p · ~85 МБ», «1080p · 210 МБ · Русская» — размер сразу после качества, чтобы его было видно
+        даже на узкой кнопке."""
         text = QUALITY_LABELS.get(self.quality, self.quality)
-        if self.quality != "audio" and self.audio != "orig":
-            text += f", {AUDIO_DEFAULTS.get(self.audio, self.audio)}"
         if self.size:
             text += f" · {'' if self.exact else '~'}{human_size(self.size)}"
+        if self.quality != "audio" and self.audio != "orig":
+            text += f" · {AUDIO_DEFAULTS.get(self.audio, self.audio)}"
         return text
 
     @property

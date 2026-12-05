@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     ref_friend_videos: int = 2      # другу — сразу при первом запуске по ссылке
     ref_month_cap: int = 20         # сколько приглашений за 30 дней приносят бонус одному человеку
     share_every: int = 5            # напоминать «поделитесь» после каждого N-го конспекта (0 — не напоминать)
-    promo_text: str = "конспекты YouTube-видео, расшифровки и скачивание видео в Telegram"
+    promo_text: str = "конспекты и текст YouTube-видео, скачивание видео в Telegram"
 
     # Свой сервер Telegram Bot API: файлы до 2 ГБ вместо 50 МБ
     telegram_api_url: str | None = None  # http://telegram-bot-api:8081

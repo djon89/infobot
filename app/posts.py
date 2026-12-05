@@ -1,5 +1,6 @@
 """Посты со списком видео: карточки с обложкой, строкой «что внутри», кнопками и командами
-/sum_<пост>_<номер> и /dl_<пост>_<номер> — чтобы не листать длинный пост к кнопкам."""
+/sum_<пост>_<номер>, /dl_<пост>_<номер> и /ch_<пост>_<номер> (другие видео канала) — чтобы не листать
+длинный пост к кнопкам. В сводке над каждым видео крупно написан канал: по обложке не всегда понятно, чьё оно."""
 import html
 from datetime import datetime, timezone
 
@@ -24,10 +25,23 @@ CHANNEL_PAGE = 5
 
 
 def item(video_id: str, title: str, channel: str, published: datetime | None = None,
-         duration: int | None = None, blurb: str | None = None) -> dict:
-    return {"id": video_id, "title": title, "channel": channel,
+         duration: int | None = None, blurb: str | None = None, channel_id: str | None = None) -> dict:
+    return {"id": video_id, "title": title, "channel": channel, "channel_id": channel_id,
             "published": published.isoformat() if published else None,
             "duration": duration, "blurb": blurb}
+
+
+def channels_line(post) -> str | None:
+    """«Каналы: Алиса — 3, Боб — 2, Ева» — кто вышел в этой сводке, по числу видео."""
+    if post.kind == "channel" or not post.items:
+        return None
+    counts: dict[str, int] = {}
+    for it in post.items:
+        counts[it["channel"]] = counts.get(it["channel"], 0) + 1
+    ranked = sorted(counts.items(), key=lambda kv: -kv[1])
+    parts = [f"{name} — {n}" if n > 1 else name for name, n in ranked[:8]]
+    more = len(ranked) - 8
+    return "Каналы: " + ", ".join(parts) + (f" и ещё {more}" if more > 0 else "")
 
 
 def cover_url(video_id: str) -> str:
@@ -75,7 +89,9 @@ def header(post, page: int, pages: int) -> tuple[str, str | None]:
             sub += " · ✅ вы следите"
         return title, sub
     title = m.get("title") or "📬 Новые видео"
-    sub = f"{len(post.items)} шт." + (f" · стр. {page + 1}/{pages}" if pages > 1 else "")
+    n_channels = len({it["channel"] for it in post.items})
+    sub = f"{len(post.items)} видео" + (f" с {n_channels} каналов" if n_channels > 1 else "") + \
+        (f" · стр. {page + 1}/{pages}" if pages > 1 else "")
     return title, sub
 
 
@@ -85,26 +101,36 @@ def blocks(post, page: int = 0) -> list:
     b = [InputRichBlockSectionHeading(type="heading", text=title, size=1)]
     if sub:
         b.append(_p(RichTextItalic(type="italic", text=sub)))
+    if (line := channels_line(post)) and page == 0:
+        b.append(_p(line))
     desc = (post.meta or {}).get("channel_description")
     if post.kind == "channel" and desc and not (post.meta or {}).get("offset"):
         b.append(_p(desc[:300] + ("…" if len(desc) > 300 else "")))
-    show_channel = post.kind != "channel"
+    digest = post.kind != "channel"
     for i in range(start, end):
         it, n = post.items[i], i + 1
         url = f"https://www.youtube.com/watch?v={it['id']}"
         b.append(InputRichBlockDivider(type="divider"))
+        if digest:  # чьё видео — первым, крупно: по обложке это не всегда понятно
+            when = _meta_line(it, show_channel=False)
+            b.append(_p([RichTextBold(type="bold", text=f"📺 {it['channel']}"),
+                         *([RichTextItalic(type="italic", text=f" · {when}")] if when else [])]))
         b.append(InputRichBlockPhoto(type="photo", photo=InputMediaPhoto(media=it.get("cover") or cover_url(it["id"]))))
         b.append(InputRichBlockSectionHeading(type="heading", size=3,
                                               text=RichTextUrl(type="url", text=f"{n}. {it['title']}", url=url)))
         if it.get("blurb"):
             b.append(_p(it["blurb"]))
-        meta = _meta_line(it, show_channel)
-        if meta:
+        if not digest and (meta := _meta_line(it, show_channel=False)):
             b.append(_p(RichTextItalic(type="italic", text=meta)))
-        b.append(_p([RichTextBold(type="bold", text="📝 "), f"/sum_{post.id}_{n}", "   ",
-                     RichTextBold(type="bold", text="⬇️ "), f"/dl_{post.id}_{n}"]))
+        cmds = [RichTextBold(type="bold", text="📝 "), f"/sum_{post.id}_{n}", "   ",
+                RichTextBold(type="bold", text="⬇️ "), f"/dl_{post.id}_{n}"]
+        if digest:
+            cmds += ["   ", RichTextBold(type="bold", text="📺 "), f"/ch_{post.id}_{n}"]
+        b.append(_p(cmds))
     b.append(InputRichBlockDivider(type="divider"))
-    b.append(InputRichBlockFooter(type="footer", text="📝 — конспект, ⬇️ — скачать. Нажмите команду под видео или кнопку внизу."))
+    b.append(InputRichBlockFooter(type="footer", text=(
+        "📝 — конспект, ⬇️ — скачать" + (", 📺 — другие видео канала" if digest else "")
+        + ". Нажмите команду под видео или кнопку внизу.")))
     return b
 
 
@@ -112,16 +138,22 @@ def as_html(post, page: int = 0) -> str:
     """Запасной вид, если rich-сообщение не принято."""
     start, end, pages = page_slice(post, page)
     title, sub = header(post, page, pages)
-    out = [f"<b>{html.escape(title)}</b>" + (f" · {html.escape(sub)}" if sub else ""), ""]
+    out = [f"<b>{html.escape(title)}</b>" + (f" · {html.escape(sub)}" if sub else "")]
+    if (line := channels_line(post)) and page == 0:
+        out.append(html.escape(line))
+    out.append("")
+    digest = post.kind != "channel"
     for i in range(start, end):
         it, n = post.items[i], i + 1
+        if digest:
+            when = _meta_line(it, show_channel=False)
+            out.append(f"📺 <b>{html.escape(it['channel'])}</b>" + (f" · <i>{html.escape(when)}</i>" if when else ""))
         out.append(f'<b>{n}.</b> <a href="https://www.youtube.com/watch?v={it["id"]}">{html.escape(it["title"])}</a>')
         if it.get("blurb"):
             out.append(f"     ↳ {html.escape(it['blurb'])}")
-        meta = _meta_line(it, post.kind != "channel")
-        if meta:
+        if not digest and (meta := _meta_line(it, show_channel=False)):
             out.append(f"     <i>{html.escape(meta)}</i>")
-        out.append(f"     📝 /sum_{post.id}_{n}   ⬇️ /dl_{post.id}_{n}")
+        out.append(f"     📝 /sum_{post.id}_{n}   ⬇️ /dl_{post.id}_{n}" + (f"   📺 /ch_{post.id}_{n}" if digest else ""))
         out.append("")
     return "\n".join(out).strip()
 
@@ -159,9 +191,9 @@ def keyboard(post, page: int = 0) -> InlineKeyboardMarkup:
 
 
 def parse_command(text: str) -> tuple[str, int, int] | None:
-    """'/sum_12_3' или '/dl_12_3@bot' → ('sum', 12, 3)."""
+    """'/sum_12_3', '/dl_12_3@bot', '/ch_12_3' → ('sum', 12, 3)."""
     import re
-    m = re.match(r"^/(sum|dl)_(\d+)_(\d+)(?:@\w+)?\b", text or "")
+    m = re.match(r"^/(sum|dl|ch)_(\d+)_(\d+)(?:@\w+)?\b", text or "")
     return (m.group(1), int(m.group(2)), int(m.group(3))) if m else None
 
 

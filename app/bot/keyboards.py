@@ -1,6 +1,7 @@
 """Инлайн-кнопки. callback_data ≤ 64 байт:
 s:<vid>                — конспект (если уже есть у человека — открыть)
-tr:<vid>               — расшифровка
+tr:<vid>               — текст видео
+chx:<vid>              — другие видео канала этого видео
 dl:<vid>:<q|d>:<a|d>   — скачать (d = по умолчанию)
 pick:<vid>             — выбрать качество
 q:<vid>:<q>            — выбрано качество → выбор дорожки или сразу скачивание
@@ -15,9 +16,9 @@ from app.services.downloader import AUDIO_DEFAULTS, QUALITY_LABELS, AudioTrack, 
 def video_actions(video_id: str, dl, extras=()) -> InlineKeyboardMarkup:
     main, more = _dl_buttons(video_id, dl, extras)
     return InlineKeyboardMarkup(inline_keyboard=[
-        [main, B(text="🎚 Выбрать качество", callback_data=f"pick:{video_id}")],
+        [main],
         *more,
-        [B(text="➕ Следить за каналом", callback_data=f"fv:{video_id}")],
+        [B(text="🎚 Другое качество", callback_data=f"pick:{video_id}"), channel_button(video_id)],
     ])
 
 
@@ -47,8 +48,8 @@ def inline_wait(open_url: str | None) -> InlineKeyboardMarkup:
 
 
 def inline_card(video_id: str, dl_label: str, open_url: str | None) -> InlineKeyboardMarkup:
-    rows = [[B(text="📝 Конспект", callback_data=f"ig:s:{video_id}"),
-             B(text=f"⬇️ Скачать ({dl_label})", callback_data=f"ig:d:{video_id}")]]
+    rows = [[B(text="📝 Конспект", callback_data=f"ig:s:{video_id}")],
+            [B(text=f"⬇️ Скачать {dl_label}", callback_data=f"ig:d:{video_id}")]]
     if open_url:
         rows.append(_open_bot(open_url, "🤖 Открыть в боте"))
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -131,24 +132,31 @@ def settings_text(quality: str, audio: str, hour: int | None = None, tz: str = "
 
 
 def _dl_buttons(video_id: str, dl, extras=()) -> tuple[B, list[list[B]]]:
-    """dl — вариант по умолчанию (app.downloads.DlOption): «⬇️ Скачать (720p · ~85 МБ)», а если такой файл уже
-    есть в Telegram — «⚡ Скачать (…)». extras — готовые файлы в другом качестве: «⚡ 1080p · 210 МБ — сразу»."""
-    main = B(text=f"{dl.icon} Скачать ({dl.label()})", callback_data=f"dl:{video_id}:d:d")
+    """dl — вариант по умолчанию (app.downloads.DlOption): «⬇️ Скачать 720p · ~85 МБ», а если такой файл уже
+    есть в Telegram — «⚡ Скачать …». Кнопка скачивания всегда на всю ширину: в половине строки размер не влезал.
+    extras — готовые файлы в другом качестве: «⚡ 1080p · 210 МБ — сразу»."""
+    main = B(text=f"{dl.icon} Скачать {dl.label()}", callback_data=f"dl:{video_id}:d:d")
     more = [[B(text=f"⚡ {o.label()} — сразу", callback_data=f"dl:{video_id}:{o.quality}:{o.audio[:12]}")]
             for o in extras]
     return main, more
 
 
+def channel_button(video_id: str) -> B:
+    """Следующий шаг после видео: список других видео этого канала."""
+    return B(text="📺 Ещё видео канала", callback_data=f"chx:{video_id}")
+
+
 def video_card(video_id: str, dl, extras=(), has_summary: bool = False,
                from_library: bool = False) -> InlineKeyboardMarkup:
-    """Что сделать с видео: конспект, расшифровка или скачать. Показывается на каждую присланную ссылку
+    """Что сделать с видео: конспект, текст видео или скачать. Показывается на каждую присланную ссылку
     и в карточке видео из библиотеки."""
     main, more = _dl_buttons(video_id, dl, extras)
     rows = [
         [B(text="📝 Открыть конспект" if has_summary else "📝 Конспект", callback_data=f"s:{video_id}"),
-         B(text="📄 Расшифровка", callback_data=f"tr:{video_id}")],
-        [main, B(text="🎚 Качество", callback_data=f"pick:{video_id}")],
+         B(text="📄 Текст видео", callback_data=f"tr:{video_id}")],
+        [main],
         *more,
+        [B(text="🎚 Другое качество", callback_data=f"pick:{video_id}"), channel_button(video_id)],
     ]
     if from_library:
         rows.append([B(text="📚 К библиотеке", callback_data="lib:a:0")])
@@ -156,26 +164,35 @@ def video_card(video_id: str, dl, extras=(), has_summary: bool = False,
 
 
 def after_transcript(video_id: str, dl, has_summary: bool = False) -> InlineKeyboardMarkup:
-    """Под расшифровкой — что ещё можно сделать с этим видео (уже без лимита)."""
+    """Под текстом видео — что ещё можно сделать с этим видео (уже без лимита)."""
     main, _ = _dl_buttons(video_id, dl)
     return InlineKeyboardMarkup(inline_keyboard=[
-        [B(text="📝 Открыть конспект" if has_summary else "📝 Конспект", callback_data=f"s:{video_id}"), main]])
+        [B(text="📝 Открыть конспект" if has_summary else "📝 Конспект", callback_data=f"s:{video_id}"),
+         channel_button(video_id)],
+        [main]])
+
+
+def after_video(video_id: str) -> InlineKeyboardMarkup:
+    """Под скачанным видео: конспект этого видео и другие видео канала."""
+    return InlineKeyboardMarkup(inline_keyboard=[[B(text="📝 Конспект", callback_data=f"s:{video_id}"),
+                                                  channel_button(video_id)]])
 
 
 def summary_actions(video_id: str, dl, extras=(), share: str | None = None) -> InlineKeyboardMarkup:
     """Под конспектом. share — ссылка t.me/share с личной ссылкой на конспект (кнопка «Поделиться»)."""
     main, more = _dl_buttons(video_id, dl, extras)
-    third = [B(text="📄 Расшифровка", callback_data=f"tr:{video_id}")]
+    last = [B(text="📚 Библиотека", callback_data="lib:a:0")]
     if share:
-        third.append(B(text="📤 Поделиться", url=share))
+        last.insert(0, B(text="📤 Поделиться", url=share))
     return InlineKeyboardMarkup(inline_keyboard=[
         [B(text="⚡ Коротко", callback_data=f"sh:{video_id}"),
          B(text="🔍 Подробнее о части", callback_data=f"dp:{video_id}")],
-        [main, B(text="🎚 Качество", callback_data=f"pick:{video_id}")],
+        [main],
         *more,
-        third,
-        [B(text="➕ Следить за каналом", callback_data=f"fv:{video_id}"),
-         B(text="📚 Библиотека", callback_data="lib:a:0")],
+        [B(text="🎚 Другое качество", callback_data=f"pick:{video_id}"),
+         B(text="📄 Текст видео", callback_data=f"tr:{video_id}")],
+        [channel_button(video_id), B(text="➕ Следить за каналом", callback_data=f"fv:{video_id}")],
+        last,
     ])
 
 

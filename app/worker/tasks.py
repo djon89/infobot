@@ -158,7 +158,7 @@ async def _send_transcript(bot: Bot, chat_id: int, title: str, data: bytes, file
         except TelegramBadRequest as e:
             log.warning("transcript caption rejected (%s)", e)
             doc = BufferedInputFile(data, filename=filename)
-    await bot.send_document(chat_id, doc, caption="📄 Расшифровка" + (f" · 🔖 {tag}" if tag else ""),
+    await bot.send_document(chat_id, doc, caption="📄 Текст видео" + (f" · 🔖 {tag}" if tag else ""),
                             reply_parameters=reply)
     try:
         await bot.send_message(chat_id, caption, disable_web_page_preview=True, reply_markup=reply_markup)
@@ -187,7 +187,7 @@ async def _get_transcript(ctx, video_id: str):
 def _transcript_file(meta: VideoMeta, transcript) -> tuple[bytes, str]:
     kind = "авто-субтитры" if transcript.is_generated else "субтитры автора"
     header = f"{meta.title}\n{meta.url}\nЯзык: {transcript.language} ({kind})\n\n"
-    return (header + transcript.as_timestamped()).encode(), safe_filename(meta.title, "расшифровка.txt")
+    return (header + transcript.as_timestamped()).encode(), safe_filename(meta.title, "текст видео.txt")
 
 
 async def _library_tag(ctx, user_id: int, video_id: str, kind: str, detail: str | None = None) -> str:
@@ -211,7 +211,7 @@ async def make_transcript(ctx, *, job_id: int, user_id: int, chat_id: int, video
             await db.commit()
 
     try:
-        await _status(bot, chat_id, status_message_id, "⏳ Получаю расшифровку…")
+        await _status(bot, chat_id, status_message_id, "⏳ Получаю текст видео…")
         meta, transcript = await _get_transcript(ctx, video_id)
         tag = await _library_tag(ctx, user_id, video_id, "transcript")
         data, name = _transcript_file(meta, transcript)
@@ -234,7 +234,7 @@ async def make_transcript(ctx, *, job_id: int, user_id: int, chat_id: int, video
         await finish(False, repr(e))
     except Exception as e:  # noqa: BLE001
         log.exception("transcript job %s failed", job_id)
-        await _status(bot, chat_id, status_message_id, "❌ Не получилось получить расшифровку. Попробуйте позже.")
+        await _status(bot, chat_id, status_message_id, "❌ Не получилось получить текст видео. Попробуйте позже.")
         await finish(False, repr(e))
 
 
@@ -284,7 +284,7 @@ async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video
 
     try:
         # 1. Расшифровка (из кэша или с YouTube) — конспект пишется по ней; сам файл присылается отдельной кнопкой
-        await _status(bot, chat_id, status_message_id, "⏳ Получаю расшифровку…")
+        await _status(bot, chat_id, status_message_id, "⏳ Получаю текст видео…")
         meta, transcript = await _get_transcript(ctx, video_id)
 
         # 2. Конспект (из кэша или от модели)
@@ -333,7 +333,7 @@ async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video
                 sent = True
             except Exception:  # noqa: BLE001
                 log.exception("fallback transcript for %s failed", video_id)
-        await fail(f"Конспект не получился: {e}" + ("\nПрислал расшифровку — её можно разобрать в своей нейросети "
+        await fail(f"Конспект не получился: {e}" + ("\nПрислал текст видео — его можно разобрать в своей нейросети "
                                                     "по промпту из подписи." if sent else "")
                    + "\nЛимит не потрачен.", repr(e))
     except Exception as e:  # noqa: BLE001
@@ -523,18 +523,18 @@ async def _send_media(bot: Bot, chat_id: int, media, **kw) -> str:
 async def _send_media_msg(bot: Bot, chat_id: int, media, *, is_audio: bool, caption: str | None = None,
                           title: str | None = None, duration: int | None = None, width: int | None = None,
                           height: int | None = None, silent: bool = False,
-                          fallback_caption: str | None = None) -> tuple[str, object]:
+                          fallback_caption: str | None = None, reply_markup=None) -> tuple[str, object]:
     """Отправить видео или аудио и вернуть его file_id. Если Telegram просит подождать — ждём и повторяем.
     Если не принял подпись (слишком длинная, ошибка разметки) — отправляем с запасной, короткой."""
     for attempt in range(4):
         try:
             if is_audio:
                 msg = await bot.send_audio(chat_id, media, caption=caption, title=title, duration=duration or None,
-                                           request_timeout=3600, disable_notification=silent)
+                                           request_timeout=3600, disable_notification=silent, reply_markup=reply_markup)
                 return (msg.audio or msg.document).file_id, msg
             msg = await bot.send_video(chat_id, media, caption=caption, supports_streaming=True,
                                        width=width, height=height, duration=duration or None,
-                                       request_timeout=3600, disable_notification=silent)
+                                       request_timeout=3600, disable_notification=silent, reply_markup=reply_markup)
             return (msg.video or msg.document).file_id, msg
         except TelegramRetryAfter as e:
             if attempt >= 2:
@@ -636,7 +636,8 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
             for i, (fid, start, dur) in enumerate(items, 1):
                 caption = make(i, n, start, dur) if n > 1 else make()
                 await _send_media(bot, chat_id, fid, is_audio=cached.is_audio, silent=i > 1, caption=caption,
-                                  fallback_caption=short + (f"\nЧасть {i} из {n}" if n > 1 else ""))
+                                  fallback_caption=short + (f"\nЧасть {i} из {n}" if n > 1 else ""),
+                                  reply_markup=kb.after_video(video_id) if i == n else None)
         except TelegramBadRequest:
             log.warning("cached file_id for %s is invalid, downloading again", video_id)
         else:
@@ -678,7 +679,8 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
             async with UploadProgress(ctx, chat_id, status_message_id, f.size, estimate=local) as up:
                 media = f"file://{path}" if local else up.file(path)
                 stored = await _send_media(bot, chat_id, media, is_audio=f.is_audio, caption=make(), title=f.title,
-                                           duration=f.duration, width=f.width, height=f.height, fallback_caption=short)
+                                           duration=f.duration, width=f.width, height=f.height, fallback_caption=short,
+                                           reply_markup=kb.after_video(video_id))
         else:
             # Telegram принимает от бота файл до 50 МБ — большое видео режем на части без потери качества
             await _status(bot, chat_id, status_message_id,
@@ -693,7 +695,8 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
                     fid = await _send_media(
                         bot, chat_id, up.file(named), is_audio=f.is_audio, caption=make(i, n, start, part.duration),
                         title=f"{f.title} — часть {i} из {n}", duration=part.duration, width=f.width, height=f.height,
-                        silent=i > 1, fallback_caption=f"{short}\nЧасть {i} из {n}")
+                        silent=i > 1, fallback_caption=f"{short}\nЧасть {i} из {n}",
+                        reply_markup=kb.after_video(video_id) if i == n else None)
                     up.part_done(part.size)
                     sent.append([fid, start, part.duration])  # начало части — чтобы из кэша подписать её так же
                     start += part.duration

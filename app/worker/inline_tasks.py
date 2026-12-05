@@ -42,7 +42,7 @@ async def inline_summary(ctx, *, job_id: int, user_id: int, video_id: str, inlin
     wait = kb.inline_wait(url)
     used: dict = {}
     try:
-        await inline_msgs.edit_text(bot, iid, "⏳ Получаю расшифровку видео…", wait)
+        await inline_msgs.edit_text(bot, iid, "⏳ Получаю текст видео…", wait)
         meta, transcript = await tasks._get_transcript(ctx, video_id)
         await inline_msgs.edit_text(bot, iid, inline_msgs.waiting("s", meta.title), wait)
         summary = await tasks._ensure_summary(ctx, user_id, video_id, meta, transcript, used)
