@@ -7,6 +7,8 @@ from .claude_cli import ClaudeCliProvider
 # Чем выше ранг, тем сильнее модель, которой сделан конспект. Конспект в кэше отдаётся всем,
 # но если его делала модель слабее, чем положена тарифу, — он пересоздаётся.
 RANK_FREE, RANK_PREMIUM, RANK_OWNER = 1, 2, 3
+# Модели для сравнения у владельца («🧪 Конспект ×3»): (id, название)
+COMPARE_MODELS = (("claude-opus-5-5", "Opus 5.5"), ("claude-sonnet-5-5", "Sonnet 5.5"), ("claude-haiku-5-5", "Haiku 5.5"))
 
 
 def build_provider(name: str, s: Settings, model: str | None = None) -> LLMProvider:
@@ -15,7 +17,7 @@ def build_provider(name: str, s: Settings, model: str | None = None) -> LLMProvi
             raise LLMError("конспекты для этого пользователя пока не настроены (нет ключа API).")
         return AnthropicProvider(s.anthropic_api_key, model or s.anthropic_model, s.anthropic_effort)
     if name == "claude_cli":
-        return ClaudeCliProvider(s.claude_cli_model, s.claude_cli_timeout)
+        return ClaudeCliProvider(model or s.claude_cli_model, s.claude_cli_timeout)
     raise ValueError(f"Неизвестный LLM-провайдер: {name}")
 
 
@@ -46,6 +48,12 @@ class LLMRouter:
         if plan_key == "premium" and self.model_for("premium") != self.model_for("free"):
             return RANK_PREMIUM
         return RANK_FREE
+
+    def for_compare(self, model: str) -> LLMProvider:
+        """Конкретная модель для сравнения у владельца — через его провайдера (обычно подписка Claude Code,
+        где доступны Opus, Sonnet и Haiku), иначе через официальный API."""
+        name = self._s.llm_provider_owner
+        return self._get(name if name in ("claude_cli", "anthropic") else "anthropic", model)
 
     def for_plan(self, plan_key: str) -> LLMProvider:
         if plan_key == "owner":

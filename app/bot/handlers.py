@@ -228,6 +228,19 @@ async def _enqueue_transcript(o: Origin, settings: Settings, sessionmaker, arq: 
         raise
 
 
+@router.callback_query(F.data.startswith("s3:"))
+async def compare_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRedis):
+    """«🧪 Конспект ×3» (только владельцу): один и тот же конспект от Opus, Sonnet и Haiku — чтобы сравнить качество."""
+    if c.from_user.id not in settings.owner_ids:
+        await c.answer()
+        return
+    vid = c.data.split(":", 1)[1]
+    await c.answer("Делаю три конспекта…")
+    status = await c.message.answer("🧪 Сравнение моделей: получаю текст видео…")
+    await arq.enqueue_job("compare_summaries", user_id=c.from_user.id, chat_id=c.message.chat.id, video_id=vid,
+                          status_message_id=status.message_id)
+
+
 @router.callback_query(F.data.startswith("tr:"))
 async def transcript_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRedis):
     await _enqueue_transcript(Origin.from_cb(c), settings, sessionmaker, arq, c.data.split(":", 1)[1])
@@ -558,7 +571,8 @@ async def _open_summary(bot, chat_id: int, user, settings: Settings, sessionmake
     share = referrals.summary_share_url(username, video_id, user.id, v.title)
     await send_article(bot, chat_id, render.summary_blocks(meta, d, note, await pick_thumbnail(video_id), tag),
                        render.summary_html(meta, d, tag),
-                       reply_markup=kb.summary_actions(video_id, dl, extras, share=share))
+                       reply_markup=kb.summary_actions(video_id, dl, extras, share=share,
+                                                       compare=user.id in settings.owner_ids))
 
 
 async def _video_card(sessionmaker, settings: Settings, user_id: int, vid: str, meta: VideoMeta | None = None,
@@ -679,7 +693,8 @@ async def read_toggle_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq
     username, _ = await referrals.bot_identity(c.bot)
     share = referrals.summary_share_url(username, vid, c.from_user.id, v.title)
     try:
-        await c.message.edit_reply_markup(reply_markup=kb.summary_actions(vid, dl, extras, share=share))
+        await c.message.edit_reply_markup(reply_markup=kb.summary_actions(
+            vid, dl, extras, share=share, compare=c.from_user.id in settings.owner_ids))
     except Exception:  # noqa: BLE001
         pass
 

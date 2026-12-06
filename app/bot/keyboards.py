@@ -146,8 +146,11 @@ def channel_button(video_id: str) -> B:
     return B(text="📺 Ещё видео канала", callback_data=f"chx:{video_id}")
 
 
+COMPARE_TEXT = "🧪 Конспект ×3 — сравнить модели"
+
+
 def video_card(video_id: str, dl, extras=(), has_summary: bool = False,
-               from_library: bool = False) -> InlineKeyboardMarkup:
+               from_library: bool = False, compare: bool = False) -> InlineKeyboardMarkup:
     """Что сделать с видео: конспект, текст видео или скачать. Показывается на каждую присланную ссылку
     и в карточке видео из библиотеки."""
     main, more = _dl_buttons(video_id, dl, extras)
@@ -158,6 +161,8 @@ def video_card(video_id: str, dl, extras=(), has_summary: bool = False,
         *more,
         [B(text="🎚 Другое качество", callback_data=f"pick:{video_id}"), channel_button(video_id)],
     ]
+    if compare:  # только владельцу: один и тот же конспект от Opus, Sonnet и Haiku
+        rows.insert(1, [B(text=COMPARE_TEXT, callback_data=f"s3:{video_id}")])
     if from_library:
         rows.append([B(text="📚 К библиотеке", callback_data="lib:a:0")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -178,7 +183,8 @@ def after_video(video_id: str) -> InlineKeyboardMarkup:
                                                   channel_button(video_id)]])
 
 
-def summary_actions(video_id: str, dl, extras=(), share: str | None = None) -> InlineKeyboardMarkup:
+def summary_actions(video_id: str, dl, extras=(), share: str | None = None,
+                    compare: bool = False) -> InlineKeyboardMarkup:
     """Под конспектом. share — ссылка t.me/share с личной ссылкой на конспект (кнопка «Поделиться»)."""
     main, more = _dl_buttons(video_id, dl, extras)
     last = [B(text="📚 Библиотека", callback_data="lib:a:0")]
@@ -193,6 +199,7 @@ def summary_actions(video_id: str, dl, extras=(), share: str | None = None) -> I
          B(text="📄 Текст видео", callback_data=f"tr:{video_id}")],
         [channel_button(video_id), B(text="➕ Следить за каналом", callback_data=f"fv:{video_id}")],
         last,
+        *([[B(text=COMPARE_TEXT, callback_data=f"s3:{video_id}")]] if compare else []),
     ])
 
 

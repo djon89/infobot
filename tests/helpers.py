@@ -16,6 +16,9 @@ class FakeRouter:
     def for_plan(self, plan_key: str):
         return self.by_plan.get(plan_key, self.llm)
 
+    def for_compare(self, model: str):
+        return self.by_plan.get(model, self.llm)
+
     def rank_for(self, plan_key: str) -> int:
         return self.ranks.get(plan_key, 3 if plan_key == "owner" else 1)
 

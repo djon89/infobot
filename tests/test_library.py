@@ -115,7 +115,8 @@ async def test_card_from_library_and_old_buttons(env):
     text, kw = c.bot.send_message.await_args.args[1], c.bot.send_message.await_args.kwargs
     assert "Видео 3" in text and "#v004" in text and "Уже есть: 📝 конспект" in text
     cbs = buttons(kw["reply_markup"])
-    assert cbs[:4] == ["s:v0000000003", "tr:v0000000003", "dl:v0000000003:d:d", "pick:v0000000003"]
+    assert cbs[:5] == ["s:v0000000003", "tr:v0000000003", "s3:v0000000003",            # владельцу — «Конспект ×3»
+                       "dl:v0000000003:d:d", "pick:v0000000003"]
     assert kw["reply_markup"].inline_keyboard[0][0].text == "📝 Открыть конспект" and "lib:a:0" in cbs
 
     c = cb("s:v0000000003")                                            # конспект уже есть — открывается сразу

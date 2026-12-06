@@ -95,4 +95,5 @@ async def card_markup(s, settings: Settings, user_id: int, video_id: str, sizes:
     v = await s.get(Video, video_id)
     has_summary = "summary" in marks and bool(v and load_summary(v.summary))
     dl, extras = await options(s, settings, user_id, video_id, sizes)
-    return kb.video_card(video_id, dl, extras, has_summary, from_library), dl
+    return kb.video_card(video_id, dl, extras, has_summary, from_library,
+                         compare=user_id in settings.owner_ids), dl

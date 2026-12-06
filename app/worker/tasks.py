@@ -18,7 +18,7 @@ from app.db.models import DownloadLog, Job, SectionDeepDive, UserProfile, Video,
 from app.services.downloader import QUALITY_LABELS, DownloadError, human_size
 from app.services.llm.base import LLMError
 from app.services.splitter import split_media
-from app.services.llm.factory import RANK_OWNER
+from app.services.llm.factory import COMPARE_MODELS, RANK_OWNER
 from app import byo_prompt, captions, downloads, library, limits, llm_usage, plans, referrals, render, runtime, texts
 from app.services.summarizer import deep_dive as llm_deep_dive
 from app.services.summarizer import load_summary, summarize
@@ -52,7 +52,7 @@ async def _download_kb(ctx, user_id: int, video_id: str, summary: bool = False):
             video = await db.get(Video, video_id)
         username, _ = await referrals.bot_identity(ctx["bot"])
         share = referrals.summary_share_url(username, video_id, user_id, video.title if video else "")
-        return kb.summary_actions(video_id, dl, extras, share=share)
+        return kb.summary_actions(video_id, dl, extras, share=share, compare=user_id in ctx["settings"].owner_ids)
     return kb.video_actions(video_id, dl, extras)
 
 
@@ -270,6 +270,86 @@ async def _ensure_summary(ctx, user_id: int, video_id: str, meta: VideoMeta, tra
                 await db.execute(delete(SectionDeepDive).where(SectionDeepDive.video_id == video_id))
                 await db.commit()
     return summary
+
+
+def _spent(bucket: list[dict]) -> tuple[int, int, float]:
+    """(вход, выход, цена по API $) по записям llm_usage одного запроса."""
+    return (sum(u["input_tokens"] + u["cache_read"] + u["cache_write"] for u in bucket),
+            sum(u["output_tokens"] for u in bucket), sum(u["cost_usd"] for u in bucket))
+
+
+def _compare_line(title: str, r: dict) -> str:
+    if r.get("error"):
+        return f"❌ <b>{title}</b> — {html.escape(r['error'])[:200]}"
+    d = r["summary"]
+    def k(n: int) -> str:
+        return f"{n / 1000:.1f}".replace(".", ",")
+    tokens = f"{k(r['in'])} тыс. → {k(r['out'])} тыс. токенов" if r["in"] else "токены не сообщены"
+    cost = f" · по API ${r['cost']:.3f}" if r["cost"] else ""
+    size = f"{len(json.dumps(d, ensure_ascii=False)):,}".replace(",", " ")
+    return (f"✅ <b>{title}</b> — {r['sec']:.0f} с · {tokens}{cost} · идей {len(d.get('ideas') or [])}, "
+            f"разделов {len(d.get('sections') or [])}, {size} знаков")
+
+
+async def compare_summaries(ctx, *, user_id: int, chat_id: int, video_id: str, status_message_id: int):
+    """«🧪 Конспект ×3» у владельца: один и тот же конспект от Opus, Sonnet и Haiku, каждый отдельным сообщением
+    с временем, токенами и ценой по API, и в конце — сводка для сравнения. Общий кэш конспектов не трогаем."""
+    from aiogram.types import InputRichBlockParagraph, RichTextBold, RichTextItalic
+    bot, sm = ctx["bot"], ctx["sessionmaker"]
+    try:
+        meta, transcript = await _get_transcript(ctx, video_id)
+    except TranscriptError as e:
+        await _status(bot, chat_id, status_message_id, f"❌ {e}")
+        return
+    except Exception:  # noqa: BLE001
+        log.exception("compare: transcript %s failed", video_id)
+        await _status(bot, chat_id, status_message_id, "❌ Не получилось получить текст видео.")
+        return
+    results: dict[str, dict] = {}
+    head = f"🧪 <b>Сравнение моделей</b> · «{html.escape(meta.title)}»"
+
+    async def progress():
+        lines = [head, ""]
+        for model, title in COMPARE_MODELS:
+            r = results.get(model)
+            lines.append(f"⏳ {title} — пишет…" if r is None else _compare_line(title, r))
+        await _status(bot, chat_id, status_message_id, "\n".join(lines))
+
+    async def one(model: str, title: str):
+        started = time.monotonic()
+        with llm_usage.collect() as spent:
+            try:
+                d = await summarize(ctx["llm"].for_compare(model), meta, transcript)
+                r = {"summary": d}
+            except LLMError as e:
+                r = {"error": str(e)}
+            except Exception as e:  # noqa: BLE001
+                log.exception("compare %s on %s failed", model, video_id)
+                r = {"error": type(e).__name__}
+            finally:
+                await llm_usage.save_now(sm, spent, "compare", user_id, video_id)
+        r["sec"] = time.monotonic() - started
+        r["in"], r["out"], r["cost"] = _spent(spent)
+        results[model] = r
+        await progress()
+        if r.get("summary"):
+            label = _compare_line(title, r).replace("<b>", "").replace("</b>", "")
+            badge = InputRichBlockParagraph(type="paragraph", text=[
+                RichTextBold(type="bold", text=f"🧪 {title}"), " ",
+                RichTextItalic(type="italic", text=label.split(" — ", 1)[1])])
+            note = " (авто-субтитры)" if transcript.is_generated else ""
+            try:
+                await send_article(bot, chat_id, [badge, *render.summary_blocks(meta, r["summary"], note, None)],
+                                   f"🧪 <b>{title}</b>\n\n" + render.summary_html(meta, r["summary"]))
+            except Exception:  # noqa: BLE001
+                log.exception("compare: sending %s summary failed", model)
+
+    await progress()
+    await asyncio.gather(*(one(m, t) for m, t in COMPARE_MODELS))
+    await bot.send_message(chat_id, "\n".join([
+        head, "", *(_compare_line(t, results[m]) for m, t in COMPARE_MODELS), "",
+        "<i>Что сравнить: все ли главные мысли на месте, точны ли таймкоды, нет ли выдуманного, как читается текст. "
+        "Цена — сколько этот конспект стоил бы через API; у вас он идёт по подписке Claude.</i>"]))
 
 
 async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video_id: str,

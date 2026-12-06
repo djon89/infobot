@@ -116,6 +116,7 @@ async def admin_view(s, settings: Settings, owner_id: int, bot=None):
         "/as free | premium | me — посмотреть глазами тарифа",
         "/stats — статистика и источники",
         "/costs — расходы за 30 дней: токены, трафик, на одного человека",
+        "🧪 Конспект ×3 — кнопка в карточке видео и под конспектом: сравнить Opus, Sonnet и Haiku",
     ]
     if sim != "owner":
         lines.insert(2, f"🎭 Сейчас вы видите бота как тариф «{sim}». Вернуться: /as me")
