@@ -19,7 +19,7 @@ from app.services.downloader import QUALITY_LABELS, DownloadError, human_size
 from app.services.llm.base import LLMError
 from app.services.splitter import split_media
 from app.services.llm.factory import RANK_OWNER
-from app import byo_prompt, captions, downloads, library, limits, plans, referrals, render, runtime, texts
+from app import byo_prompt, captions, downloads, library, limits, llm_usage, plans, referrals, render, runtime, texts
 from app.services.summarizer import deep_dive as llm_deep_dive
 from app.services.summarizer import load_summary, summarize
 from app.services.transcript.base import TranscriptError
@@ -252,7 +252,11 @@ async def _ensure_summary(ctx, user_id: int, video_id: str, meta: VideoMeta, tra
             llm = ctx["llm"].for_plan(plan_key)
             if used is not None:
                 used["llm"] = llm.name
-            fresh = await summarize(llm, meta, transcript)
+            with llm_usage.collect() as spent:
+                try:
+                    fresh = await summarize(llm, meta, transcript)
+                finally:  # токены тратятся и на неудачный ответ — учитываем всё
+                    await llm_usage.save_now(sm, spent, "summary", user_id, video_id)
         except LLMError:
             if summary is None:
                 raise
@@ -759,7 +763,11 @@ async def deep_dive(ctx, *, job_id: int, user_id: int, chat_id: int, video_id: s
             try:
                 llm = ctx["llm"].for_plan(plan_key)
                 provider = llm.name
-                deep = {**await llm_deep_dive(llm, meta, summary, idx, transcript), "rank": need_rank}
+                with llm_usage.collect() as spent:
+                    try:
+                        deep = {**await llm_deep_dive(llm, meta, summary, idx, transcript), "rank": need_rank}
+                    finally:
+                        await llm_usage.save_now(sm, spent, "deep", user_id, video_id)
             except LLMError:
                 if not cached:
                     raise

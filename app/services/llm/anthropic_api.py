@@ -6,6 +6,8 @@ import anthropic
 
 log = logging.getLogger(__name__)
 
+from app import llm_usage
+
 from .base import LLMError
 
 # Серверный запасной вариант при отказе защитных фильтров есть не у всех моделей
@@ -75,6 +77,11 @@ class AnthropicProvider:
             raise LLMError(f"Ошибка модели: {e.status_code}") from e
         except anthropic.APIConnectionError as e:
             raise LLMError("Нет связи с моделью.") from e
+        u = getattr(msg, "usage", None)
+        if u is not None:
+            llm_usage.report(getattr(msg, "model", None) or self._model, getattr(u, "input_tokens", 0) or 0,
+                             getattr(u, "output_tokens", 0) or 0, getattr(u, "cache_read_input_tokens", 0) or 0,
+                             getattr(u, "cache_creation_input_tokens", 0) or 0, provider=self.name)
         if msg.stop_reason == "max_tokens":
             raise LLMError("Ответ модели не поместился в лимит.")
         if msg.stop_reason == "refusal":

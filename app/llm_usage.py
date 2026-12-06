@@ -1,0 +1,90 @@
+"""Учёт токенов нейросети: сколько ушло на каждый конспект и сколько это стоило бы по API.
+
+Провайдеры (Claude Code на подписке и официальный API) после каждого запроса сообщают сюда usage.
+Задача воркера собирает их через collect() и записывает в llm_usage с пометкой, на что ушло:
+summary — конспект, deep — подробный разбор части, blurbs — строки «что внутри» для сводки.
+
+Цена — по прейскуранту Claude API (за 1 млн токенов). Claude Code сам присылает свою оценку цены
+(total_cost_usd) — её сохраняем как есть; для официального API считаем по таблице ниже.
+"""
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+# $ за 1 млн токенов: (вход, выход, чтение кэша). Источник — прейскурант Claude API на ноябрь 2026.
+PRICES = {
+    "claude-opus-5-5": (4.0, 20.0, 0.20),
+    "claude-sonnet-5-5": (2.0, 10.0, 0.10),
+    "claude-haiku-5-5": (0.10, 0.50, 0.01),
+}
+ALIASES = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5"}
+TITLES = {"claude-opus-5-5": "Opus 5.5", "claude-sonnet-5-5": "Sonnet 5.5", "claude-haiku-5-5": "Haiku 5.5"}
+
+_bucket: ContextVar[list | None] = ContextVar("llm_usage_bucket", default=None)
+
+
+def model_id(name: str | None) -> str:
+    """«opus», «anthropic:claude-opus-5-5», «claude-opus-5-5[1m]» → «claude-opus-5-5»."""
+    name = (name or "").split(":")[-1].split("[")[0].strip()
+    if name in ALIASES:
+        return ALIASES[name]
+    for known in PRICES:
+        if name.startswith(known):
+            return known
+    for alias, known in ALIASES.items():
+        if alias in name:
+            return known
+    return name or "claude-opus-5-5"
+
+
+def price(model: str, input_tokens: int, output_tokens: int, cache_read: int = 0, cache_write: int = 0) -> float:
+    """Стоимость по API в долларах. Запись в кэш стоит в 1,25 раза дороже обычного входа."""
+    inp, out, read = PRICES.get(model_id(model), PRICES["claude-opus-5-5"])
+    return (input_tokens * inp + cache_write * inp * 1.25 + cache_read * read + output_tokens * out) / 1_000_000
+
+
+@contextmanager
+def collect():
+    """Собрать usage всех запросов к модели внутри блока (в пределах одной задачи)."""
+    bucket: list[dict] = []
+    token = _bucket.set(bucket)
+    try:
+        yield bucket
+    finally:
+        _bucket.reset(token)
+
+
+def report(model: str, input_tokens: int = 0, output_tokens: int = 0, cache_read: int = 0, cache_write: int = 0,
+           cost_usd: float | None = None, provider: str = "") -> None:
+    """Вызывают провайдеры после каждого запроса. Вне collect() ничего не делает."""
+    bucket = _bucket.get()
+    if bucket is None:
+        return
+    mid = model_id(model)
+    bucket.append({
+        "model": mid, "provider": provider[:32], "input_tokens": int(input_tokens or 0),
+        "output_tokens": int(output_tokens or 0), "cache_read": int(cache_read or 0),
+        "cache_write": int(cache_write or 0),
+        "cost_usd": float(cost_usd) if cost_usd is not None else price(mid, input_tokens, output_tokens,
+                                                                         cache_read, cache_write)})
+
+
+async def save(s, bucket: list[dict], kind: str, user_id: int | None = None, video_id: str | None = None) -> None:
+    from app.db.models import LlmUsage
+    for u in bucket:
+        s.add(LlmUsage(kind=kind, user_id=user_id, video_id=video_id, **u))
+    if bucket:
+        await s.flush()
+
+
+async def save_now(sessionmaker, bucket: list[dict], kind: str, user_id: int | None = None,
+                   video_id: str | None = None) -> None:
+    """Записать отдельной транзакцией; учёт не должен ломать выдачу результата."""
+    if not bucket:
+        return
+    try:
+        async with sessionmaker() as s:
+            await save(s, bucket, kind, user_id, video_id)
+            await s.commit()
+    except Exception:  # noqa: BLE001
+        import logging
+        logging.getLogger(__name__).exception("llm usage save failed")

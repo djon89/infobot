@@ -7,6 +7,8 @@
 import asyncio
 import json
 
+from app import llm_usage
+
 from .base import LLMError
 
 
@@ -66,4 +68,13 @@ class ClaudeCliProvider:
             raise LLMError("Не удалось разобрать ответ Claude Code.") from e
         if data.get("is_error"):
             raise LLMError(f"Claude Code: {data.get('result') or data.get('subtype')}")
+        self._report(data)
         return data
+
+    def _report(self, data: dict) -> None:
+        """Claude Code сам сообщает токены и цену по API (total_cost_usd) — записываем для /costs."""
+        u = data.get("usage") or {}
+        models = list((data.get("modelUsage") or {}).keys())
+        llm_usage.report(models[0] if models else self._model, u.get("input_tokens", 0), u.get("output_tokens", 0),
+                         u.get("cache_read_input_tokens", 0), u.get("cache_creation_input_tokens", 0),
+                         data.get("total_cost_usd"), provider=self.name)

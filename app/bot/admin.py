@@ -17,7 +17,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton as B, InlineKeyboa
 from arq.connections import ArqRedis
 from sqlalchemy import func, select
 
-from app import billing, plans, runtime, texts
+from app import billing, costs, plans, runtime, texts
 from app.changelog import VERSION
 from app.config import Settings
 from app.db import repo
@@ -115,6 +115,7 @@ async def admin_view(s, settings: Settings, owner_id: int, bot=None):
         "/demo ссылка — видео-пример · /testapi — проверить модели",
         "/as free | premium | me — посмотреть глазами тарифа",
         "/stats — статистика и источники",
+        "/costs — расходы за 30 дней: токены, трафик, на одного человека",
     ]
     if sim != "owner":
         lines.insert(2, f"🎭 Сейчас вы видите бота как тариф «{sim}». Вернуться: /as me")
@@ -164,6 +165,16 @@ async def admin_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqR
         await c.message.edit_text(text, reply_markup=kb)
     except TelegramAPIError:
         pass
+
+
+@router.message(Command("costs"))
+async def costs_cmd(m: Message, settings: Settings, sessionmaker):
+    """Сколько бот потратил за 30 дней: токены (и цена по API), трафик сервера и прокси, запас сервера."""
+    if not _is_owner(settings, m.from_user.id):
+        return
+    async with sessionmaker() as s:
+        text = await costs.build_costs(s, settings.owner_ids)
+    await m.answer(text, disable_web_page_preview=True)
 
 
 @router.message(Command("set"))

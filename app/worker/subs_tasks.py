@@ -8,6 +8,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from sqlalchemy import delete, select
 
 from app import digest as dg
+from app import llm_usage
 from app import plans, runtime, texts
 from app import posts as pst
 from app.db import subs_repo as sr
@@ -51,7 +52,11 @@ async def fill_blurbs(ctx, user_id: int, items) -> dict[str, str]:
         try:
             async with sm() as db:
                 plan_key = await plans.llm_key_for(db, ctx["settings"], user_id)
-            new = await make_blurbs(ctx["llm"].for_plan(plan_key), missing)
+            with llm_usage.collect() as spent:
+                try:
+                    new = await make_blurbs(ctx["llm"].for_plan(plan_key), missing)
+                finally:
+                    await llm_usage.save_now(sm, spent, "blurbs", user_id)
             async with sm() as db:
                 await sr.save_blurbs(db, new)
                 await db.commit()
