@@ -241,6 +241,18 @@ async def compare_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: Ar
                           status_message_id=status.message_id)
 
 
+@router.callback_query(F.data.startswith("cj:"))
+async def judge_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRedis):
+    """«⚖️ Сравнить их» (только владельцу): Opus сверяет три конспекта с текстом видео и оценивает по критериям."""
+    if c.from_user.id not in settings.owner_ids:
+        await c.answer()
+        return
+    await c.answer("Отдаю на оценку…")
+    status = await c.message.answer("⚖️ Opus читает текст видео и конспекты — обычно 1–3 минуты…")
+    await arq.enqueue_job("judge_summaries", run_id=int(c.data.split(":", 1)[1]), chat_id=c.message.chat.id,
+                          status_message_id=status.message_id)
+
+
 @router.callback_query(F.data.startswith("tr:"))
 async def transcript_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRedis):
     await _enqueue_transcript(Origin.from_cb(c), settings, sessionmaker, arq, c.data.split(":", 1)[1])

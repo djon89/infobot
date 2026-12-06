@@ -296,3 +296,16 @@ class LlmUsage(Base):
     cache_write: Mapped[int] = mapped_column(Integer, default=0)
     cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class CompareRun(Base):
+    """«🧪 Конспект ×3» у владельца: конспекты разных моделей одного видео и (после «⚖️ Сравнить их») оценка судьи.
+    results: {модель: {summary, sec, in, out, cost, error}}; judge: ответ судьи + mapping {буква: модель}."""
+    __tablename__ = "compare_runs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    video_id: Mapped[str] = mapped_column(String(16))
+    results: Mapped[dict] = mapped_column(JSON)
+    judge: Mapped[dict | None] = mapped_column(JSON)
+    judge_model: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

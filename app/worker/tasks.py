@@ -14,17 +14,19 @@ from sqlalchemy import delete, func, select
 
 from app.bot import keyboards as kb
 from app.db import repo
-from app.db.models import DownloadLog, Job, SectionDeepDive, UserProfile, Video, VideoExtra, VideoFile, utcnow
+from app.db.models import (CompareRun, DownloadLog, Job, SectionDeepDive, UserProfile, Video, VideoExtra, VideoFile,
+                            utcnow)
 from app.services.downloader import QUALITY_LABELS, DownloadError, human_size
 from app.services.llm.base import LLMError
 from app.services.splitter import split_media
 from app.services.llm.factory import COMPARE_MODELS, RANK_OWNER
 from app import byo_prompt, captions, downloads, library, limits, llm_usage, plans, referrals, render, runtime, texts
 from app.services.summarizer import deep_dive as llm_deep_dive
+from app.services import judge
 from app.services.summarizer import load_summary, summarize
 from app.services.transcript.base import TranscriptError
 from app.services.youtube import VideoMeta, fetch_meta, pick_thumbnail
-from app.telegram_format import nice_name, safe_filename
+from app.telegram_format import nice_name, safe_filename, split_message
 from app.telegram_send import send_article
 
 log = logging.getLogger(__name__)
@@ -346,10 +348,114 @@ async def compare_summaries(ctx, *, user_id: int, chat_id: int, video_id: str, s
 
     await progress()
     await asyncio.gather(*(one(m, t) for m, t in COMPARE_MODELS))
+    markup = None
+    if sum(1 for r in results.values() if r.get("summary")) >= 2:  # есть что сравнивать — сохраняем для судьи
+        async with sm() as db:
+            run = CompareRun(user_id=user_id, video_id=video_id, results=results)
+            db.add(run)
+            await db.commit()
+        markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+            text=f"⚖️ Сравнить их — оценит {JUDGE_TITLE}", callback_data=f"cj:{run.id}")]])
     await bot.send_message(chat_id, "\n".join([
         head, "", *(_compare_line(t, results[m]) for m, t in COMPARE_MODELS), "",
         "<i>Что сравнить: все ли главные мысли на месте, точны ли таймкоды, нет ли выдуманного, как читается текст. "
-        "Цена — сколько этот конспект стоил бы через API; у вас он идёт по подписке Claude.</i>"]))
+        "Цена — сколько этот конспект стоил бы через API; у вас он идёт по подписке Claude.</i>"]), reply_markup=markup)
+
+
+JUDGE_MODEL, JUDGE_TITLE = COMPARE_MODELS[0]   # судья — самая сильная из моделей сравнения (Opus)
+MEDALS = ("🥇", "🥈", "🥉")
+
+
+def _fmt_score(x: float) -> str:
+    return f"{x:.1f}".replace(".", ",")
+
+
+def _judge_text(meta, ranked: list[dict], verdict: str, history: dict[str, list[float]]) -> str:
+    titles = dict(COMPARE_MODELS)
+    lines = [f"⚖️ <b>Оценка конспектов</b> · «{html.escape(meta.title)}»",
+             f"<i>Оценивал {JUDGE_TITLE}. Модели были скрыты под буквами в случайном порядке — он не знал, "
+             "где чей текст.</i>", ""]
+    for i, r in enumerate(ranked):
+        medal = MEDALS[i] if i < len(MEDALS) else "•"
+        lines.append(f"{medal} <b>{titles.get(r['model'], r['model'])}</b> — {_fmt_score(r['score'])} из 10 · "
+                     + ("✅ хватит читателю" if r.get("enough") else "⚠️ читателю не хватит"))
+        lines.append(" · ".join(f"{name} {max(1, min(10, int(r.get(k) or 0)))}"
+                                for k, (name, _) in judge.CRITERIA.items()))
+        for s_ in (r.get("strengths") or [])[:2]:
+            lines.append(f"👍 {html.escape(s_)}")
+        fabs = r.get("fabrications") or []
+        if fabs:
+            for f in fabs[:3]:
+                at = f" ({render.ts(f['t'])})" if isinstance(f.get("t"), int) else ""
+                lines.append(f"❗ Выдумка{at}: {html.escape(f.get('claim', ''))} — {html.escape(f.get('why', ''))}")
+            if len(fabs) > 3:
+                lines.append(f"❗ …и ещё {len(fabs) - 3}")
+        else:
+            lines.append("✔️ Выдумок не найдено")
+        for o in (r.get("omissions") or [])[:3]:
+            lines.append(f"➖ Упустил: {html.escape(o)}")
+        lines.append("")
+    if verdict:
+        lines += [f"<b>Итог:</b> {html.escape(verdict)}", ""]
+    if history:
+        avg = sorted(((sum(v) / len(v), m, len(v)) for m, v in history.items()), reverse=True)
+        n = max(c for _, _, c in avg)
+        lines.append(f"📊 За все сравнения ({n} видео): " + " · ".join(
+            f"{titles.get(m, m)} {_fmt_score(a)}" for a, m, _ in avg))
+    lines.append("<i>Баллы: точность 30%, полнота 25%, польза 20%, язык 15%, таймкоды 10%.</i>")
+    return "\n".join(lines)
+
+
+async def judge_summaries(ctx, *, run_id: int, chat_id: int, status_message_id: int):
+    """«⚖️ Сравнить их»: сильная модель сверяет конспекты с текстом видео и оценивает по критериям."""
+    bot, sm = ctx["bot"], ctx["sessionmaker"]
+    async with sm() as db:
+        run = await db.get(CompareRun, run_id)
+        video = await db.get(Video, run.video_id) if run else None
+    transcript = repo.video_transcript(video)
+    if not run or transcript is None:
+        await _status(bot, chat_id, status_message_id, "❌ Сравнение устарело — нажмите «🧪 Конспект ×3» ещё раз.")
+        return
+    meta = VideoMeta(video.id, video.title, video.author)
+    done = {m: r["summary"] for m, r in run.results.items() if r.get("summary")}
+    mapping = judge.blind(list(done))
+    used: dict = {}
+    try:
+        with llm_usage.collect() as spent:
+            try:
+                llm = ctx["llm"].for_compare(JUDGE_MODEL)
+                used["llm"] = llm.name
+                result = await llm.complete_json(
+                    judge.SYSTEM, judge.build_prompt(meta, transcript, {k: done[m] for k, m in mapping.items()}),
+                    judge.SCHEMA)
+            finally:
+                await llm_usage.save_now(sm, spent, "judge", run.user_id, run.video_id)
+    except LLMError as e:
+        await _status(bot, chat_id, status_message_id, f"❌ Оценка не получилась: {html.escape(str(e))}")
+        return
+    except Exception:  # noqa: BLE001
+        log.exception("judge %s failed", run_id)
+        await _status(bot, chat_id, status_message_id, "❌ Оценка не получилась. Попробуйте ещё раз.")
+        return
+    ranked = judge.reveal(result, mapping)
+    if not ranked:
+        await _status(bot, chat_id, status_message_id, "❌ Оценщик ответил не по форме. Попробуйте ещё раз.")
+        return
+    async with sm() as db:
+        row = await db.get(CompareRun, run_id)
+        row.judge, row.judge_model = {**result, "mapping": mapping}, JUDGE_MODEL
+        await db.commit()
+        history: dict[str, list[float]] = {}
+        for r in (await db.execute(select(CompareRun).where(CompareRun.user_id == run.user_id,
+                                                            CompareRun.judge.is_not(None)))).scalars():
+            for item in judge.reveal(r.judge, r.judge.get("mapping") or {}):
+                history.setdefault(item["model"], []).append(item["score"])
+    try:
+        await bot.delete_message(chat_id, status_message_id)
+    except TelegramBadRequest:
+        pass
+    for part in split_message(_judge_text(meta, ranked, result.get("verdict", ""), history)):
+        await bot.send_message(chat_id, part, disable_web_page_preview=True)
 
 
 async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video_id: str,
