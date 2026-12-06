@@ -18,10 +18,11 @@ from arq.connections import ArqRedis
 from sqlalchemy import func, select
 
 from app import billing, costs, plans, runtime, texts
+from app.bot import elsewhere
 from app.changelog import VERSION
 from app.config import Settings
 from app.db import repo
-from app.db.models import Subscription, User, Video, utcnow
+from app.db.models import BotMeta, Subscription, User, Video, utcnow
 from app.services.summarizer import load_summary
 
 log = logging.getLogger(__name__)
@@ -55,7 +56,7 @@ async def _resolve_user(s, token: str) -> User | None:
     return (await s.execute(select(User).where(func.lower(User.username) == name))).scalar_one_or_none()
 
 
-async def _elsewhere_line(bot) -> str | None:
+async def _elsewhere_line(bot, guest_status: str | None = None) -> str | None:
     """Видно ли бота в чужих чатах: inline «@бот ссылка» и гостевой вызов через @ (бот включает это сам при запуске)."""
     try:
         info = await bot.get_me()
@@ -64,9 +65,14 @@ async def _elsewhere_line(bot) -> str | None:
         return None
     if inline_ok and guest_ok:
         return "✅ Бот в чужих чатах: «@бот ссылка» и вызов через @ ответом на сообщение со ссылкой"
-    missing = " и ".join(x for x, ok in (("inline «@бот ссылка»", inline_ok), ("вызов через @", guest_ok)) if not ok)
-    return (f"⚠️ Бот в чужих чатах: не включено {missing}. Бот включает это сам при запуске — перезапустите его; "
-            "если не помогло, в @BotFather: /setinline и /setinlinefeedback")
+    lines = []
+    lines.append("✅ «@бот ссылка» в любом чате работает" if inline_ok else
+                 "⚠️ «@бот ссылка» в чатах не включено — перезапустите бота; если не поможет, в @BotFather: "
+                 "/setinline и /setinlinefeedback")
+    if not guest_ok:
+        lines.append(f"⚠️ Вызов через @ там, где бота нет (гостевой режим), недоступен: "
+                     f"{elsewhere.guest_reason(guest_status)}")
+    return "\n".join(lines)
 
 
 async def admin_view(s, settings: Settings, owner_id: int, bot=None):
@@ -97,7 +103,8 @@ async def admin_view(s, settings: Settings, owner_id: int, bot=None):
             "Это не коды Telegram с my.telegram.org"),
         f"{_mark(proxy_ok, warn=True)} Прокси для текста видео" + ("" if proxy_ok else " — YouTube может блокировать сервер"),
         _big_files_line(settings),
-        *([line] if bot is not None and (line := await _elsewhere_line(bot)) else []),
+        *([line] if bot is not None and (line := await _elsewhere_line(
+            bot, (row.value if (row := await s.get(BotMeta, elsewhere.GUEST_STATUS_KEY)) else None))) else []),
         f"{_mark(demo_ok, warn=True)} Видео-пример для новичков" + ("" if demo_ok else " — задайте: /demo ссылка"),
         f"{_mark(bool(rt.support_contact), warn=True)} Контакт поддержки" + (f": {html.escape(rt.support_contact)}" if rt.support_contact else " — /set support_contact @ваш_ник"),
         "⭐ Оплата звёздами: настройка не нужна, но проверьте её тестовой покупкой — /as free, затем /premium", "",

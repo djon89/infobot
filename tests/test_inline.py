@@ -321,10 +321,33 @@ async def test_worker_inline_download_too_big(sm, tmp_path, monkeypatch):
     assert not (tmp_path / "v.mp4").exists()
 
 
-def test_settings_enable_modes():
-    from app.bot import main as bot_main
-    src = open(bot_main.__file__).read()
-    assert "supports_guest_queries=True" in src and "inline_feedback_share_denominator=1" in src
+async def test_inline_enabled_even_if_guest_mode_is_refused(sm, caplog):
+    """Telegram не даёт гостевой режим ботам без имени с Fragment — inline всё равно включаем, тревогу не шлём."""
+    import logging
+    from aiogram.methods import SetMySettings
+    from app.bot import elsewhere
+    bot = AsyncMock()
+
+    async def settings_call(**kw):
+        if kw.get("supports_guest_queries"):
+            raise TelegramBadRequest(method=SetMySettings(**kw),
+                                     message="Bad Request: BOT_GUESTCHAT_FRAGMENT_USERNAME_REQUIRED")
+        return True
+    bot.set_my_settings.side_effect = settings_call
+    with caplog.at_level(logging.WARNING):
+        inline_ok, guest = await elsewhere.enable(bot, sm)
+    calls = [c.kwargs for c in bot.set_my_settings.await_args_list]
+    assert calls[0]["supports_inline_queries"] is True and calls[0]["inline_feedback_share_denominator"] == 1
+    assert "supports_guest_queries" not in calls[0]                          # отдельными запросами
+    assert inline_ok and "FRAGMENT_USERNAME_REQUIRED" in guest
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]      # без «🚨 Ошибка» владельцу
+
+    from types import SimpleNamespace as NS
+    from app.bot import admin
+    bot.get_me.return_value = NS(supports_inline_queries=True, supports_guest_queries=False)
+    async with sm() as s:
+        text, _ = await admin.admin_view(s, ST, 1, bot)
+    assert "✅ «@бот ссылка» в любом чате работает" in text and "купленным на Fragment" in text
 
 
 async def test_dispatcher_routes_guest_and_inline_updates(sm):
@@ -374,7 +397,12 @@ async def test_admin_shows_whether_bot_works_in_other_chats(sm):
     bot.get_me.return_value = NS(supports_inline_queries=True, supports_guest_queries=False)
     async with sm() as s:
         text, _ = await admin.admin_view(s, ST, 1, bot)
-    assert "не включено вызов через @" in text and "/setinline" in text
+    assert "✅ «@бот ссылка» в любом чате работает" in text
+    assert "Вызов через @ там, где бота нет (гостевой режим), недоступен" in text
+    bot.get_me.return_value = NS(supports_inline_queries=False, supports_guest_queries=False)
+    async with sm() as s:
+        text, _ = await admin.admin_view(s, ST, 1, bot)
+    assert "«@бот ссылка» в чатах не включено" in text and "/setinline" in text
     bot.get_me.return_value = NS(supports_inline_queries=True, supports_guest_queries=True)
     async with sm() as s:
         text, _ = await admin.admin_view(s, ST, 1, bot)
