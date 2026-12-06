@@ -5,11 +5,12 @@
 """
 import json
 
+from app.services import video_types
 from app.services.llm.base import LLMError, LLMProvider
 from app.services.transcript.base import Transcript
 from app.services.youtube import VideoMeta
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 4  # поля типа видео (video_type, type_note, participants) необязательны для старых конспектов
 
 # секунда видео или null (anyOf — самая переносимая запись «число или пусто» для строгих JSON-схем)
 _SEC = {"anyOf": [{"type": "integer"}, {"type": "null"}]}
@@ -27,6 +28,12 @@ _POINT = {
 SUMMARY_SCHEMA = {
     "type": "object",
     "properties": {
+        # тип видео — первым: модель пишет поля по порядку, и правила типа должны действовать на весь конспект
+        "video_type": {"type": "string", "enum": list(video_types.TYPES)},
+        "type_note": {"type": "string"},
+        "participants": {"type": "array", "items": {
+            "type": "object", "properties": {"name": {"type": "string"}, "role": {"type": "string"}},
+            "required": ["name", "role"], "additionalProperties": False}},
         "headline": {"type": "string"},
         "tldr": {"type": "string"},
         "short": {
@@ -92,8 +99,8 @@ SUMMARY_SCHEMA = {
         "conclusion": {"type": "string"},
         "watch_advice": {"type": "string"},
     },
-    "required": ["headline", "tldr", "short", "ideas", "table", "quotes", "takeaways", "critique",
-                 "sections", "conclusion", "watch_advice"],
+    "required": ["video_type", "type_note", "participants", "headline", "tldr", "short", "ideas", "table", "quotes",
+                 "takeaways", "critique", "sections", "conclusion", "watch_advice"],
     "additionalProperties": False,
 }
 
@@ -109,6 +116,8 @@ SYSTEM = """Ты — редактор, который превращает ра�
 при первом упоминании пояснение в скобках. Расшифровка может быть автоматической: исправляй \
 очевидные ошибки по смыслу, ничего не выдумывай. Конкретика из видео (цифры, имена, примеры, шаги) \
 лучше общих слов. Без воды и фраз вроде «в этом видео автор рассказывает». Без Markdown внутри полей.
+
+""" + video_types.prompt_block() + """
 
 Поля ответа:
 • headline — главная мысль видео одной фразой до 80 символов (не копия названия; кликбейт — расшифруй).
@@ -187,7 +196,7 @@ def _clean(d: dict, duration: int) -> dict:
     if tbl and (not tbl.get("columns") or not tbl.get("rows")):
         d["table"] = None
     d["v"] = SCHEMA_VERSION
-    return d
+    return video_types.clean(d)
 
 
 async def summarize(llm: LLMProvider, meta: VideoMeta, t: Transcript) -> dict:
@@ -267,8 +276,12 @@ def deep_dive_prompt(meta: VideoMeta, summary: dict, idx: int, t: Transcript) ->
     seg = [s for s in t.segments if start - pad <= s.start <= end + pad]
     part = Transcript(t.video_id, t.language, t.is_generated, seg, t.source)
     outline = "\n".join(f"{i + 1}. {s['title']}" for i, s in enumerate(summary["sections"]))
+    kind = video_types.get(summary.get("video_type"))
+    label, people, _ = video_types.badge(summary)
+    kind_line = (f"Тип видео: {kind.label}" + (f" ({people})" if people else "") + f". Поэтому {kind.deep}.\n"
+                 if kind and kind.deep else (f"Участники: {people}\n" if people else ""))
     return (
-        f"Видео: {meta.title}\nГлавная мысль видео: {summary.get('headline', '')}\n"
+        f"Видео: {meta.title}\nГлавная мысль видео: {summary.get('headline', '')}\n{kind_line}"
         f"План видео:\n{outline}\n\n"
         f"Разбери подробно часть {idx + 1} «{sec['title']}» ({start}–{end} с).\n\n"
         f"<transcript>\n{part.as_timestamped()}\n</transcript>"

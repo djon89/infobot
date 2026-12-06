@@ -25,6 +25,7 @@ from aiogram.types import (
     RichTextUrl,
 )
 
+from app.services import video_types
 from app.services.youtube import VideoMeta
 
 
@@ -102,6 +103,30 @@ def is_tag_block(b) -> bool:
     return isinstance(t, list) and any(isinstance(x, RichTextHashtag) for x in t)
 
 
+def type_blocks(d: dict, with_note: bool = True) -> list:
+    """«🎙 Интервью · Иван Жао — гость, основатель Notion» и фраза о том, на чём сосредоточен конспект."""
+    label, people, note = video_types.badge(d)
+    out = []
+    if label or people:
+        line = [RichTextBold(type="bold", text=label or "👥")]
+        if people:
+            line += [" · ", people]
+        out.append(_p(line))
+    if note and with_note:
+        out.append(_p(RichTextItalic(type="italic", text=note)))
+    return out
+
+
+def type_html(d: dict, with_note: bool = True) -> list[str]:
+    label, people, note = video_types.badge(d)
+    out = []
+    if label or people:
+        out.append(f"<b>{_e(label or '👥')}</b>" + (f" · {_e(people)}" if people else ""))
+    if note and with_note:
+        out.append(f"<i>{_e(note)}</i>")
+    return out
+
+
 def cover_block(url: str):
     return InputRichBlockPhoto(type="photo", photo=InputMediaPhoto(media=url))
 
@@ -110,6 +135,7 @@ def summary_blocks(meta: VideoMeta, d: dict, transcript_note: str = "", cover_ur
                    tag: str | None = None) -> list:
     vid = meta.video_id
     b = ([cover_block(cover_url)] if cover_url else []) + _header_blocks(meta, d) + ([tag_block(tag)] if tag else [])
+    b += type_blocks(d)
     b.append(InputRichBlockBlockQuotation(type="blockquote", blocks=[_p(d["tldr"])]))
 
     # Ключевые идеи: суть видна сразу, пояснение и доводы — под раскрывающимся пунктом
@@ -150,7 +176,7 @@ def summary_blocks(meta: VideoMeta, d: dict, transcript_note: str = "", cover_ur
 
 def short_blocks(meta: VideoMeta, d: dict, cover_url: str | None = None) -> list:
     sh = d["short"]
-    b = ([cover_block(cover_url)] if cover_url else []) + _header_blocks(meta, d, "⚡ ")
+    b = ([cover_block(cover_url)] if cover_url else []) + _header_blocks(meta, d, "⚡ ") + type_blocks(d, with_note=False)
     b.append(InputRichBlockBlockQuotation(type="blockquote", blocks=[_p(sh["lead"])]))
     b.append(_list([[RichTextBold(type="bold", text=pt["title"]), " — ", pt["text"]] for pt in sh["points"]]))
     b += [_h("🎯 Итог", 3), _p(sh["bottom_line"])]
@@ -199,7 +225,7 @@ def _tl(vid: str, sec: int | None) -> str:
 def summary_html(meta: VideoMeta, d: dict, tag: str | None = None) -> str:
     vid = meta.video_id
     out = [f"<b>📝 {_e(d['headline'])}</b>", f'<i><a href="{meta.url}">{_e(meta.title)}</a></i>'
-           + (f" · 🔖 {tag}" if tag else ""), "",
+           + (f" · 🔖 {tag}" if tag else ""), *type_html(d), "",
            f"<blockquote>{_e(d['tldr'])}</blockquote>", "", "<b>💡 Ключевые идеи</b>"]
     for i, idea in enumerate(d["ideas"], 1):
         out += ["", f"<b>{i}. {_e(idea_title(idea['title']))}</b> {_e(idea['essence'])}"]
@@ -223,8 +249,8 @@ def summary_html(meta: VideoMeta, d: dict, tag: str | None = None) -> str:
 
 def short_html(meta: VideoMeta, d: dict) -> str:
     sh = d["short"]
-    out = [f"<b>⚡ {_e(d['headline'])}</b>", f'<i><a href="{meta.url}">{_e(meta.title)}</a></i>', "",
-           f"<blockquote>{_e(sh['lead'])}</blockquote>", ""]
+    out = [f"<b>⚡ {_e(d['headline'])}</b>", f'<i><a href="{meta.url}">{_e(meta.title)}</a></i>',
+           *type_html(d, with_note=False), "", f"<blockquote>{_e(sh['lead'])}</blockquote>", ""]
     out += [f"• <b>{_e(pt['title'])}</b> — {_e(pt['text'])}" for pt in sh["points"]]
     out += ["", f"<b>🎯 Итог:</b> {_e(sh['bottom_line'])}"]
     if d.get("watch_advice"):
@@ -255,8 +281,10 @@ def summary_markdown(meta: VideoMeta, d: dict) -> str:
 
     def tl(sec):
         return f" [▶ {ts(sec)}]({ts_url(vid, sec)})" if sec is not None else ""
+    label, people, note = video_types.badge(d)
+    kind = [f"**{label or '👥'}**" + (f" · {people}" if people else "")] if label or people else []
     out = [f"# {d['headline']}", "", f"*[{meta.title}]({meta.url})" + (f" · {meta.author}*" if meta.author else "*"),
-           "", f"> {d['tldr']}", "", "## ⚡ Коротко", "", d["short"]["lead"], ""]
+           *kind, *([f"*{note}*"] if note else []), "", f"> {d['tldr']}", "", "## ⚡ Коротко", "", d["short"]["lead"], ""]
     out += [f"- **{pt['title']}** — {pt['text']}" for pt in d["short"]["points"]]
     out += ["", f"**Итог:** {d['short']['bottom_line']}"]
     out += ["", "## 💡 Ключевые идеи"]
