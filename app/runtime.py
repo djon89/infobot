@@ -52,6 +52,8 @@ OPTIONS: dict[str, Opt] = {
     "share_every": Opt("int", "Напоминать «поделитесь» после каждого N-го конспекта (0 — нет)", 0, 1000),
     "promo_text": Opt("text", "Подпись под скачанным видео: что умеет бот", hi=200),
     "retention": Opt("choice", "Автосообщения для удержания (сценарии в /retention)", choices=("on", "off")),
+    "pulse": Opt("choice", "Утренний отчёт «Пульс» (/pulse)", choices=("on", "off")),
+    "pulse_hour": Opt("int", "В котором часу присылать «Пульс»", 0, 23),
 }
 
 

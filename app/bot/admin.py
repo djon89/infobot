@@ -17,7 +17,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton as B, InlineKeyboa
 from arq.connections import ArqRedis
 from sqlalchemy import func, select
 
-from app import billing, campaigns, costs, plans, referrals, retention, runtime, texts
+from app import billing, campaigns, costs, plans, pulse, referrals, retention, runtime, texts
 from app.bot import elsewhere
 from app.changelog import VERSION
 from app.config import Settings
@@ -124,6 +124,7 @@ async def admin_view(s, settings: Settings, owner_id: int, bot=None):
         "/refund id — вернуть звёзды · /reply id текст — ответить",
         "/demo ссылка — видео-пример · /testapi — проверить модели",
         "/as free | premium | me — посмотреть глазами тарифа",
+        "/pulse — пульс за вчера: новые, воронка, источники, когорты, деньги (приходит каждое утро)",
         "/stats — статистика и источники",
         "/links — рекламные ссылки для блогеров · /link new — создать",
         "/retention — автосообщения: сценарии и что они дают (отчёт приходит по понедельникам)",
@@ -211,6 +212,18 @@ async def set_cmd(m: Message, command: CommandObject, settings: Settings, sessio
             return
         await s.commit()
     await m.answer(f"✅ <code>{args[0]}</code> = <b>{html.escape(str(value)) or '—'}</b>")
+
+
+@router.message(Command("pulse"))
+async def pulse_cmd(m: Message, settings: Settings, sessionmaker):
+    if not _is_owner(settings, m.from_user.id):
+        return
+    async with sessionmaker() as s:
+        rt = await runtime.load(s, settings)
+        text = await pulse.build(s, settings)
+    when = (f"Каждое утро в {rt.pulse_hour}:07 — сам. Время: /set pulse_hour 8 · выключить: /set pulse off"
+            if rt.pulse == "on" else "Утренняя отправка выключена — включить: /set pulse on")
+    await m.answer(text + "\n\n<i>" + when + "</i>")
 
 
 @router.message(Command("retention"))

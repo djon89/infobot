@@ -47,6 +47,8 @@ class Settings(BaseSettings):
     share_every: int = 5            # напоминать «поделитесь» после каждого N-го конспекта (0 — не напоминать)
     promo_text: str = "конспекты и текст YouTube-видео, скачивание видео в Telegram"
     retention: str = "on"           # автосообщения для удержания (app/retention.py): on | off
+    pulse: str = "on"               # утренний отчёт «Пульс» владельцу (app/pulse.py): on | off
+    pulse_hour: int = 9             # в котором часу (время бота) присылать «Пульс»
 
     # Свой сервер Telegram Bot API: файлы до 2 ГБ вместо 50 МБ
     telegram_api_url: str | None = None  # http://telegram-bot-api:8081

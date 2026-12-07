@@ -13,6 +13,7 @@ from app.services.transcript.chain import TranscriptChain
 from app.services.transcript.yta import YTATranscriptProvider
 from app.telegram_client import make_bot
 
+from app.pulse import tick as pulse_tick
 from app.retention import tick as retention_tick
 
 from .maintenance import send_backup
@@ -65,6 +66,7 @@ class WorkerSettings:
         cron(sync_youtube_subs, hour={4}, minute={20}, timeout=1800),
         cron(send_backup, weekday={0}, hour={5}, minute={40}, timeout=600),  # копия базы владельцу
         cron(retention_tick, minute={17}, timeout=1500),       # автосообщения для удержания и отчёт по понедельникам
+        cron(pulse_tick, minute={7}, timeout=600),             # утренний «Пульс» владельцу
     ]
     on_startup = startup
     on_shutdown = shutdown
