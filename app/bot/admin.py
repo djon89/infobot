@@ -17,7 +17,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton as B, InlineKeyboa
 from arq.connections import ArqRedis
 from sqlalchemy import func, select
 
-from app import billing, costs, plans, runtime, texts
+from app import billing, campaigns, costs, plans, referrals, runtime, texts
 from app.bot import elsewhere
 from app.changelog import VERSION
 from app.config import Settings
@@ -125,6 +125,7 @@ async def admin_view(s, settings: Settings, owner_id: int, bot=None):
         "/demo ссылка — видео-пример · /testapi — проверить модели",
         "/as free | premium | me — посмотреть глазами тарифа",
         "/stats — статистика и источники",
+        "/links — рекламные ссылки для блогеров · /link new — создать",
         "/costs — расходы за 30 дней: токены, трафик, на одного человека",
         "🧪 Конспект ×3 — кнопка в карточке видео и под конспектом: сравнить Opus, Sonnet и Haiku; "
         "затем «⚖️ Сравнить их» — Opus оценит их вслепую",
@@ -209,6 +210,85 @@ async def set_cmd(m: Message, command: CommandObject, settings: Settings, sessio
             return
         await s.commit()
     await m.answer(f"✅ <code>{args[0]}</code> = <b>{html.escape(str(value)) or '—'}</b>")
+
+
+# ---------- рекламные ссылки ----------
+
+LINK_HELP = (
+    "Создать: <code>/link new код s=5 d=5 days=14 premium=7 Название</code>\n"
+    "• <code>s</code> — бонусных конспектов, <code>d</code> — скачиваний (сверх бесплатного лимита);\n"
+    "• <code>days</code> — сколько дней живут бонусы (не указано — как в /set bonus_days);\n"
+    "• <code>premium</code> — дней Премиума в подарок;\n"
+    "• без подарков — просто <code>/link new код Название</code>: ссылка покажет, сколько пришло и заплатило.\n"
+    "Подарок получают только новые пользователи, один раз.\n"
+    "Выключить подарки: <code>/link off код</code> · включить: <code>/link on код</code>"
+)
+
+
+def _conditions(c, rt) -> str:
+    parts = []
+    if gift := texts.amounts(c.summaries, c.downloads):
+        parts.append(f"🎁 {gift} на {texts.n_days(c.bonus_days or rt.bonus_days)}")
+    if c.premium_days:
+        parts.append(f"⭐ Премиум {texts.n_days(c.premium_days)}")
+    return " · ".join(parts) or "без подарков — обычный бесплатный тариф"
+
+
+async def _link_block(s, c, rt, username: str) -> str:
+    f = await campaigns.funnel(s, c)
+    url = campaigns.link(username, c.code) if username else campaigns.source_for(c.code)
+    paid = f"оплатили {f.paid}" + (f" ({f.stars} ⭐)" if f.stars else "")
+    lines = [f"{'✅' if c.active else '⏸'} <b>{html.escape(c.name)}</b> — <code>{html.escape(url)}</code>",
+             _conditions(c, rt) + ("" if c.active else " (выключено)"),
+             f"👥 пришли {f.joined} → пользуются {f.active} → {paid}"]
+    if f.bonus_granted:
+        lines[-1] += f" · бонусов потрачено {f.bonus_spent} из {f.bonus_granted}"
+    return "\n".join(lines)
+
+
+@router.message(Command("links"))
+async def links_cmd(m: Message, settings: Settings, sessionmaker):
+    if not _is_owner(settings, m.from_user.id):
+        return
+    username, _ = await referrals.bot_identity(m.bot)
+    async with sessionmaker() as s:
+        rt = await runtime.load(s, settings)
+        blocks = [await _link_block(s, c, rt, username) for c in await campaigns.all_(s)]
+    head = "🔗 <b>Рекламные ссылки</b>\n\n"
+    body = "\n\n".join(blocks) if blocks else "Пока ни одной. Например, для блога Ивана с подарком:\n" \
+        "<code>/link new ivan s=5 d=5 Блог Ивана</code>"
+    await m.answer(head + body + "\n\n" + LINK_HELP, disable_web_page_preview=True)
+
+
+@router.message(Command("link"))
+async def link_cmd(m: Message, command: CommandObject, settings: Settings, sessionmaker):
+    if not _is_owner(settings, m.from_user.id):
+        return
+    action, _, rest = (command.args or "").strip().partition(" ")
+    username, _ = await referrals.bot_identity(m.bot)
+    async with sessionmaker() as s:
+        rt = await runtime.load(s, settings)
+        if action == "new":
+            try:
+                c = await campaigns.create(s, **campaigns.parse_new(rest))
+            except ValueError as e:
+                await m.answer(f"❌ {e}\n\n{LINK_HELP}")
+                return
+            await s.commit()
+            await m.answer("✅ Ссылка создана. Отправьте её блогеру — статистика будет в /links.\n\n"
+                           + await _link_block(s, c, rt, username), disable_web_page_preview=True)
+            return
+        if action in ("on", "off") and (c := await campaigns.get(s, rest.strip())):
+            c.active = action == "on"
+            await s.commit()
+            await m.answer(("▶️ Подарки по ссылке включены.\n\n" if c.active else
+                            "⏸ Подарки выключены — люди по ссылке приходят, но без подарков.\n\n")
+                           + await _link_block(s, c, rt, username), disable_web_page_preview=True)
+            return
+        if action and (c := await campaigns.get(s, action)):
+            await m.answer(await _link_block(s, c, rt, username), disable_web_page_preview=True)
+            return
+    await m.answer(("❌ Не нашёл такую ссылку. Все ссылки — /links\n\n" if action else "") + LINK_HELP)
 
 
 @router.message(Command("grant"))

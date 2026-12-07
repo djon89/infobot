@@ -123,11 +123,24 @@ def gift_line(summaries: int, downloads: int, days: int | None, who: str = "По
     return f"\n🎁 <b>{who}:</b> ещё {gift} сверх бесплатного лимита" + (f" — действуют {n_days(days)}." if days else ".")
 
 
-def _gift_line(rt, gift: bool) -> str:
+def _gift_line(rt, gift: bool | str) -> str:
+    """gift: True — подарок от друга; строка — готовый текст подарка (рекламная ссылка, campaign_gift)."""
+    if isinstance(gift, str):
+        return gift
     return gift_line(rt.ref_friend_summaries, rt.ref_friend_downloads, rt.bonus_days) if gift else ""
 
 
-def welcome(rt, has_demo: bool, gift: bool = False) -> str:
+def campaign_gift(rt, g, tz: str) -> str:
+    """Подарок по рекламной ссылке (campaigns.Gift) — строки для приветствия."""
+    text = gift_line(g.summaries, g.downloads, g.days, who="Подарок для вас")
+    if g.premium_until:
+        text += (f"\n⭐ <b>Премиум уже включён</b> — до {when(g.premium_until, tz)}: "
+                 f"{amounts(rt.premium_summaries, rt.premium_downloads)} в неделю и видео в полном качестве. "
+                 "Платить ничего не нужно, потом бот сам вернётся на бесплатный тариф.")
+    return text
+
+
+def welcome(rt, has_demo: bool, gift: bool | str = False) -> str:
     text = (
         "👋 <b>Здравствуйте!</b> Я помогаю с YouTube-видео: делаю конспект, который читается за пару минут, "
         "присылаю текст видео и скачиваю само видео прямо в Telegram.\n\n"
@@ -140,7 +153,7 @@ def welcome(rt, has_demo: bool, gift: bool = False) -> str:
     return text + _free_line(rt) + _gift_line(rt, gift)
 
 
-def welcome_shared(rt, gift: bool = False) -> str:
+def welcome_shared(rt, gift: bool | str = False) -> str:
     """Новичок открыл конспект, которым с ним поделились."""
     text = ("👆 <b>Этим конспектом с вами поделились.</b> Я делаю такие из любого YouTube-видео за пару минут: "
             "главные идеи, выводы и таймкоды. Ещё присылаю текст видео и скачиваю само видео прямо в Telegram.\n\n"

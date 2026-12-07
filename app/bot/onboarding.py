@@ -3,6 +3,7 @@
 Ссылки вида t.me/бот?start=…:
 - ref_<код> — приглашение от друга: другу подарок, пригласившему бонус, когда друг начнёт пользоваться ботом;
 - sum_<видео>_<код> — друг поделился конспектом: сразу показываем его (или делаем, если ещё нет);
+- c_<код> — рекламная ссылка канала или блогера (/link new): новичку — подарки по её условиям;
 - любая другая метка — источник (реклама, пост), виден в /stats.
 """
 from aiogram import F, Router
@@ -10,7 +11,7 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import CallbackQuery, InlineKeyboardButton as B, InlineKeyboardMarkup, Message
 from arq.connections import ArqRedis
 
-from app import library, limits, plans, referrals, runtime, texts
+from app import campaigns, library, limits, plans, referrals, runtime, texts
 from app.changelog import VERSION
 from app.config import Settings
 from app.db import repo
@@ -42,12 +43,19 @@ async def start(m: Message, command: CommandObject, settings: Settings, sessionm
         gift = False
         if source == "ref" and not await s.get(User, inviter):  # нет такого пользователя — это просто метка
             source, inviter = referrals.clean_source(command.args), None
+        if known and campaigns.code_from_source(source):
+            source = None  # рекламная ссылка считает только новых людей — старый пользователь не «пришёл от блогера»
         if prof is None:  # метку источника запоминаем только при первом знакомстве
             prof = UserProfile(user_id=uid, source=source, tips=[])
             s.add(prof)
             await s.flush()
             if not known and inviter:
                 gift = await referrals.on_new_user(s, settings, rt, uid, inviter, source or "ref")
+            elif not known and (code := campaigns.code_from_source(source)):
+                prof.source = campaigns.source_for(code)  # регистр в ссылке не важен
+                c = await campaigns.get(s, code)
+                if c and (g := await campaigns.on_new_user(s, rt, c, uid)):
+                    gift = texts.campaign_gift(rt, g, settings.default_tz)
         is_new = prof.first_summary_at is None  # пока нет ни одного своего конспекта — показываем знакомство
         demo = await _demo_ready(s, rt)
         shared_ready = False

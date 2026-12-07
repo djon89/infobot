@@ -224,9 +224,6 @@ class UserProfile(Base):
     tips: Mapped[list] = mapped_column(JSON, default=list)  # какие подсказки уже отправлены
 
 
-# какая задача в какую «корзину» лимита попадает
-
-
 class Referral(Base):
     """Кто кого пригласил. Бонус пригласившему — когда приглашённый сделал первый конспект или скачивание."""
     __tablename__ = "referrals"
@@ -334,3 +331,19 @@ class BonusSpend(Base):
     job_id: Mapped[int] = mapped_column(Integer, ForeignKey("jobs.id"), primary_key=True)
     pack_id: Mapped[int] = mapped_column(Integer, ForeignKey("bonus_packs.id"), index=True)
     user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+
+
+class Campaign(Base):
+    """Рекламная ссылка t.me/бот?start=c_<code> для канала или блогера. Новым пользователям по ней — свои подарки:
+    бонусные конспекты и скачивания (живут bonus_days дней, пусто — как в настройке bonus_days) и/или Премиум
+    на premium_days дней. Ссылка без подарков — просто метка, по которой видно, сколько пришло и заплатило."""
+    __tablename__ = "campaigns"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    code: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(64))
+    summaries: Mapped[int] = mapped_column(Integer, default=0)
+    downloads: Mapped[int] = mapped_column(Integer, default=0)
+    bonus_days: Mapped[int | None] = mapped_column(Integer)
+    premium_days: Mapped[int] = mapped_column(Integer, default=0)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
