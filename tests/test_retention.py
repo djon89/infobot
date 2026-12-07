@@ -157,8 +157,9 @@ async def test_idle_premium_gets_tips(sm):
                            updated_at=NOW - timedelta(days=10), auto_renew=True))
         await s.commit()
     bot = AsyncMock()
+    bot.me = AsyncMock(return_value=MagicMock(username="seven_ideas_bot", first_name="7 идей"))
     assert await retention.run(bot, sm, ST, NOW) == {"premium_idle": 1}
-    assert "Пока Премиум активен" in _sent(bot)[0][1]
+    assert "Пока Премиум активен" in _sent(bot)[0][1] and "@seven_ideas_bot и ссылку" in _sent(bot)[0][1]
 
 
 async def test_switch_off_and_quiet_hours(sm, monkeypatch):

@@ -168,7 +168,7 @@ async def _counts(s, uid: int, since: datetime) -> tuple[int, int]:
     return out[0], out[1]
 
 
-async def compose(s, settings: Settings, rt, uid: int, key: str, now: datetime) -> Message | None:
+async def compose(s, settings: Settings, rt, uid: int, key: str, now: datetime, username: str = "") -> Message | None:
     """Текст сообщения и подарок. None — человек уже не подходит (например, бонусы успели потратить)."""
     tz = settings.default_tz
     if key == "premium_lapsed":
@@ -258,7 +258,7 @@ async def compose(s, settings: Settings, rt, uid: int, key: str, now: datetime) 
         text = ("⭐ <b>Пока Премиум активен, попробуйте:</b>\n"
                 "• /channels — пришлите ссылку на канал, и раз в день будет сводка: что вышло и что в этих видео;\n"
                 "• «🔍 Подробнее о части» под конспектом — разбор любого фрагмента;\n"
-                "• в любом чате: напишите @имя_бота и ссылку — конспект или видео прямо в переписку;\n"
+                f"• в любом чате: напишите @{username or 'имя_бота'} и ссылку — конспект или видео прямо в переписку;\n"
                 "• до 10 ссылок одним сообщением.")
         return Message(text, None)
     raise KeyError(key)
@@ -288,6 +288,8 @@ async def run(bot, sessionmaker, settings: Settings, now: datetime | None = None
         rt = await runtime.load(s, settings)
     if rt.retention != "on" or now.astimezone(ZoneInfo(settings.default_tz)).hour not in HOURS:
         return {}
+    from app import referrals
+    username, _ = await referrals.bot_identity(bot)
     sent: dict[str, int] = {}
     done: set[int] = set()
     for sc in SCENARIOS:
@@ -299,7 +301,7 @@ async def run(bot, sessionmaker, settings: Settings, now: datetime | None = None
             async with sessionmaker() as s:
                 if not await _allowed(s, settings, rt, uid, now):
                     continue
-                msg = await compose(s, settings, rt, uid, sc.key, now)
+                msg = await compose(s, settings, rt, uid, sc.key, now, username)
                 if msg is None:
                     await s.rollback()
                     continue
