@@ -504,7 +504,7 @@ async def notify_limit_resets(ctx):
             rt = await runtime.load(db, settings)
             plan = await plans.plan_for(db, settings, win.user_id, rt)
             await db.commit()
-        if not res.rowcount or not win.notify or plan.videos is None:
+        if not res.rowcount or not win.notify or plan.unlimited:
             continue
         if rt.access_mode == "allowlist" and plan.key != "premium":
             async with sm() as db:

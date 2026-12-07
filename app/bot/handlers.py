@@ -31,7 +31,8 @@ HELP = (
     "• 📝 конспект с ключевыми мыслями и таймкодами;\n"
     "• 📄 текст видео — всё, что в нём говорят, файлом;\n"
     "• ⬇️ скачать само видео или звук.\n"
-    "Лимит — на новые видео: с уже обработанным видео дальше можно всё. "
+    "Лимиты — отдельно на конспекты и скачивания за неделю; повторно открыть свой конспект, разобрать его часть "
+    "или скачать то же видео в другом качестве — бесплатно. "
     "Можно прислать сразу несколько ссылок — до 10 за раз.\n\n"
     "Пришлите ссылку на канал — буду следить за новыми видео (без Shorts) "
     "и раз в день присылать одну сводку.\n\n"
@@ -41,7 +42,7 @@ HELP = (
     "/import — взять каналы из подписок вашего YouTube\n"
     "/settings — качество, аудиодорожка, время сводки\n"
     "/premium — тариф, лимиты и Премиум\n"
-    "/invite — пригласить друга и получить бесплатные видео\n\n"
+    "/invite — пригласить друга и получить бонусы\n\n"
     "В любом чате с друзьями: напишите @{bot} и ссылку — и выберите конспект или видео. "
     "Или ответьте на сообщение со ссылкой: «@{bot} конспект» / «@{bot} скачай»."
 )
@@ -127,7 +128,7 @@ async def _deny(o: Origin, settings: Settings, rt, d: limits.Denied):
     """Лимит исчерпан: понятное сообщение в чат (а не всплывающее окно) и, если тариф бесплатный, кнопка Премиума."""
     await o.ack(None)
     rows = kb.upsell(rt).inline_keyboard if d.plan.key == "free" else []
-    if d.limit and referrals.enabled(rt):
+    if d.limit and d.bucket != "transcript" and referrals.enabled(rt):
         rows = [*rows, [InlineKeyboardButton(text="🎁 Получить бесплатно — пригласить друга", callback_data="inv")]]
     await o.reply(texts.limit_denied(d, rt, settings.default_tz),
                   reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
@@ -161,7 +162,7 @@ async def _enqueue_download(o, settings: Settings, sessionmaker, arq: ArqRedis,
                 await _deny_quality(o, plan, rt, video_id)
                 return
             quality, capped = plans.cap_quality(plan, quality), True
-        if d := await limits.reserve(s, settings, o.user.id, video_id):
+        if d := await limits.reserve(s, settings, o.user.id, "download", video_id):
             await s.commit()
             await _deny(o, settings, rt, d)
             return
@@ -191,7 +192,7 @@ async def _enqueue_summary(o: Origin, settings: Settings, sessionmaker, arq: Arq
         await _open_summary(o.bot, o.chat_id, o.user, settings, sessionmaker, vid, redis=arq)
         return
     async with sessionmaker() as s:
-        if d := await limits.reserve(s, settings, o.user.id, vid):
+        if d := await limits.reserve(s, settings, o.user.id, "summary", vid):
             rt = await runtime.load(s, settings)
             await s.commit()
             await _deny(o, settings, rt, d)
@@ -211,7 +212,7 @@ async def _enqueue_summary(o: Origin, settings: Settings, sessionmaker, arq: Arq
 async def _enqueue_transcript(o: Origin, settings: Settings, sessionmaker, arq: ArqRedis, vid: str):
     async with sessionmaker() as s:
         await repo.upsert_user(s, o.user)
-        if d := await limits.reserve(s, settings, o.user.id, vid):
+        if d := await limits.reserve(s, settings, o.user.id, "transcript", vid):
             rt = await runtime.load(s, settings)
             await s.commit()
             await _deny(o, settings, rt, d)
@@ -538,7 +539,7 @@ async def deep_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRe
         rt = await runtime.load(s, settings)
         is_demo = bool(rt.demo_video_id) and vid == rt.demo_video_id
         # разборы в примере для новичков лимит не тратят: человек ещё не сделал ни одного своего конспекта
-        if not is_demo and (d := await limits.reserve(s, settings, c.from_user.id, vid)):
+        if not is_demo and (d := await limits.reserve(s, settings, c.from_user.id, "summary", vid)):
             await s.commit()
             await _deny(Origin.from_cb(c), settings, rt, d)
             return

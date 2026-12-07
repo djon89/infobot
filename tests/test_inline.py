@@ -20,7 +20,7 @@ from app.worker import inline_tasks
 from tests.fixtures_summary import SUMMARY
 from tests.helpers import FakeRouter, make_db
 
-ST = Settings(bot_token="1:x", owner_ids=[1], free_videos=2)
+ST = Settings(bot_token="1:x", owner_ids=[1], free_summaries=2, free_downloads=2)
 VID = "dQw4w9WgXcQ"
 LINK = f"https://youtu.be/{VID}"
 
@@ -142,13 +142,15 @@ async def test_empty_query_shares_recent_summaries(sm):
 
 async def test_inline_limit_reached(sm):
     async with sm() as s:
-        for i in range(ST.free_videos):
-            assert await limits.reserve(s, ST, 2, f"other{i:06d}") is None
+        for i in range(ST.free_summaries):
+            assert await limits.reserve(s, ST, 2, "summary", f"other{i:06d}") is None
             await repo.create_job(s, 2, f"other{i:06d}")
         await s.commit()
     bot = named_bot()
     await inline.inline_query(iq(LINK, bot), ST, sm, None)
-    assert [r.id for r in answered(bot).results] == [f"lim:{VID}"]
+    res = answered(bot).results                                                             # конспектов нет, скачать — можно
+    assert [r.id for r in res] == [f"lim:s:{VID}", f"d:{VID}:360:orig"]
+    assert "Лимит конспектов" in res[0].title and "лимит конспектов" in res[0].input_message_content.message_text
 
 
 async def test_chosen_results_start_jobs_or_count_use(sm):
@@ -163,7 +165,7 @@ async def test_chosen_results_start_jobs_or_count_use(sm):
     a = arq.enqueue_job.await_args
     assert a.args[0] == "inline_download" and a.kwargs["_queue_name"] == DOWNLOAD_QUEUE and a.kwargs["quality"] == "360"
     async with sm() as s:
-        assert (await limits.usage(s, ST, 2)).used == 1                                     # одно видео — одна единица
+        assert (await limits.usage(s, ST, 2)).used == {"summary": 1, "download": 1, "transcript": 0}
 
     r = ChosenInlineResult(result_id=f"cs:{'z' * 11}", from_user=person(), query="", inline_message_id=None).as_(bot)
     async with sm() as s:
@@ -171,7 +173,7 @@ async def test_chosen_results_start_jobs_or_count_use(sm):
         await s.commit()
     await inline.chosen(r, ST, sm, arq)                                                     # готовый конспект ушёл в чат
     async with sm() as s:
-        assert (await limits.usage(s, ST, 2)).used == 2
+        assert (await limits.usage(s, ST, 2)).used["summary"] == 2
         assert (await library.marks_for(s, 2, ["z" * 11]))["z" * 11] == {"summary": None}
 
 
@@ -193,8 +195,8 @@ async def test_card_buttons_edit_inline_message(sm):
     assert arq.enqueue_job.await_args.args[0] == "inline_download"
 
     async with sm() as s:                                                                    # у нажавшего лимит кончился
-        for i in range(ST.free_videos):
-            await limits.reserve(s, ST, 2, f"other{i:06d}")
+        for i in range(ST.free_summaries):
+            await limits.reserve(s, ST, 2, "summary", f"other{i:06d}")
             await repo.create_job(s, 2, f"other{i:06d}")
         s.add(Video(id="n" * 11, title="Новое", summary=json.dumps(SUMMARY)))
         await s.commit()
@@ -202,7 +204,7 @@ async def test_card_buttons_edit_inline_message(sm):
     await inline.inline_button(tap(f"ig:s:{'n' * 11}", bot), ST, sm, arq)
     assert bot.edit_message_text.await_count == edits                                       # общее сообщение не трогаем
     alert = [c.args[0] for c in bot.await_args_list if type(c.args[0]).__name__ == "AnswerCallbackQuery"][-1]
-    assert alert.show_alert and "лимит" in alert.text
+    assert alert.show_alert and "лимит конспектов" in alert.text
 
 
 async def test_guest_mode(sm):

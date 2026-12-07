@@ -29,6 +29,20 @@ def n_videos(n: int) -> str:
     return f"{n} видео"
 
 
+def n_summaries(n: int) -> str:
+    return plural(n, "конспект", "конспекта", "конспектов")
+
+
+def n_downloads(n: int) -> str:
+    return plural(n, "скачивание", "скачивания", "скачиваний")
+
+
+def amounts(summaries: int | None, downloads: int | None) -> str:
+    """«2 конспекта и 3 скачивания», «2 конспекта»; пусто, если оба 0."""
+    parts = [f(n) for f, n in ((n_summaries, summaries), (n_downloads, downloads)) if n]
+    return " и ".join(parts)
+
+
 def n_days(n: int) -> str:
     return plural(n, "день", "дня", "дней")
 
@@ -63,6 +77,13 @@ def when(dt: datetime, tz: str) -> str:
     return f"{local:%d.%m} в {local:%H:%M}" + (" МСК" if tz == "Europe/Moscow" else "")
 
 
+def day(dt: datetime, tz: str) -> str:
+    """Только дата: 05.01."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return f"{dt.astimezone(ZoneInfo(tz)):%d.%m}"
+
+
 def price(rt) -> str:
     """Цена — в звёздах; рубли примерные: зависят от того, где человек покупает звёзды."""
     return f"{rt.price_stars} ⭐ в месяц (≈ {rt.price_rub} ₽)"
@@ -90,14 +111,20 @@ WHAT_I_DO = ("Пришлите ссылку на YouTube-видео — и вы�
 
 
 def _free_line(rt) -> str:
-    return (f"\n\n<i>Бесплатно: {n_videos(rt.free_videos)} {every_days(rt.limit_days)} — с каждым можно сделать всё: "
-            "конспект, текст и скачать.</i>") if rt.free_videos else ""
+    free = amounts(rt.free_summaries, rt.free_downloads)
+    return f"\n\n<i>Бесплатно {every_days(rt.limit_days)}: {free}.</i>" if free else ""
+
+
+def gift_line(summaries: int, downloads: int, days: int | None, who: str = "Подарок от друга") -> str:
+    """«🎁 Подарок: ещё 2 конспекта и 2 скачивания сверх лимита — действуют 30 дней.»"""
+    gift = amounts(summaries, downloads)
+    if not gift:
+        return ""
+    return f"\n🎁 <b>{who}:</b> ещё {gift} сверх бесплатного лимита" + (f" — действуют {n_days(days)}." if days else ".")
 
 
 def _gift_line(rt, gift: bool) -> str:
-    if gift and rt.ref_friend_videos:
-        return f"\n🎁 <b>Подарок от друга:</b> ещё {n_videos(rt.ref_friend_videos)} — сверх бесплатного лимита, не сгорают."
-    return ""
+    return gift_line(rt.ref_friend_summaries, rt.ref_friend_downloads, rt.bonus_days) if gift else ""
 
 
 def welcome(rt, has_demo: bool, gift: bool = False) -> str:
@@ -122,11 +149,13 @@ def welcome_shared(rt, gift: bool = False) -> str:
 
 
 def invite_offer(rt) -> str:
-    """Строка «пригласите друга» для сообщений о лимите; пусто, если программа выключена (/set ref_bonus_videos 0)."""
-    if not rt.ref_bonus_videos:
+    """Строка «пригласите друга» для сообщений о лимите; пусто, если программа выключена
+    (/set ref_bonus_summaries 0 и /set ref_bonus_downloads 0)."""
+    bonus = amounts(rt.ref_bonus_summaries, rt.ref_bonus_downloads)
+    if not bonus:
         return ""
     return (f"🎁 <b>Или бесплатно:</b> пригласите друга — когда он начнёт пользоваться ботом, вам "
-            f"{n_videos(rt.ref_bonus_videos)} сверх лимита. Ссылка — кнопкой ниже или в /invite.")
+            f"{bonus} сверх лимита. Ссылка — кнопкой ниже или в /invite.")
 
 
 WELCOME_BACK = "С возвращением. Пришлите ссылку на YouTube-видео или канал.\n\n{status}\n\nВсе возможности — /help"
@@ -154,26 +183,45 @@ def first_summary_tip(u: Usage, tz: str) -> str:
         "Смотрите этого автора регулярно? Нажмите кнопку ниже — раз в день буду присылать одну сводку: "
         "какие видео вышли и что в них на самом деле."
     )
-    if u.limit is not None:
-        kind = "Бесплатных видео" if u.plan.key == "free" else "Новых видео"
-        text += f"\n\n<i>{kind} осталось: {u.left()} из {u.limit}"
+    if (lim := u.limit("summary")) is not None:
+        kind = "Бесплатных конспектов" if u.plan.key == "free" else "Конспектов"
+        text += f"\n\n<i>{kind} осталось: {u.left('summary')} из {lim}"
         if u.reset_at:
             text += f" — до {when(u.reset_at, tz)}"
-        text += ". С этим видео дальше можно всё без лимита: текст, скачивание, разборы.</i>"
+        if bonus := u.bonus_left("summary"):
+            text += f", и ещё бонусы: {n_summaries(bonus)}"
+        text += ". Разборы частей этого видео лимит не тратят.</i>"
     return text
 
 
 # ---------- лимиты ----------
 
+_DENIED = {
+    "summary": ("Бесплатные конспекты", "Конспекты",
+                "Готовые конспекты по-прежнему открываются в /library, разборы их частей — без лимита."),
+    "download": ("Бесплатные скачивания", "Скачивания",
+                 "Видео, которые вы уже скачивали, можно скачать снова — в другом качестве или только звук."),
+    "transcript": ("Тексты видео", "Тексты видео", "Уже полученные тексты можно запросить снова."),
+}
+
+
+def premium_offer(rt, per: str) -> str:
+    plan = amounts(rt.premium_summaries, rt.premium_downloads)
+    return (f"⭐ <b>Если нужно больше</b> — Премиум: {plan} на {per}, текстов видео — с запасом, видео в полном "
+            f"качестве. {price(rt)}, отключить можно в любой момент.")
+
+
 def limit_denied(d: Denied, rt, tz: str) -> str:
     per = period(d.window_days)
+    free_title, title, still = _DENIED[d.bucket]
     if d.limit == 0:
-        text = f"На тарифе «{d.plan.title}» обработка новых видео недоступна."
+        text = f"На тарифе «{d.plan.title}» это недоступно."
     else:
-        what = "Бесплатные видео" if d.plan.key == "free" else "Новые видео"
-        text = f"⏳ <b>{what} на {per} закончились</b> — использовано {d.used} из {d.limit}."
-        text += ("\n\nС видео, которые вы уже обрабатывали, можно и дальше делать всё: открыть конспект в /library, "
-                 "получить текст, скачать.")
+        what = free_title if d.plan.key == "free" else title
+        text = f"⏳ <b>{what} на {per} закончились</b>"
+        # сколько всего текстов видео, не говорим — только что закончились
+        text += "." if d.bucket == "transcript" else f" — использовано {d.used} из {d.limit}."
+        text += f"\n\n{still}"
         if d.reset_at:
             text += f"\n\nНовые появятся {when(d.reset_at, tz)} — я напишу."
         if d.plan.key != "free":
@@ -182,15 +230,15 @@ def limit_denied(d: Denied, rt, tz: str) -> str:
     if d.plan.key == "free":
         if d.premium_ended_at:
             text = f"ℹ️ Ваш Премиум закончился {when(d.premium_ended_at, tz)}.\n\n" + text
-        text += (f"\n\n⭐ <b>Если нужно больше</b> — Премиум: {n_videos(rt.premium_videos)} на {per}, видео в полном "
-                 f"качестве. {price(rt)}, отключить можно в любой момент.")
-    if d.limit and (offer := invite_offer(rt)):
+        text += "\n\n" + premium_offer(rt, per)
+    if d.limit and d.bucket != "transcript" and (offer := invite_offer(rt)):
         text += "\n\n" + offer
     return text
 
 
 def limits_refreshed(plan: Plan, rt) -> str:
-    return (f"🔄 <b>Лимиты обновились.</b> Снова доступно: {n_videos(plan.videos)} на {period(rt.limit_days)}.\n\n"
+    return (f"🔄 <b>Лимиты обновились.</b> Снова доступно: {amounts(plan.summaries, plan.downloads)} "
+            f"на {period(rt.limit_days)}.\n\n"
             "Пришлите ссылку на видео. А что нового вышло на ваших каналах — покажет /digest.")
 
 
@@ -212,32 +260,46 @@ def channels_full(plan: Plan, rt) -> str:
 
 # ---------- тариф ----------
 
+def bonus_status(u: Usage, tz: str) -> str:
+    """«3 конспекта (до 05.01) и 2 скачивания»; пусто, если бонусов нет."""
+    parts = []
+    for bucket, fmt in (("summary", n_summaries), ("download", n_downloads)):
+        if n := u.bonus_left(bucket):
+            exp = u.bonus_expires.get(bucket)
+            parts.append(fmt(n) + (f" (ближайшие сгорят {day(exp, tz)})" if exp else ""))
+    return " и ".join(parts)
+
+
 def plan_status(u: Usage, sub, tz: str) -> str:
     if u.plan.key == "owner":
         return "👑 Тариф: владелец, без ограничений"
     line = f"{'⭐' if u.plan.key == 'premium' else '🆓'} Тариф: <b>{u.plan.title}</b>"
     if u.plan.key == "premium" and sub:
         line += f" до {when(sub.expires_at, tz)}" + (" (автопродление)" if sub.auto_renew else "")
-    line += f"\nНовые видео: {u.used} из {u.limit} за {period(u.window_days)}"
+    line += (f"\nЗа {period(u.window_days)}: конспекты {u.used['summary']} из {u.limit('summary')}, "
+             f"скачивания {u.used['download']} из {u.limit('download')}")
     if u.reset_at:
         line += f" · обновятся {when(u.reset_at, tz)}"
-    if u.bonus:
-        line += f"\n🎁 Бонусы за друзей: {n_videos(u.bonus)} — сверх лимита, не сгорают"
+    if bonus := bonus_status(u, tz):
+        line += f"\n🎁 Бонусы сверх лимита: {bonus}"
     return line
 
 
 def premium_pitch(rt, u: Usage, sub, tz: str, stronger_model: bool = False) -> str:
+    per = period(rt.limit_days)
     rows = [
-        (f"новых видео на {period(rt.limit_days)}", f"{rt.free_videos}", f"{rt.premium_videos}"),
+        (f"конспекты на {per}", f"{rt.free_summaries}", f"{rt.premium_summaries}"),
+        (f"скачивания на {per}", f"{rt.free_downloads}", f"{rt.premium_downloads}"),
         ("качество видео", f"до {quality_label(rt.free_quality)}", "полное"),
         ("каналы в сводке", f"{rt.free_channels}", f"{rt.premium_channels}"),
     ]
     table = "\n".join(f"• {name}: {free} → <b>{prem}</b>" for name, free, prem in rows)
+    table += "\n• тексты видео — с запасом"
     if stronger_model:
         table += "\n• конспекты пишет более сильная модель"
     text = (f"⭐ <b>Премиум — {price(rt)}</b>\n\n"
             f"Что меняется:\n{table}\n\n"
-            "С каждым видео можно сделать всё: конспект, текст, скачать, подробные разборы.\n\n")
+            "Разборы частей видео и повторные конспекты — без лимита.\n\n")
     if u.plan.key == "premium" and sub:
         text += plan_status(u, sub, tz)
         if sub.auto_renew:
@@ -249,14 +311,15 @@ def premium_pitch(rt, u: Usage, sub, tz: str, stronger_model: bool = False) -> s
              "отключить можно в любой момент здесь же — доступ останется до конца оплаченного срока.\n\n")
     if rt.stars_help:
         text += f"💡 {html.escape(rt.stars_help)}\n\n"
-    if rt.free_videos:
-        text += f"<i>Бесплатный тариф остаётся: {n_videos(rt.free_videos)} {every_days(rt.limit_days)}.</i>\n\n"
+    if free := amounts(rt.free_summaries, rt.free_downloads):
+        text += f"<i>Бесплатный тариф остаётся: {free} {every_days(rt.limit_days)}.</i>\n\n"
     return text + plan_status(u, sub, tz)
 
 
 def payment_thanks(sub, rt, tz: str) -> str:
     text = (f"✅ <b>Премиум подключён</b> до {when(sub.expires_at, tz)}. Спасибо за поддержку.\n\n"
-            f"Лимиты уже обновлены: {n_videos(rt.premium_videos)} на {period(rt.limit_days)}, видео в полном качестве, "
+            f"Лимиты уже обновлены: {amounts(rt.premium_summaries, rt.premium_downloads)} на {period(rt.limit_days)}, "
+            "видео в полном качестве, "
             f"каналов в сводке — до {rt.premium_channels}.\n\n"
             "Если остановились на какой-то ссылке — пришлите её ещё раз. Можно сразу несколько, до 10 в одном сообщении.")
     if sub.auto_renew:

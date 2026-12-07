@@ -6,7 +6,7 @@ from aiogram.types import BotCommand
 from arq import create_pool
 from arq.connections import RedisSettings
 
-from app import alerts, library, texts
+from app import alerts, library, limits, texts
 from app.config import get_settings
 from app.db.session import init_db, make_engine, make_sessionmaker
 from app.telegram_client import make_bot
@@ -27,6 +27,14 @@ async def _migrate(sessionmaker):
             logging.info("library: marked %s old summaries", n)
     except Exception:  # noqa: BLE001 — не мешаем запуску бота
         logging.exception("library backfill failed")
+    try:
+        async with sessionmaker() as db:
+            n = await limits.migrate(db)
+            await db.commit()
+        if n:
+            logging.info("limits: moved old bonuses of %s users", n)
+    except Exception:  # noqa: BLE001
+        logging.exception("limits migration failed")
 
 
 async def main():

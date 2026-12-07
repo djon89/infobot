@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.services.transcript.base import Segment, Transcript
 from app.services.youtube import VideoMeta
 
-from .models import Job, JobBonus, User, UserSettings, Video, VideoFile, utcnow
+from .models import BonusSpend, Job, User, UserSettings, Video, VideoFile, utcnow
 
 
 async def upsert_user(s: AsyncSession, tg_user) -> User:
@@ -45,12 +45,12 @@ async def create_job(s: AsyncSession, user_id: int, target: str, kind: str = "yo
     j = Job(user_id=user_id, target=target, kind=kind)
     s.add(j)
     await s.flush()
-    # limits.reserve отметил, что это видео в этой транзакции оплачено бонусом, — помечаем первую задачу по нему
-    key = (user_id, target[:11])
-    pending = s.info.get("bonus_pending") or set()
+    # limits.reserve отметил, что это видео в этом счётчике оплачено бонусом, — тратим бонус на эту задачу
+    from app.limits import bucket_of
+    key = (user_id, target[:11], bucket_of(kind))
+    pending = s.info.get("bonus_pending") or {}
     if key in pending:
-        pending.discard(key)
-        s.add(JobBonus(job_id=j.id, user_id=user_id, bucket="video"))
+        s.add(BonusSpend(job_id=j.id, pack_id=pending.pop(key), user_id=user_id))
         await s.flush()
     return j
 

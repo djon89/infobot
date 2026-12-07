@@ -309,3 +309,28 @@ class CompareRun(Base):
     judge: Mapped[dict | None] = mapped_column(JSON)
     judge_model: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class BonusPack(Base):
+    """Бонусы сверх лимита: kind — summary (конспекты) или download (скачивания), amount штук, до expires_at.
+    Откуда: reason (ref_invite, ref_friend, campaign, gift, retention:…), campaign_id — по какой рекламной ссылке.
+    Тратятся, когда кончился лимит окна, начиная с тех, что сгорают раньше. Сколько осталось — amount минус
+    записи BonusSpend с выполненными (или свежими в очереди) задачами."""
+    __tablename__ = "bonus_packs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(16))
+    amount: Mapped[int] = mapped_column(Integer)
+    reason: Mapped[str] = mapped_column(String(48))
+    campaign_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))   # напомнили, что скоро сгорят
+
+
+class BonusSpend(Base):
+    """Задача, оплаченная бонусом из пачки pack_id (первая задача по новому видео в этом счётчике)."""
+    __tablename__ = "bonus_spends"
+    job_id: Mapped[int] = mapped_column(Integer, ForeignKey("jobs.id"), primary_key=True)
+    pack_id: Mapped[int] = mapped_column(Integer, ForeignKey("bonus_packs.id"), index=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)

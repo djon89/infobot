@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import case, func, select
 
-from app.db.models import (BonusGrant, Channel, DownloadLog, Job, JobBonus, Payment, Referral, Subscription, User,
+from app.db.models import (BonusPack, BonusSpend, Channel, DownloadLog, Job, Payment, Referral, Subscription, User,
                             UserChannel, UserProfile)
 from app.services.downloader import human_size
 
@@ -90,22 +90,35 @@ async def _money(s, now) -> list[str]:
     return out
 
 
+async def bonus_totals(s, reasons: tuple[str, ...] | None = None, campaign_id: int | None = None) -> tuple[int, int]:
+    """(сколько бонусов начислено, сколько потрачено) — по причинам начисления или по рекламной ссылке."""
+    conds = []
+    if reasons:
+        conds.append(BonusPack.reason.in_(reasons))
+    if campaign_id is not None:
+        conds.append(BonusPack.campaign_id == campaign_id)
+    granted = (await s.execute(select(func.coalesce(func.sum(BonusPack.amount), 0)).where(*conds))).scalar_one()
+    spent = (await s.execute(select(func.count()).select_from(BonusSpend)
+                             .join(BonusPack, BonusPack.id == BonusSpend.pack_id)
+                             .join(Job, Job.id == BonusSpend.job_id)
+                             .where(Job.status == "done", *conds))).scalar_one()
+    return int(granted), int(spent)
+
+
 async def _referrals(s) -> list[str]:
     """«Приведи друга»: сколько пришло по приглашениям, сколько начали пользоваться, сколько бонусов роздано."""
     invited, active, rewarded = (await s.execute(select(
         func.count(), func.count(Referral.activated_at), func.count().filter(Referral.rewarded)))).one()
     if not invited:
         return []
-    granted = (await s.execute(select(func.coalesce(func.sum(BonusGrant.videos), 0)))).scalar_one()
-    spent = (await s.execute(select(func.count()).select_from(JobBonus).join(Job, Job.id == JobBonus.job_id)
-                             .where(Job.status == "done"))).scalar_one()
+    granted, spent = await bonus_totals(s, ("ref_invite", "ref_friend"))
     top = (await s.execute(select(Referral.inviter_id, User.username, func.count(Referral.activated_at))
                            .outerjoin(User, User.id == Referral.inviter_id)
                            .group_by(Referral.inviter_id, User.username)
                            .order_by(func.count(Referral.activated_at).desc()).limit(3))).all()
     out = ["", "<b>Приведи друга</b>",
            f"👋 Пришли по приглашениям: {invited}, начали пользоваться: {active}, бонус выдан: {rewarded}",
-           f"🎁 Бонусных видео начислено: {granted}, потрачено: {spent}"]
+           f"🎁 Бонусов за приглашения начислено: {granted}, потрачено: {spent}"]
     leaders = [f"@{name}" if name else str(uid) for uid, name, n in top if n]
     if leaders:
         out.append("🏆 Больше всех привели: " + ", ".join(leaders))

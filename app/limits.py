@@ -1,24 +1,30 @@
-"""Лимиты по тарифу — на видео, а не на действия.
+"""Лимиты по тарифу: отдельно конспекты, скачивания и тексты видео — за окно из limit_days дней (неделя).
 
-- Новое видео тратит одну единицу лимита. Дальше с ним можно всё и сколько угодно: конспект, расшифровка,
-  скачивание в любом качестве, подробные разборы частей — уже без лимита (в том числе в следующих окнах).
-- Окно лимитов открывается первым запросом и длится limit_days дней (по умолчанию неделя). Если человек
-  упёрся в лимит, в конце окна бот сам напишет, что лимиты обновились (notify_limit_resets в воркере).
-- Неудачные задачи не считаются: видео, по которому ничего не получилось, лимит не тратит.
-- Когда лимит окна кончился, тратятся бонусы за приглашения друзей (BonusGrant минус задачи с JobBonus).
+- Окно открывается первым запросом и длится limit_days дней. Если человек упёрся в лимит, в конце окна бот сам
+  напишет, что лимиты обновились (notify_limit_resets в воркере).
+- Счётчик считает новые видео: повторное действие с тем же видео в том же счётчике бесплатно — открыть конспект
+  ещё раз, разобрать часть уже законспектированного видео, скачать его в другом качестве.
+- Неудачные задачи не считаются; задача, зависшая в очереди дольше двух часов, тоже.
+- Когда лимит окна кончился, тратятся бонусы (BonusPack) этого вида — сначала те, что сгорают раньше.
+- Лимит текстов видео пользователю не показываем; сообщаем о нём, только когда он кончился.
 - Владелец — без лимитов.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import exists, func, select
 
 from app import plans, runtime
 from app.config import Settings
-from app.db.models import BonusGrant, Job, JobBonus, Subscription, UsageWindow, User, utcnow
+from app.db.models import BonusPack, BonusSpend, Job, Subscription, UsageWindow, User, utcnow
 
-# действия, которые «обрабатывают» видео; target у всех начинается с id видео (11 символов)
-VIDEO_KINDS = ("youtube_summary", "deep_dive", "transcript", "youtube_video")
+BUCKETS = {
+    "summary": ("youtube_summary", "deep_dive"),
+    "download": ("youtube_video",),
+    "transcript": ("transcript",),
+}
+BONUS_BUCKETS = ("summary", "download")           # бонусы бывают на конспекты и скачивания
+KIND_BUCKET = {kind: b for b, kinds in BUCKETS.items() for kind in kinds}
 # Задача «в очереди» старше этого срока уже не выполнится (перезапуск, сбой) — лимит она больше не держит.
 STALE_QUEUED = timedelta(hours=2)
 
@@ -27,26 +33,25 @@ def _aware(dt: datetime | None) -> datetime | None:
     return dt if dt is None or dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def video_of(target: str) -> str:
-    return (target or "")[:11]
+def bucket_of(kind: str) -> str | None:
+    return KIND_BUCKET.get(kind)
 
 
 _VID = func.substr(Job.target, 1, 11)
+_IS_BONUS = exists().where(BonusSpend.job_id == Job.id)
 
 
-def _counted(user_id: int):
-    """Задачи пользователя, которые держат лимит: выполненные и свежие в очереди."""
+def _counted(user_id: int, bucket: str):
+    """Задачи пользователя в этом счётчике, которые держат лимит: выполненные и свежие в очереди."""
     fresh = utcnow() - STALE_QUEUED
-    return (Job.user_id == user_id, Job.kind.in_(VIDEO_KINDS),
+    return (Job.user_id == user_id, Job.kind.in_(BUCKETS[bucket]),
             (Job.status == "done") | ((Job.status == "queued") & (Job.created_at >= fresh)))
-
-
-_IS_BONUS = exists().where(JobBonus.job_id == Job.id)
 
 
 @dataclass
 class Denied:
     """Отказ по лимиту — из него собирается сообщение пользователю (app/texts.py)."""
+    bucket: str
     plan: plans.Plan
     limit: int
     used: int
@@ -59,21 +64,25 @@ class Denied:
 class Usage:
     plan: plans.Plan
     window_days: int
-    used: int                   # новых видео в текущем окне
-    reset_at: datetime | None   # None — окно ещё не открыто (ничего не потрачено)
-    bonus: int = 0              # бонусных видео, которые ещё можно потратить
+    used: dict[str, int]
+    reset_at: datetime | None                      # None — окно ещё не открыто (ничего не потрачено)
+    bonus: dict[str, int] = field(default_factory=dict)          # сколько бонусов осталось
+    bonus_expires: dict[str, datetime | None] = field(default_factory=dict)  # когда сгорает ближайший
 
-    @property
-    def limit(self) -> int | None:
-        return self.plan.videos
+    def limit(self, bucket: str) -> int | None:
+        return self.plan.limit(bucket)
 
-    def left(self) -> int | None:
+    def left(self, bucket: str) -> int | None:
         """Осталось в окне (без бонусов)."""
-        return None if self.limit is None else max(0, self.limit - self.used)
+        lim = self.limit(bucket)
+        return None if lim is None else max(0, lim - self.used[bucket])
 
-    def total_left(self) -> int | None:
-        left = self.left()
-        return None if left is None else left + self.bonus
+    def bonus_left(self, bucket: str) -> int:
+        return self.bonus.get(bucket, 0)
+
+    def total_left(self, bucket: str) -> int | None:
+        left = self.left(bucket)
+        return None if left is None else left + self.bonus_left(bucket)
 
 
 async def _active_window(s, user_id: int) -> UsageWindow | None:
@@ -81,35 +90,54 @@ async def _active_window(s, user_id: int) -> UsageWindow | None:
     return win if win and _aware(win.ends_at) > utcnow() else None
 
 
-async def known(s, user_id: int, video_id: str) -> bool:
-    """Это видео человек уже обрабатывал — дальнейшие действия с ним лимит не тратят."""
-    q = select(Job.id).where(*_counted(user_id), _VID == video_id[:11]).limit(1)
+async def known(s, user_id: int, bucket: str, video_id: str) -> bool:
+    """С этим видео человек уже делал это действие — повтор лимит не тратит."""
+    q = select(Job.id).where(*_counted(user_id, bucket), _VID == video_id[:11]).limit(1)
     return (await s.execute(q)).first() is not None
 
 
-async def _used(s, user_id: int, since: datetime) -> int:
-    """Сколько новых видео в окне: обработанные с его начала, кроме уже знакомых раньше и оплаченных бонусом."""
-    before = select(_VID).where(*_counted(user_id), Job.created_at < since)
-    by_bonus = select(_VID).where(*_counted(user_id), _IS_BONUS)
+async def _used(s, user_id: int, bucket: str, since: datetime) -> int:
+    """Сколько новых видео в окне: с его начала, кроме знакомых раньше и оплаченных бонусом."""
+    before = select(_VID).where(*_counted(user_id, bucket), Job.created_at < since)
+    by_bonus = select(_VID).where(*_counted(user_id, bucket), _IS_BONUS)
     q = select(func.count(func.distinct(_VID))).where(
-        *_counted(user_id), Job.created_at >= since, _VID.not_in(before), _VID.not_in(by_bonus))
+        *_counted(user_id, bucket), Job.created_at >= since, _VID.not_in(before), _VID.not_in(by_bonus))
     return (await s.execute(q)).scalar_one()
 
 
-async def bonus_left(s, user_id: int) -> int:
-    """Начислено бонусных видео минус потрачено (задачи с JobBonus, которые выполнены или ещё в работе)."""
-    granted = (await s.execute(select(func.coalesce(func.sum(BonusGrant.videos), 0))
-                               .where(BonusGrant.user_id == user_id))).scalar_one()
-    if not granted:
-        return 0
-    spent = (await s.execute(select(func.count()).select_from(Job).where(*_counted(user_id), _IS_BONUS))).scalar_one()
-    return max(0, int(granted) - spent)
+# ---------- бонусы ----------
+
+async def packs(s, user_id: int, bucket: str | None = None, live_only: bool = True) -> list[tuple[BonusPack, int]]:
+    """Пачки бонусов и сколько в каждой осталось: [(пачка, остаток)], сначала те, что сгорают раньше."""
+    fresh = utcnow() - STALE_QUEUED
+    spent = (select(func.count()).select_from(BonusSpend).join(Job, Job.id == BonusSpend.job_id)
+             .where(BonusSpend.pack_id == BonusPack.id,
+                    (Job.status == "done") | ((Job.status == "queued") & (Job.created_at >= fresh)))
+             .scalar_subquery())
+    q = select(BonusPack, spent).where(BonusPack.user_id == user_id)
+    if bucket:
+        q = q.where(BonusPack.kind == bucket)
+    if live_only:
+        q = q.where((BonusPack.expires_at.is_(None)) | (BonusPack.expires_at > utcnow()))
+    rows = [(p, max(0, p.amount - int(n))) for p, n in (await s.execute(q)).all()]
+    far = datetime.max.replace(tzinfo=timezone.utc)
+    return sorted(rows, key=lambda r: (_aware(r[0].expires_at) or far, r[0].id))
 
 
-async def grant_bonus(s, user_id: int, videos: int, reason: str) -> None:
-    if videos:
-        s.add(BonusGrant(user_id=user_id, videos=videos, reason=reason[:32]))
-        await s.flush()
+async def bonus_left(s, user_id: int, bucket: str) -> int:
+    return sum(left for _, left in await packs(s, user_id, bucket))
+
+
+async def grant(s, user_id: int, bucket: str, amount: int, reason: str, days: int | None = None,
+                campaign_id: int | None = None) -> BonusPack | None:
+    """Начислить бонус. days=None — бессрочно."""
+    if not amount or bucket not in BONUS_BUCKETS:
+        return None
+    p = BonusPack(user_id=user_id, kind=bucket, amount=amount, reason=reason[:48], campaign_id=campaign_id,
+                  expires_at=utcnow() + timedelta(days=days) if days else None)
+    s.add(p)
+    await s.flush()
+    return p
 
 
 async def _lock_user(s, user_id: int) -> None:
@@ -122,27 +150,33 @@ async def usage(s, settings: Settings, user_id: int, rt: runtime.Runtime | None 
     rt = rt or await runtime.load(s, settings)
     plan = await plans.plan_for(s, settings, user_id, rt)
     win = await _active_window(s, user_id)
-    used = await _used(s, user_id, _aware(win.started_at)) if win else 0
-    bonus = await bonus_left(s, user_id) if plan.videos is not None else 0
-    return Usage(plan, rt.limit_days, used, _aware(win.ends_at) if win else None, bonus)
+    used = {b: (await _used(s, user_id, b, _aware(win.started_at)) if win else 0) for b in BUCKETS}
+    u = Usage(plan, rt.limit_days, used, _aware(win.ends_at) if win else None)
+    if not plan.unlimited:
+        for b in BONUS_BUCKETS:
+            live = [(p, left) for p, left in await packs(s, user_id, b) if left > 0]
+            u.bonus[b] = sum(left for _, left in live)
+            u.bonus_expires[b] = _aware(live[0][0].expires_at) if live else None
+    return u
 
 
-async def available(s, settings: Settings, user_id: int) -> int | None:
-    """Сколько ещё новых видео можно: остаток окна плюс бонусы; None — без лимита."""
-    return (await usage(s, settings, user_id)).total_left()
+async def available(s, settings: Settings, user_id: int, bucket: str) -> int | None:
+    """Сколько ещё новых видео в этом счётчике: остаток окна плюс бонусы; None — без лимита."""
+    return (await usage(s, settings, user_id)).total_left(bucket)
 
 
-async def reserve(s, settings: Settings, user_id: int, video_id: str) -> Denied | None:
-    """Можно ли что-то сделать с этим видео. None — можно (задачу создаёт вызывающий в той же транзакции);
-    Denied — лимит новых видео исчерпан."""
+async def reserve(s, settings: Settings, user_id: int, bucket: str, video_id: str) -> Denied | None:
+    """Можно ли сделать это действие с этим видео. None — можно (задачу создаёт вызывающий в той же транзакции,
+    через repo.create_job); Denied — лимит исчерпан."""
     await _lock_user(s, user_id)
     u = await usage(s, settings, user_id)
-    lim = u.limit
-    if lim is None or await known(s, user_id, video_id):
+    lim = u.limit(bucket)
+    if lim is None or await known(s, user_id, bucket, video_id):
         return None
+    used = u.used[bucket]
     win = await s.get(UsageWindow, user_id)
     active = win if win and _aware(win.ends_at) > utcnow() else None
-    if u.used < lim:
+    if used < lim:
         now = utcnow()
         if active is None:  # первое новое видео в новом окне
             if win is None:
@@ -150,13 +184,15 @@ async def reserve(s, settings: Settings, user_id: int, video_id: str) -> Denied 
                 s.add(win)
             win.started_at, win.ends_at, win.notify = now, now + timedelta(days=u.window_days), False
             active = win
-        if u.used + 1 >= lim:
+        if used + 1 >= lim and bucket != "transcript":
             active.notify = True  # лимит окна выбран полностью — сообщим, когда обновится
         await s.flush()
         return None
-    if u.bonus > 0:  # лимит окна кончился — тратим бонус; repo.create_job пометит задачу как бонусную
-        s.info.setdefault("bonus_pending", set()).add((user_id, video_id[:11]))
-        return None
+    if bucket in BONUS_BUCKETS:
+        live = [p for p, left in await packs(s, user_id, bucket) if left > 0]
+        if live:  # лимит окна кончился — тратим бонус, который сгорает раньше всех
+            s.info.setdefault("bonus_pending", {})[(user_id, video_id[:11], bucket)] = live[0].id
+            return None
     if active:
         active.notify = True  # упёрся в лимит — сообщим, когда обновится
     ended = None
@@ -165,7 +201,7 @@ async def reserve(s, settings: Settings, user_id: int, video_id: str) -> Denied 
         if sub and utcnow() - timedelta(days=14) < _aware(sub.expires_at) <= utcnow():
             ended = _aware(sub.expires_at)
     await s.flush()
-    return Denied(u.plan, lim, u.used, u.reset_at, u.window_days, ended)
+    return Denied(bucket, u.plan, lim, used, u.reset_at, u.window_days, ended)
 
 
 async def reset_window(s, user_id: int) -> None:
@@ -174,3 +210,42 @@ async def reset_window(s, user_id: int) -> None:
     if win:
         await s.delete(win)
         await s.flush()
+
+
+# ---------- перенос старых бонусов ----------
+
+MIGRATION_KEY = "migr:limits_v2"
+OLD_LIMIT_KEYS = ("cfg:free_summaries", "cfg:free_downloads", "cfg:premium_summaries", "cfg:premium_downloads",
+                  "cfg:window_days", "cfg:free_videos", "cfg:premium_videos", "cfg:ref_bonus_videos",
+                  "cfg:ref_friend_videos")
+
+
+async def migrate(s) -> int:
+    """Один раз при запуске версии 1.22: забыть старые настройки лимитов (до 1.13 окно было 3 дня, в 1.13–1.21 лимит
+    был общий «на видео» — эти значения больше не подходят, действуют новые по умолчанию) и перенести несгоревшие
+    бонусы «на видео» в новые пачки:
+    каждое бонусное видео — конспект и скачивание, без срока (раньше обещали, что они не сгорают)."""
+    from app.db.models import BonusGrant, BotMeta, JobBonus
+    if await s.get(BotMeta, MIGRATION_KEY):
+        return 0
+    for key in OLD_LIMIT_KEYS:
+        row = await s.get(BotMeta, key)
+        if row:
+            await s.delete(row)
+    fresh = utcnow() - STALE_QUEUED
+    moved = 0
+    users = (await s.execute(select(BonusGrant.user_id).distinct())).scalars().all()
+    for uid in users:
+        granted = (await s.execute(select(func.coalesce(func.sum(BonusGrant.videos), 0))
+                                   .where(BonusGrant.user_id == uid))).scalar_one()
+        spent = (await s.execute(select(func.count()).select_from(JobBonus).join(Job, Job.id == JobBonus.job_id).where(
+            JobBonus.user_id == uid,
+            (Job.status == "done") | ((Job.status == "queued") & (Job.created_at >= fresh))))).scalar_one()
+        left = max(0, int(granted) - int(spent))
+        if left:
+            for b in BONUS_BUCKETS:
+                await grant(s, uid, b, left, "old_bonus")
+            moved += 1
+    s.add(BotMeta(key=MIGRATION_KEY, value=str(moved)))
+    await s.flush()
+    return moved

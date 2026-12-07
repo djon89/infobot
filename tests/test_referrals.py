@@ -10,13 +10,13 @@ from app import captions, library, limits, referrals, runtime
 from app.bot import handlers, invite, onboarding
 from app.config import Settings
 from app.db import repo
-from app.db.models import BonusGrant, Job, LibraryItem, Referral, UserProfile, Video
+from app.db.models import BonusPack, Job, LibraryItem, Referral, UserProfile, Video
 from app.services.downloader import DownloadedFile, chapter_list
 from app.worker import tasks
 from tests.fixtures_summary import SUMMARY
 from tests.helpers import buttons, cb, make_db, msg, tg_user
 
-ST = Settings(bot_token="1:x", owner_ids=[1], free_videos=2, free_channels=1)
+ST = Settings(bot_token="1:x", owner_ids=[1], free_summaries=2, free_downloads=2, free_channels=1)
 VID = "dQw4w9WgXcQ"
 
 
@@ -79,32 +79,33 @@ def _vid(i: int) -> str:
 
 async def test_bonus_spent_after_window_and_failed_job_returns_it(sm):
     async with sm() as s:
-        await limits.grant_bonus(s, 2, 2, "test")
-        for i in range(ST.free_videos):                                          # обычный лимит окна
-            assert await limits.reserve(s, ST, 2, _vid(i)) is None
+        await limits.grant(s, 2, "summary", 2, "test", days=30)
+        for i in range(ST.free_summaries):                                       # обычный лимит окна
+            assert await limits.reserve(s, ST, 2, "summary", _vid(i)) is None
             await repo.create_job(s, 2, _vid(i))
         u = await limits.usage(s, ST, 2)
-        assert u.left() == 0 and u.bonus == 2 and u.total_left() == 2
+        assert u.left("summary") == 0 and u.bonus_left("summary") == 2 and u.total_left("summary") == 2
         jobs = []
         for i in (10, 11):                                                       # дальше — бонусы
-            assert await limits.reserve(s, ST, 2, _vid(i)) is None
+            assert await limits.reserve(s, ST, 2, "summary", _vid(i)) is None
             jobs.append(await repo.create_job(s, 2, _vid(i)))
-            await repo.create_job(s, 2, f"{_vid(i)}:720:orig", kind="youtube_video")   # с ним же — бесплатно
+            await repo.create_job(s, 2, f"{_vid(i)}:1", kind="deep_dive")        # разбор того же видео — бесплатно
         await s.commit()
     async with sm() as s:
-        assert await limits.bonus_left(s, 2) == 0 and (await limits.usage(s, ST, 2)).used == 2
-        assert await limits.reserve(s, ST, 2, _vid(12)) is not None              # всё потрачено — отказ
+        assert await limits.bonus_left(s, 2, "summary") == 0
+        assert (await limits.usage(s, ST, 2)).used["summary"] == 2
+        assert await limits.reserve(s, ST, 2, "summary", _vid(12)) is not None   # всё потрачено — отказ
         await repo.finish_job(s, jobs[0].id, False, None, "сбой")               # неудачная задача бонус не тратит
         await s.commit()
     async with sm() as s:
-        assert await limits.bonus_left(s, 2) == 1
+        assert await limits.bonus_left(s, 2, "summary") == 1
 
 
 async def test_owner_unaffected_by_bonuses(sm):
     async with sm() as s:
-        await limits.grant_bonus(s, 1, 3, "test")
-        assert (await limits.usage(s, ST, 1)).bonus == 0                         # у владельца лимитов нет вовсе
-        assert await limits.reserve(s, ST, 1, _vid(1)) is None
+        await limits.grant(s, 1, "summary", 3, "test")
+        assert (await limits.usage(s, ST, 1)).bonus == {}                       # у владельца лимитов нет вовсе
+        assert await limits.reserve(s, ST, 1, "summary", _vid(1)) is None
 
 
 # ---------- приглашения ----------
@@ -112,28 +113,31 @@ async def test_owner_unaffected_by_bonuses(sm):
 async def test_invite_link_gift_and_reward_once(sm):
     code = referrals.code_for(2)
     m = await _start(sm, 3, f"ref_{code}")                                       # новый пользователь по ссылке
-    assert "Подарок от друга:</b> ещё 2 видео" in m.answer.await_args.args[0]
+    assert ("Подарок от друга:</b> ещё 2 конспекта и 2 скачивания сверх бесплатного лимита — действуют 30 дней"
+            in m.answer.await_args.args[0])
     async with sm() as s:
         ref = await s.get(Referral, 3)
         assert ref.inviter_id == 2 and ref.activated_at is None
         assert (await s.get(UserProfile, 3)).source == "ref"
-        assert (await limits.usage(s, ST, 3)).bonus == 2
-        assert await limits.bonus_left(s, 2) == 0                                # за «Старт» — ещё ничего
+        u = await limits.usage(s, ST, 3)
+        assert u.bonus == {"summary": 2, "download": 2} and u.bonus_expires["summary"]   # подарок со сроком
+        assert await limits.bonus_left(s, 2, "summary") == 0                     # за «Старт» — ещё ничего
 
     await _start(sm, 3, f"ref_{code}")                                           # повторный /start — без второго подарка
     async with sm() as s:
-        assert len((await s.execute(BonusGrant.__table__.select())).all()) == 1
+        assert len((await s.execute(BonusPack.__table__.select())).all()) == 2   # конспекты и скачивания
 
     bot = named_bot()
     ctx = {"bot": bot, "sessionmaker": sm, "settings": ST}
     await tasks._referral_activated(ctx, 3)                                       # друг сделал первый конспект
     assert bot.send_message.await_args.args[0] == 2
-    assert "вам 5 видео в подарок" in bot.send_message.await_args.args[1]
+    assert "вам 3 конспекта и 3 скачивания в подарок" in bot.send_message.await_args.args[1]
+    assert "действуют 30 дней" in bot.send_message.await_args.args[1]
     assert buttons(bot.send_message.await_args.kwargs["reply_markup"]) == ["inv"]
     await tasks._referral_activated(ctx, 3)                                       # второй раз — ничего
     assert bot.send_message.await_count == 1
     async with sm() as s:
-        assert await limits.bonus_left(s, 2) == 5
+        assert (await limits.bonus_left(s, 2, "summary"), await limits.bonus_left(s, 2, "download")) == (3, 3)
         assert await referrals.stats(s, 2) == (1, 1)
 
 
@@ -157,12 +161,14 @@ async def test_monthly_cap_and_switch_off(sm):
         rt = await runtime.load(s, ST)
         assert (await referrals.activate(s, ST, rt, 3))[1] is True
         assert (await referrals.activate(s, ST, rt, 4))[1] is False             # больше месячного предела — без бонуса
-        assert await limits.bonus_left(s, 2) == 5
-        await runtime.set_value(s, "ref_bonus_videos", "0")
+        assert await limits.bonus_left(s, 2, "summary") == 3
+        await runtime.set_value(s, "ref_bonus_summaries", "0")
+        assert referrals.enabled(await runtime.load(s, ST))                      # скачивания ещё дарим
+        await runtime.set_value(s, "ref_bonus_downloads", "0")
         rt = await runtime.load(s, ST)
         assert not referrals.enabled(rt)
         assert "Или бесплатно" not in __import__("app.texts", fromlist=["x"]).limit_denied(
-            limits.Denied((await limits.usage(s, ST, 3)).plan, 2, 2, None, 7), rt, "Europe/Moscow")
+            limits.Denied("summary", (await limits.usage(s, ST, 3)).plan, 2, 2, None, 7), rt, "Europe/Moscow")
 
 
 # ---------- конспект, которым поделились ----------
@@ -177,7 +183,7 @@ async def test_shared_summary_opens_for_new_user_without_limit(sm):
     assert "поделились" in m.answer.await_args.args[0] and "Подарок от друга" in m.answer.await_args.args[0]
     async with sm() as s:
         assert (await s.get(Referral, 3)).via == "share"
-        assert (await limits.usage(s, ST, 3)).used == 0                          # чужой конспект лимит не тратит
+        assert (await limits.usage(s, ST, 3)).used["summary"] == 0               # чужой конспект лимит не тратит
         assert len((await s.execute(LibraryItem.__table__.select())).all()) == 1
 
 
@@ -195,7 +201,7 @@ async def test_invite_command_and_limit_button(sm):
     m.bot = named_bot()
     await invite.invite_cmd(m, ST, sm)
     text, markup = m.answer.await_args.args[0], m.answer.await_args.kwargs["reply_markup"]
-    assert "https://t.me/seven_ideas_bot?start=ref_2" in text and "вам — <b>5 видео</b>" in text
+    assert "https://t.me/seven_ideas_bot?start=ref_2" in text and "вам — <b>3 конспекта и 3 скачивания</b>" in text
     assert url_buttons(markup)[0].startswith("https://t.me/share/url?url=https%3A%2F%2Ft.me%2Fseven_ideas_bot")
 
     c = cb("inv", uid=2)
@@ -204,7 +210,7 @@ async def test_invite_command_and_limit_button(sm):
     assert "ref_2" in c.message.answer.await_args.args[0]
 
     arq = AsyncMock()
-    for i in range(ST.free_videos):
+    for i in range(ST.free_downloads):
         await handlers.download_cb(cb(f"dl:{_vid(i)}:360:d", uid=2), ST, sm, arq)
     c = cb(f"dl:{_vid(9)}:360:d", uid=2)
     await handlers.download_cb(c, ST, sm, arq)
@@ -221,7 +227,7 @@ async def test_share_nudge_after_third_summary_not_too_often(sm):
     ctx = {"bot": bot, "sessionmaker": sm, "settings": ST}
     await tasks._share_nudge(ctx, 2, 10, VID, "Тест")
     text, markup = bot.send_message.await_args.args[1], bot.send_message.await_args.kwargs["reply_markup"]
-    assert "Отправьте его другу" in text and "вам — 5 видео" in text
+    assert "Отправьте его другу" in text and "вам — 3 конспекта и 3 скачивания" in text
     assert "start%3Dsum_dQw4w9WgXcQ_2" in url_buttons(markup)[0]
     assert [b.callback_data for row in markup.inline_keyboard for b in row if b.callback_data] == ["inv"]
     async with sm() as s:                                                         # ещё раз в нужный момент — но рано

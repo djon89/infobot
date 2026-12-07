@@ -68,5 +68,10 @@ def waiting(what: str, title: str | None) -> str:
             "d": f"⏳ Скачиваю видео{name}…"}[what]
 
 
-LIMIT_TEXT = ("⏳ У {name} закончился лимит новых видео на этой неделе. Продолжить можно в боте: "
+LIMIT_TEXT = ("⏳ У {name} закончился лимит {what} на этой неделе. Продолжить можно в боте: "
               "там видно, когда лимит обновится, и есть Премиум.")
+LIMIT_WHAT = {"s": "конспектов", "d": "скачиваний"}
+
+
+def limit_text(name: str, what: str) -> str:
+    return LIMIT_TEXT.format(name=name, what=LIMIT_WHAT[what])

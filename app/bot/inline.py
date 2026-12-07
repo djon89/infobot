@@ -78,13 +78,15 @@ def wanted(text: str | None) -> str | None:
 
 # ---------- что можно предложить ----------
 
+WHAT_BUCKET = {"s": "summary", "d": "download"}
+
 @dataclass
 class Offer:
     vid: str
     meta: VideoMeta
     summary: dict | None
     is_generated: bool
-    allowed: bool                  # лимит позволяет (или видео уже обработано этим человеком)
+    allowed: dict[str, bool]       # {"s": конспект, "d": скачивание} — лимит позволяет или видео уже было
     dl: downloads.DlOption
     ready_file: VideoFile | None   # готовый файл в нужном качестве (один, не частями)
     caption: str
@@ -99,7 +101,9 @@ async def _offer(bot, settings: Settings, sessionmaker, user, vid: str, redis=No
         ex = await s.get(VideoExtra, vid)
         rt = await runtime.load(s, settings)
         u = await limits.usage(s, settings, user.id, rt)
-        allowed = u.limit is None or (u.total_left() or 0) > 0 or await limits.known(s, user.id, vid)
+        allowed = {what: (u.total_left(bucket) is None or u.total_left(bucket) > 0
+                          or await limits.known(s, user.id, bucket, vid))
+                   for what, bucket in WHAT_BUCKET.items()}
         dl, _ = await downloads.options(s, settings, user.id, vid, sizes)
         ready = await repo.find_video_file(s, vid, dl.quality, dl.audio) if dl.cached else None
         await s.commit()
@@ -152,11 +156,11 @@ def _waiting_result(o: Offer, what: str, url: str | None) -> InlineQueryResultAr
                                     reply_markup=kb.inline_wait(url))
 
 
-def _limit_result(o: Offer, user, url: str | None) -> InlineQueryResultArticle:
+def _limit_result(o: Offer, user, url: str | None, what: str) -> InlineQueryResultArticle:
     return InlineQueryResultArticle(
-        id=f"lim:{o.vid}", title="⏳ Лимит новых видео на этой неделе закончился",
-        description="Видео, которые вы уже обрабатывали, по-прежнему доступны. Подробнее — в боте",
-        input_message_content=InputTextMessageContent(message_text=inline_msgs.LIMIT_TEXT.format(name=_who(user))),
+        id=f"lim:{what}:{o.vid}", title=f"⏳ Лимит {inline_msgs.LIMIT_WHAT[what]} на этой неделе закончился",
+        description="Уже сделанное по-прежнему доступно. Подробнее — в боте",
+        input_message_content=InputTextMessageContent(message_text=inline_msgs.limit_text(_who(user), what)),
         reply_markup=kb.inline_video(o.vid, url))
 
 
@@ -166,7 +170,7 @@ async def _use(bot, settings: Settings, sessionmaker, user, vid: str, what: str,
     """Готовый конспект или файл ушёл в чат — учесть как обработку видео (лимит, библиотека, приглашения)."""
     async with sessionmaker() as s:
         await repo.upsert_user(s, user)
-        if d := await limits.reserve(s, settings, user.id, vid):
+        if d := await limits.reserve(s, settings, user.id, WHAT_BUCKET[what], vid):
             await s.commit()
             return d
         target = vid if what == "s" else f"{vid}:{dl.quality}:{dl.audio}"
@@ -189,9 +193,9 @@ async def _start_job(bot, settings: Settings, sessionmaker, arq, user, vid: str,
     url = inline_msgs.open_url(username, vid, user.id)
     async with sessionmaker() as s:
         await repo.upsert_user(s, user)
-        if await limits.reserve(s, settings, user.id, vid):
+        if await limits.reserve(s, settings, user.id, WHAT_BUCKET[what], vid):
             await s.commit()
-            await inline_msgs.edit_text(bot, inline_id, inline_msgs.LIMIT_TEXT.format(name=_who(user)),
+            await inline_msgs.edit_text(bot, inline_id, inline_msgs.limit_text(_who(user), what),
                                         kb.inline_video(vid, url))
             return False
         target = vid if what == "s" else f"{vid}:{dl.quality}:{dl.audio}"
@@ -254,10 +258,10 @@ async def inline_query(q: InlineQuery, settings: Settings, sessionmaker, arq: Ar
     url = inline_msgs.open_url(username, o.vid, q.from_user.id)
 
     async def build(rich: bool) -> list:
-        if not o.allowed:
-            return [_limit_result(o, q.from_user, url)]
-        out = [_summary_result(o, url, f"cs:{o.vid}", rich) if o.summary else _waiting_result(o, "s", url)]
-        out.append(_ready_video_result(o, url) if o.ready_file else _waiting_result(o, "d", url))
+        out = [_limit_result(o, q.from_user, url, "s") if not o.allowed["s"]
+               else _summary_result(o, url, f"cs:{o.vid}", rich) if o.summary else _waiting_result(o, "s", url)]
+        out.append(_limit_result(o, q.from_user, url, "d") if not o.allowed["d"]
+                   else _ready_video_result(o, url) if o.ready_file else _waiting_result(o, "d", url))
         return out
     await answer(build)
 
@@ -285,8 +289,9 @@ async def inline_button(c: CallbackQuery, settings: Settings, sessionmaker, arq:
     username, _ = await referrals.bot_identity(c.bot)
     url = inline_msgs.open_url(username, vid, c.from_user.id)
     o = await _offer(c.bot, settings, sessionmaker, c.from_user, vid, arq)
-    if not o.allowed:  # сообщение общее — не портим его, а говорим только нажавшему
-        await c.answer("У вас закончился лимит новых видео на этой неделе. Подробнее — в боте.", show_alert=True)
+    if not o.allowed[what]:  # сообщение общее — не портим его, а говорим только нажавшему
+        await c.answer(f"У вас закончился лимит {inline_msgs.LIMIT_WHAT[what]} на этой неделе. Подробнее — в боте.",
+                       show_alert=True)
         return
     if what == "s" and o.summary:
         await _use(c.bot, settings, sessionmaker, c.from_user, vid, "s")
@@ -334,8 +339,8 @@ async def guest_message(m: Message, settings: Settings, sessionmaker, arq: ArqRe
     if what is None:
         await answer(_card_result(o, url))
         return
-    if not o.allowed:
-        await answer(_limit_result(o, user, url))
+    if not o.allowed[what]:
+        await answer(_limit_result(o, user, url, what))
         return
     if what == "s" and o.summary:
         await _use(bot, settings, sessionmaker, user, o.vid, "s")

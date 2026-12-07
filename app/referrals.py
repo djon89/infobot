@@ -8,7 +8,8 @@
 
 Бонус пригласившему начисляется, когда приглашённый обработал первое видео — конспект, расшифровка или
 скачивание (а не просто нажал «Старт»): так приглашения сложнее накрутить пустыми аккаунтами.
-Другу подарок — сразу при первом запуске. Бонусы — это видео сверх лимита, они не сгорают.
+Другу подарок — сразу при первом запуске. Бонусы — конспекты и скачивания сверх лимита; действуют bonus_days дней
+(по умолчанию 30), за несколько дней до сгорания бот напоминает.
 """
 import html
 import re
@@ -79,7 +80,7 @@ def summary_share_url(username: str, video_id: str, user_id: int, title: str) ->
 
 
 def enabled(rt) -> bool:
-    return bool(rt.ref_bonus_videos)
+    return bool(rt.ref_bonus_summaries or rt.ref_bonus_downloads)
 
 
 async def bot_identity(bot) -> tuple[str, str]:
@@ -95,6 +96,13 @@ async def bot_identity(bot) -> tuple[str, str]:
 
 # ---------- учёт ----------
 
+async def grant(s, rt, user_id: int, summaries: int, downloads: int, reason: str,
+                days: int | None = None, campaign_id: int | None = None) -> None:
+    """Начислить бонусы на конспекты и скачивания; срок — days дней (по умолчанию bonus_days из настроек)."""
+    days = days or rt.bonus_days or None
+    await limits.grant(s, user_id, "summary", summaries, reason, days, campaign_id)
+    await limits.grant(s, user_id, "download", downloads, reason, days, campaign_id)
+
 async def on_new_user(s, settings: Settings, rt, invitee_id: int, inviter_id: int | None, via: str) -> bool:
     """Новый пользователь пришёл по ссылке. True — запомнили приглашение и подарили бонус другу."""
     if not inviter_id or inviter_id == invitee_id or not await s.get(User, inviter_id):
@@ -102,7 +110,7 @@ async def on_new_user(s, settings: Settings, rt, invitee_id: int, inviter_id: in
     if await s.get(Referral, invitee_id):
         return False
     s.add(Referral(invitee_id=invitee_id, inviter_id=inviter_id, via=via))
-    await limits.grant_bonus(s, invitee_id, rt.ref_friend_videos, "ref_friend")
+    await grant(s, rt, invitee_id, rt.ref_friend_summaries, rt.ref_friend_downloads, "ref_friend")
     await s.flush()
     return True
 
@@ -120,7 +128,7 @@ async def activate(s, settings: Settings, rt, invitee_id: int) -> tuple[int, boo
     rewarded = enabled(rt) and month < rt.ref_month_cap
     if rewarded:
         ref.rewarded = True
-        await limits.grant_bonus(s, ref.inviter_id, rt.ref_bonus_videos, "ref_invite")
+        await grant(s, rt, ref.inviter_id, rt.ref_bonus_summaries, rt.ref_bonus_downloads, "ref_invite")
     total = (await s.execute(select(func.count()).select_from(Referral).where(
         Referral.inviter_id == ref.inviter_id, Referral.activated_at.is_not(None)))).scalar_one()
     await s.flush()
@@ -160,28 +168,33 @@ async def stats(s, user_id: int) -> tuple[int, int]:
 # ---------- тексты ----------
 
 def reward_text(rt) -> str:
-    from app.texts import n_videos
-    return n_videos(rt.ref_bonus_videos)
+    from app.texts import amounts
+    return amounts(rt.ref_bonus_summaries, rt.ref_bonus_downloads)
 
 
 def friend_gift_text(rt) -> str:
-    from app.texts import n_videos
-    return n_videos(rt.ref_friend_videos)
+    from app.texts import amounts
+    return amounts(rt.ref_friend_summaries, rt.ref_friend_downloads)
 
 
-def invite_message(rt, link: str, invited: int, active: int, bonus: int) -> str:
-    text = "🎁 <b>Приведите друга — получите видео бесплатно</b>\n\n"
+def _lasts(rt) -> str:
+    from app.texts import n_days
+    return f"действуют {n_days(rt.bonus_days)}" if rt.bonus_days else "не сгорают"
+
+
+def invite_message(rt, link: str, invited: int, active: int, bonus: str) -> str:
+    """bonus — строка о текущих бонусах (texts.bonus_status) или пусто."""
+    text = "🎁 <b>Приведите друга — получите бонусы</b>\n\n"
     if enabled(rt):
         text += (f"За каждого, кто придёт по вашей ссылке и обработает первое видео, вам — "
-                 f"<b>{reward_text(rt)}</b> сверх лимита: конспект, текст видео или скачивание — что угодно.")
-        if rt.ref_friend_videos:
-            text += f" Другу — {friend_gift_text(rt)} в подарок."
-        text += "\nБонусы тратятся, когда кончился обычный лимит, и не сгорают.\n\n"
+                 f"<b>{reward_text(rt)}</b> сверх лимита.")
+        if friend := friend_gift_text(rt):
+            text += f" Другу — {friend} в подарок."
+        text += f"\nБонусы тратятся, когда кончился обычный лимит, и {_lasts(rt)}.\n\n"
     text += (f"Ваша ссылка (нажмите, чтобы скопировать):\n<code>{html.escape(link)}</code>\n\n"
              f"Пришли по ссылке: {invited} · начали пользоваться: {active}")
     if bonus:
-        from app.texts import n_videos
-        text += f"\nВаши бонусы сейчас: {n_videos(bonus)}"
+        text += f"\nВаши бонусы сейчас: {bonus}"
     text += "\n\nУдобнее всего — кнопкой ниже: выберите чат, и ссылка уйдёт с готовым текстом."
     return text
 
@@ -189,7 +202,7 @@ def invite_message(rt, link: str, invited: int, active: int, bonus: int) -> str:
 def reward_message(rt, total: int) -> str:
     from app.texts import plural
     return (f"🎉 <b>Ваш друг начал пользоваться ботом</b> — вам {reward_text(rt)} в подарок.\n\n"
-            "Бонусы не сгорают: они тратятся, когда закончится обычный лимит. "
+            f"Бонусы тратятся, когда закончится обычный лимит, и {_lasts(rt)}. "
             f"Всего по вашей ссылке: {plural(total, 'друг', 'друга', 'друзей')}.")
 
 
@@ -197,8 +210,9 @@ def share_nudge_text(rt) -> str:
     text = ("📤 <b>Полезный конспект?</b> Отправьте его другу — кнопкой ниже, в любой чат. "
             "Друг откроет конспект в боте за пару секунд, без пересказа и ссылок на часовое видео.")
     if enabled(rt):
+        friend = friend_gift_text(rt)
         text += (f"\n\n🎁 Ссылка личная: когда друг начнёт пользоваться ботом, вам — {reward_text(rt)}"
-                 + (f", а ему — {friend_gift_text(rt)} в подарок." if rt.ref_friend_videos else "."))
+                 + (f", а ему — {friend} в подарок." if friend else "."))
     return text
 
 

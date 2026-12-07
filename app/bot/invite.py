@@ -3,7 +3,7 @@ from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton as B, InlineKeyboardMarkup, Message
 
-from app import limits, referrals, runtime
+from app import limits, referrals, runtime, texts
 from app.config import Settings
 from app.db import repo
 
@@ -16,7 +16,7 @@ async def _invite_view(bot, user, settings: Settings, sessionmaker):
         await repo.upsert_user(s, user)
         rt = await runtime.load(s, settings)
         invited, active = await referrals.stats(s, user.id)
-        bonus = await limits.bonus_left(s, user.id)
+        bonus = texts.bonus_status(await limits.usage(s, settings, user.id, rt), settings.default_tz)
         await s.commit()
     if not username:
         return "Не получилось собрать ссылку — попробуйте через минуту.", None

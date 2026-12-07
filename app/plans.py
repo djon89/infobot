@@ -16,9 +16,18 @@ SIM_PREFIX = "sim:"  # владелец смотрит на бота глаза�
 class Plan:
     key: str                  # free | premium | owner
     title: str
-    videos: int | None        # новых видео за окно; None — без лимита
+    summaries: int | None     # за окно; None — без лимита
+    downloads: int | None
+    transcripts: int | None   # тексты видео (скрытый лимит)
     max_quality: str | None   # None — любое
     channels: int | None
+
+    def limit(self, bucket: str) -> int | None:
+        return {"summary": self.summaries, "download": self.downloads, "transcript": self.transcripts}[bucket]
+
+    @property
+    def unlimited(self) -> bool:
+        return self.summaries is None
 
     @property
     def is_paid(self) -> bool:
@@ -27,10 +36,12 @@ class Plan:
 
 def build(rt: runtime.Runtime, key: str) -> Plan:
     if key == "owner":
-        return Plan("owner", "Владелец", None, None, None)
+        return Plan("owner", "Владелец", None, None, None, None, None)
     if key == "premium":
-        return Plan("premium", "Премиум", rt.premium_videos, None, rt.premium_channels)
-    return Plan("free", "Бесплатный", rt.free_videos, rt.free_quality, rt.free_channels)
+        return Plan("premium", "Премиум", rt.premium_summaries, rt.premium_downloads, rt.premium_transcripts, None,
+                    rt.premium_channels)
+    return Plan("free", "Бесплатный", rt.free_summaries, rt.free_downloads, rt.free_transcripts, rt.free_quality,
+                rt.free_channels)
 
 
 def _aware(dt: datetime | None) -> datetime | None:
