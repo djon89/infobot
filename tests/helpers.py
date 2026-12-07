@@ -1,4 +1,5 @@
 """Общие заготовки для тестов."""
+import os
 from unittest.mock import AsyncMock, MagicMock
 
 from sqlalchemy import event
@@ -28,9 +29,16 @@ def tg_user(uid: int = 1, username: str = "u"):
 
 
 async def make_db(users=(1,)):
-    """База в памяти с включённой проверкой внешних ключей и готовыми пользователями."""
-    engine = make_engine("sqlite+aiosqlite:///:memory:")
-    event.listen(engine.sync_engine, "connect", lambda c, _: c.execute("PRAGMA foreign_keys=ON"))
+    """База в памяти с включённой проверкой внешних ключей и готовыми пользователями.
+    TEST_DATABASE_URL=postgresql+asyncpg://… — прогнать тесты на PostgreSQL, как на сервере (таблицы пересоздаются)."""
+    url = os.environ.get("TEST_DATABASE_URL") or "sqlite+aiosqlite:///:memory:"
+    engine = make_engine(url)
+    if url.startswith("sqlite"):
+        event.listen(engine.sync_engine, "connect", lambda c, _: c.execute("PRAGMA foreign_keys=ON"))
+    else:
+        from app.db.models import Base
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
     await init_db(engine)
     sm = make_sessionmaker(engine)
     async with sm() as s:

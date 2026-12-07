@@ -347,3 +347,16 @@ class Campaign(Base):
     premium_days: Mapped[int] = mapped_column(Integer, default=0)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class RetentionSend(Base):
+    """Автосообщение для удержания (app/retention.py): кому, какой сценарий, когда, что подарили.
+    ok=False — не доставлено (человек заблокировал бота). Вернулся ли человек и заплатил ли — считается в отчёте
+    по задачам и платежам после sent_at."""
+    __tablename__ = "retention_sends"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), index=True)
+    scenario: Mapped[str] = mapped_column(String(32), index=True)
+    sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    gift: Mapped[str | None] = mapped_column(String(64))
+    ok: Mapped[bool] = mapped_column(Boolean, default=True)

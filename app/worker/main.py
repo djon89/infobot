@@ -13,6 +13,8 @@ from app.services.transcript.chain import TranscriptChain
 from app.services.transcript.yta import YTATranscriptProvider
 from app.telegram_client import make_bot
 
+from app.retention import tick as retention_tick
+
 from .maintenance import send_backup
 from .subs_tasks import (browse_channel, follow_channel, import_youtube, make_digest, notify_limit_resets, recent_videos,
                          poll_feeds, send_due_digests, sync_youtube_subs)
@@ -62,6 +64,7 @@ class WorkerSettings:
         cron(notify_limit_resets, minute=set(range(2, 60, 5)), timeout=280),  # «лимиты обновились»
         cron(sync_youtube_subs, hour={4}, minute={20}, timeout=1800),
         cron(send_backup, weekday={0}, hour={5}, minute={40}, timeout=600),  # копия базы владельцу
+        cron(retention_tick, minute={17}, timeout=1500),       # автосообщения для удержания и отчёт по понедельникам
     ]
     on_startup = startup
     on_shutdown = shutdown

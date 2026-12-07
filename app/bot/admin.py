@@ -17,7 +17,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton as B, InlineKeyboa
 from arq.connections import ArqRedis
 from sqlalchemy import func, select
 
-from app import billing, campaigns, costs, plans, referrals, runtime, texts
+from app import billing, campaigns, costs, plans, referrals, retention, runtime, texts
 from app.bot import elsewhere
 from app.changelog import VERSION
 from app.config import Settings
@@ -126,6 +126,7 @@ async def admin_view(s, settings: Settings, owner_id: int, bot=None):
         "/as free | premium | me — посмотреть глазами тарифа",
         "/stats — статистика и источники",
         "/links — рекламные ссылки для блогеров · /link new — создать",
+        "/retention — автосообщения: сценарии и что они дают (отчёт приходит по понедельникам)",
         "/costs — расходы за 30 дней: токены, трафик, на одного человека",
         "🧪 Конспект ×3 — кнопка в карточке видео и под конспектом: сравнить Opus, Sonnet и Haiku; "
         "затем «⚖️ Сравнить их» — Opus оценит их вслепую",
@@ -210,6 +211,17 @@ async def set_cmd(m: Message, command: CommandObject, settings: Settings, sessio
             return
         await s.commit()
     await m.answer(f"✅ <code>{args[0]}</code> = <b>{html.escape(str(value)) or '—'}</b>")
+
+
+@router.message(Command("retention"))
+async def retention_cmd(m: Message, settings: Settings, sessionmaker):
+    if not _is_owner(settings, m.from_user.id):
+        return
+    async with sessionmaker() as s:
+        rt = await runtime.load(s, settings)
+        text = await retention.report(s, days=7) + "\n\n" + retention.scenarios_text(rt)
+        month = await retention.report(s, days=30)
+    await m.answer(text + "\n\n" + month.split("\n\n")[0])
 
 
 # ---------- рекламные ссылки ----------
