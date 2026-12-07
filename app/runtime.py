@@ -19,7 +19,7 @@ QUALITY_CAPS = ("360", "480", "720", "1080", "best")
 
 @dataclass(frozen=True)
 class Opt:
-    kind: str            # int | choice | video | text
+    kind: str            # int | choice | video | text | models
     title: str
     lo: int = 0
     hi: int = 100000
@@ -54,6 +54,7 @@ OPTIONS: dict[str, Opt] = {
     "retention": Opt("choice", "Автосообщения для удержания (сценарии в /retention)", choices=("on", "off")),
     "pulse": Opt("choice", "Утренний отчёт «Пульс» (/pulse)", choices=("on", "off")),
     "pulse_hour": Opt("int", "В котором часу присылать «Пульс»", 0, 23),
+    "compare_models": Opt("models", "Модели для «🧪 Сравнить модели» через запятую (удобнее — кнопками в /models)"),
 }
 
 
@@ -104,6 +105,11 @@ def parse(key: str, raw: str):
         if not ids:
             raise ValueError("Пришлите ссылку на YouTube-видео.")
         return ids[0]
+    if opt.kind == "models":
+        from app.services.llm import catalog
+        if raw in ("", "-", "default"):
+            return catalog.DEFAULT
+        return ", ".join(catalog.parse_models(raw))
     return "" if raw in ("-", "off") else raw[:opt.hi if opt.hi < 100000 else 64]
 
 

@@ -146,7 +146,7 @@ def channel_button(video_id: str) -> B:
     return B(text="📺 Ещё видео канала", callback_data=f"chx:{video_id}")
 
 
-COMPARE_TEXT = "🧪 Конспект ×3 — сравнить модели"
+COMPARE_TEXT = "🧪 Сравнить модели"
 
 
 def video_card(video_id: str, dl, extras=(), has_summary: bool = False,
@@ -161,7 +161,7 @@ def video_card(video_id: str, dl, extras=(), has_summary: bool = False,
         *more,
         [B(text="🎚 Другое качество", callback_data=f"pick:{video_id}"), channel_button(video_id)],
     ]
-    if compare:  # только владельцу: один и тот же конспект от Opus, Sonnet и Haiku
+    if compare:  # только владельцу: один и тот же конспект от каждой модели из /models
         rows.insert(1, [B(text=COMPARE_TEXT, callback_data=f"s3:{video_id}")])
     if from_library:
         rows.append([B(text="📚 К библиотеке", callback_data="lib:a:0")])

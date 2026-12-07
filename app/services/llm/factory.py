@@ -3,12 +3,11 @@ from app.config import Settings
 from .anthropic_api import AnthropicProvider
 from .base import LLMError, LLMProvider
 from .claude_cli import ClaudeCliProvider
+from .openrouter import OpenRouterProvider
 
 # Чем выше ранг, тем сильнее модель, которой сделан конспект. Конспект в кэше отдаётся всем,
 # но если его делала модель слабее, чем положена тарифу, — он пересоздаётся.
 RANK_FREE, RANK_PREMIUM, RANK_OWNER = 1, 2, 3
-# Модели для сравнения у владельца («🧪 Конспект ×3»): (id, название)
-COMPARE_MODELS = (("claude-opus-5-5", "Opus 5.5"), ("claude-sonnet-5-5", "Sonnet 5.5"), ("claude-haiku-5-5", "Haiku 5.5"))
 
 
 def build_provider(name: str, s: Settings, model: str | None = None) -> LLMProvider:
@@ -18,6 +17,10 @@ def build_provider(name: str, s: Settings, model: str | None = None) -> LLMProvi
         return AnthropicProvider(s.anthropic_api_key, model or s.anthropic_model, s.anthropic_effort)
     if name == "claude_cli":
         return ClaudeCliProvider(model or s.claude_cli_model, s.claude_cli_timeout)
+    if name == "openrouter":
+        if not s.openrouter_api_key:
+            raise LLMError("нет ключа OpenRouter — как добавить, написано в /models.")
+        return OpenRouterProvider(s.openrouter_api_key, model)
     raise ValueError(f"Неизвестный LLM-провайдер: {name}")
 
 
@@ -50,8 +53,10 @@ class LLMRouter:
         return RANK_FREE
 
     def for_compare(self, model: str) -> LLMProvider:
-        """Конкретная модель для сравнения у владельца — через его провайдера (обычно подписка Claude Code,
-        где доступны Opus, Sonnet и Haiku), иначе через официальный API."""
+        """Конкретная модель для сравнения у владельца. «компания/модель» — через OpenRouter; Claude — через
+        провайдера владельца (обычно подписка Claude Code, где доступны Opus, Sonnet и Haiku), иначе через API."""
+        if "/" in model:
+            return self._get("openrouter", model)
         name = self._s.llm_provider_owner
         return self._get(name if name in ("claude_cli", "anthropic") else "anthropic", model)
 

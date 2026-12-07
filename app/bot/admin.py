@@ -4,6 +4,7 @@
 /grant, /revoke — выдать или снять Премиум                /refund — вернуть звёзды
 /reply — ответить пользователю от имени бота              /as — посмотреть на бота глазами тарифа
 /demo — выбрать видео-пример для новичков                 /testapi — проверить модели
+/models — какие модели сравнивать в «🧪 Сравнить модели» и цены OpenRouter
 /allow, /deny — пустить человека в закрытый бот или убрать из списка
 /tester — свои тестовые аккаунты: конспекты им делает ваша модель, лимиты — как у пользователей
 """
@@ -23,6 +24,7 @@ from app.changelog import VERSION
 from app.config import Settings
 from app.db import repo
 from app.db.models import BotMeta, Subscription, User, Video, utcnow
+from app.services.llm import catalog
 from app.services.summarizer import load_summary
 
 log = logging.getLogger(__name__)
@@ -129,7 +131,8 @@ async def admin_view(s, settings: Settings, owner_id: int, bot=None):
         "/links — рекламные ссылки для блогеров · /link new — создать",
         "/retention — автосообщения: сценарии и что они дают (отчёт приходит по понедельникам)",
         "/costs — расходы за 30 дней: токены, трафик, на одного человека",
-        "🧪 Конспект ×3 — кнопка в карточке видео и под конспектом: сравнить Opus, Sonnet и Haiku; "
+        "/models — какие модели сравнивать (Claude и OpenRouter) и сколько стоит конспект у каждой",
+        "🧪 Сравнить модели — кнопка в карточке видео и под конспектом: конспект от каждой модели из /models; "
         "затем «⚖️ Сравнить их» — Opus оценит их вслепую",
     ]
     if sim != "owner":
@@ -602,6 +605,57 @@ async def demo_cmd(m: Message, command: CommandObject, settings: Settings, sessi
         status = await m.answer("✅ Видео-пример выбран. Делаю для него конспект — после этого пример заработает.")
         await arq.enqueue_job("process_youtube", job_id=job.id, user_id=m.from_user.id, chat_id=m.chat.id,
                               video_id=vid, status_message_id=status.message_id)
+
+
+# ---------- модели для сравнения ----------
+
+async def _models_screen(settings: Settings, sessionmaker) -> tuple[str, InlineKeyboardMarkup]:
+    async with sessionmaker() as s:
+        rt = await runtime.load(s, settings)
+        tokens = await catalog.typical_tokens(s)
+    current = catalog.models_of(rt)
+    try:
+        models = await catalog.fetch()
+    except catalog.CatalogError:
+        log.warning("openrouter catalog is unavailable", exc_info=True)
+        models = None
+    text = catalog.view(models, current, tokens, bool(settings.openrouter_api_key), settings.usd_rub)
+    rows = catalog.buttons(models, current)
+    return text, InlineKeyboardMarkup(inline_keyboard=[[B(text=t, callback_data=d) for t, d in rows[i:i + 2]]
+                                                       for i in range(0, len(rows), 2)])
+
+
+@router.message(Command("models"))
+async def models_cmd(m: Message, settings: Settings, sessionmaker):
+    """Какие модели сравнивать в «🧪 Сравнить модели» и сколько стоит конспект у каждой (живые цены OpenRouter)."""
+    if not _is_owner(settings, m.from_user.id):
+        return
+    text, markup = await _models_screen(settings, sessionmaker)
+    await m.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@router.callback_query(F.data.startswith("cm:"))
+async def models_cb(c: CallbackQuery, settings: Settings, sessionmaker):
+    """Кнопка в /models: добавить модель в сравнение или убрать."""
+    if not _is_owner(settings, c.from_user.id):
+        await c.answer()
+        return
+    model = c.data.split(":", 1)[1]
+    async with sessionmaker() as s:
+        current = catalog.models_of(await runtime.load(s, settings))
+        try:
+            new = catalog.toggle(current, model)
+            await runtime.set_value(s, "compare_models", ", ".join(new))
+        except ValueError as e:
+            await c.answer(str(e), show_alert=True)
+            return
+        await s.commit()
+    await c.answer(("Добавлено: " if len(new) > len(current) else "Убрано: ") + catalog.title(model))
+    text, markup = await _models_screen(settings, sessionmaker)
+    try:
+        await c.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
+    except TelegramAPIError:
+        pass
 
 
 @router.message(Command("testapi"))

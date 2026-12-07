@@ -19,7 +19,8 @@ from app.db.models import (CompareRun, DownloadLog, Job, SectionDeepDive, UserPr
 from app.services.downloader import QUALITY_LABELS, DownloadError, human_size
 from app.services.llm.base import LLMError
 from app.services.splitter import split_media
-from app.services.llm.factory import COMPARE_MODELS, RANK_OWNER
+from app.services.llm import catalog
+from app.services.llm.factory import RANK_OWNER
 from app import byo_prompt, captions, downloads, library, limits, llm_usage, plans, referrals, render, runtime, texts
 from app.services.summarizer import deep_dive as llm_deep_dive
 from app.services import judge
@@ -280,24 +281,31 @@ def _spent(bucket: list[dict]) -> tuple[int, int, float]:
             sum(u["output_tokens"] for u in bucket), sum(u["cost_usd"] for u in bucket))
 
 
-def _compare_line(title: str, r: dict) -> str:
+def _compare_line(title: str, r: dict, model: str = "", rate: float = 0) -> str:
     if r.get("error"):
         return f"❌ <b>{title}</b> — {html.escape(r['error'])[:200]}"
     d = r["summary"]
     def k(n: int) -> str:
         return f"{n / 1000:.1f}".replace(".", ",")
     tokens = f"{k(r['in'])} тыс. → {k(r['out'])} тыс. токенов" if r["in"] else "токены не сообщены"
-    cost = f" · по API ${r['cost']:.3f}" if r["cost"] else ""
+    usd = f"${r['cost']:.3f}" if r["cost"] >= 0.01 else f"${r['cost']:.4f}"
+    rub = f" ≈ {catalog.rub(r['cost'], rate)}" if rate else ""
+    cost = (f" · {'OpenRouter' if catalog.is_openrouter(model) else 'по API'} {usd}{rub}" if r["cost"] else "")
     size = f"{len(json.dumps(d, ensure_ascii=False)):,}".replace(",", " ")
     return (f"✅ <b>{title}</b> — {r['sec']:.0f} с · {tokens}{cost} · идей {len(d.get('ideas') or [])}, "
             f"разделов {len(d.get('sections') or [])}, {size} знаков")
 
 
 async def compare_summaries(ctx, *, user_id: int, chat_id: int, video_id: str, status_message_id: int):
-    """«🧪 Конспект ×3» у владельца: один и тот же конспект от Opus, Sonnet и Haiku, каждый отдельным сообщением
-    с временем, токенами и ценой по API, и в конце — сводка для сравнения. Общий кэш конспектов не трогаем."""
+    """«🧪 Сравнить модели» у владельца: один и тот же конспект от каждой модели из /models (Claude и OpenRouter),
+    каждый отдельным сообщением с временем, токенами и ценой, и в конце — сводка для сравнения.
+    Общий кэш конспектов не трогаем."""
     from aiogram.types import InputRichBlockParagraph, RichTextBold, RichTextItalic
-    bot, sm = ctx["bot"], ctx["sessionmaker"]
+    bot, sm, settings = ctx["bot"], ctx["sessionmaker"], ctx["settings"]
+    async with sm() as db:
+        rt = await runtime.load(db, settings)
+    models = [(m, catalog.title(m)) for m in catalog.models_of(rt)]
+    rate = getattr(settings, "usd_rub", 0) or 0
     try:
         meta, transcript = await _get_transcript(ctx, video_id)
     except TranscriptError as e:
@@ -312,9 +320,9 @@ async def compare_summaries(ctx, *, user_id: int, chat_id: int, video_id: str, s
 
     async def progress():
         lines = [head, ""]
-        for model, title in COMPARE_MODELS:
+        for model, title in models:
             r = results.get(model)
-            lines.append(f"⏳ {title} — пишет…" if r is None else _compare_line(title, r))
+            lines.append(f"⏳ {title} — пишет…" if r is None else _compare_line(title, r, model, rate))
         await _status(bot, chat_id, status_message_id, "\n".join(lines))
 
     async def one(model: str, title: str):
@@ -335,7 +343,7 @@ async def compare_summaries(ctx, *, user_id: int, chat_id: int, video_id: str, s
         results[model] = r
         await progress()
         if r.get("summary"):
-            label = _compare_line(title, r).replace("<b>", "").replace("</b>", "")
+            label = _compare_line(title, r, model, rate).replace("<b>", "").replace("</b>", "")
             badge = InputRichBlockParagraph(type="paragraph", text=[
                 RichTextBold(type="bold", text=f"🧪 {title}"), " ",
                 RichTextItalic(type="italic", text=label.split(" — ", 1)[1])])
@@ -347,7 +355,7 @@ async def compare_summaries(ctx, *, user_id: int, chat_id: int, video_id: str, s
                 log.exception("compare: sending %s summary failed", model)
 
     await progress()
-    await asyncio.gather(*(one(m, t) for m, t in COMPARE_MODELS))
+    await asyncio.gather(*(one(m, t) for m, t in models))
     markup = None
     if sum(1 for r in results.values() if r.get("summary")) >= 2:  # есть что сравнивать — сохраняем для судьи
         async with sm() as db:
@@ -356,13 +364,16 @@ async def compare_summaries(ctx, *, user_id: int, chat_id: int, video_id: str, s
             await db.commit()
         markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
             text=f"⚖️ Сравнить их — оценит {JUDGE_TITLE}", callback_data=f"cj:{run.id}")]])
+    price_note = "Цена Claude — сколько этот конспект стоил бы через API; у вас он идёт по подписке Claude."
+    if any(catalog.is_openrouter(m) for m, _ in models):
+        price_note += " Цена OpenRouter — настоящая, списана с вашего счёта OpenRouter."
     await bot.send_message(chat_id, "\n".join([
-        head, "", *(_compare_line(t, results[m]) for m, t in COMPARE_MODELS), "",
+        head, "", *(_compare_line(t, results[m], m, rate) for m, t in models), "",
         "<i>Что сравнить: все ли главные мысли на месте, точны ли таймкоды, нет ли выдуманного, как читается текст. "
-        "Цена — сколько этот конспект стоил бы через API; у вас он идёт по подписке Claude.</i>"]), reply_markup=markup)
+        f"{price_note} Какие модели сравнивать — /models</i>"]), reply_markup=markup)
 
 
-JUDGE_MODEL, JUDGE_TITLE = COMPARE_MODELS[0]   # судья — самая сильная из моделей сравнения (Opus)
+JUDGE_MODEL, JUDGE_TITLE = catalog.JUDGE, catalog.title(catalog.JUDGE)   # судья — сильнейшая модель Claude
 MEDALS = ("🥇", "🥈", "🥉")
 
 
@@ -371,13 +382,12 @@ def _fmt_score(x: float) -> str:
 
 
 def _judge_text(meta, ranked: list[dict], verdict: str, history: dict[str, list[float]]) -> str:
-    titles = dict(COMPARE_MODELS)
     lines = [f"⚖️ <b>Оценка конспектов</b> · «{html.escape(meta.title)}»",
              f"<i>Оценивал {JUDGE_TITLE}. Модели были скрыты под буквами в случайном порядке — он не знал, "
              "где чей текст.</i>", ""]
     for i, r in enumerate(ranked):
         medal = MEDALS[i] if i < len(MEDALS) else "•"
-        lines.append(f"{medal} <b>{titles.get(r['model'], r['model'])}</b> — {_fmt_score(r['score'])} из 10 · "
+        lines.append(f"{medal} <b>{catalog.title(r['model'])}</b> — {_fmt_score(r['score'])} из 10 · "
                      + ("✅ хватит читателю" if r.get("enough") else "⚠️ читателю не хватит"))
         lines.append(" · ".join(f"{name} {max(1, min(10, int(r.get(k) or 0)))}"
                                 for k, (name, _) in judge.CRITERIA.items()))
@@ -401,7 +411,7 @@ def _judge_text(meta, ranked: list[dict], verdict: str, history: dict[str, list[
         avg = sorted(((sum(v) / len(v), m, len(v)) for m, v in history.items()), reverse=True)
         n = max(c for _, _, c in avg)
         lines.append(f"📊 За все сравнения ({n} видео): " + " · ".join(
-            f"{titles.get(m, m)} {_fmt_score(a)}" for a, m, _ in avg))
+            f"{catalog.title(m)} {_fmt_score(a)}" for a, m, _ in avg))
     lines.append("<i>Баллы: точность 30%, полнота 25%, польза 20%, язык 15%, таймкоды 10%.</i>")
     return "\n".join(lines)
 
@@ -414,7 +424,7 @@ async def judge_summaries(ctx, *, run_id: int, chat_id: int, status_message_id: 
         video = await db.get(Video, run.video_id) if run else None
     transcript = repo.video_transcript(video)
     if not run or transcript is None:
-        await _status(bot, chat_id, status_message_id, "❌ Сравнение устарело — нажмите «🧪 Конспект ×3» ещё раз.")
+        await _status(bot, chat_id, status_message_id, "❌ Сравнение устарело — нажмите «🧪 Сравнить модели» ещё раз.")
         return
     meta = VideoMeta(video.id, video.title, video.author)
     done = {m: r["summary"] for m, r in run.results.items() if r.get("summary")}
@@ -996,16 +1006,17 @@ SELF_TEST_SCHEMA = {
 
 async def self_test(ctx, *, chat_id: int, status_message_id: int):
     """Проверка моделей по кнопке в /admin: тот же способ запроса, каким делаются конспекты."""
-    router = ctx["llm"]
+    router, settings = ctx["llm"], ctx.get("settings")
     lines = ["🧪 <b>Проверка моделей</b>", ""]
     seen = {}
-    for key, title in (("owner", "Ваши конспекты"), ("free", "Бесплатный тариф"), ("premium", "Премиум")):
+
+    async def probe(get_llm, title: str):
         started = time.monotonic()
         try:
-            llm = router.for_plan(key)
+            llm = get_llm()
             if llm.name in seen:
                 lines.append(f"{seen[llm.name]} {title}: <code>{_esc(llm.name)}</code> — та же модель")
-                continue
+                return
             out = await asyncio.wait_for(
                 llm.complete_json("Отвечай строго по схеме.", "Верни ok=true и word=\"работает\".", SELF_TEST_SCHEMA), 120)
             mark = "✅" if out.get("ok") is True else "⚠️"
@@ -1016,8 +1027,19 @@ async def self_test(ctx, *, chat_id: int, status_message_id: int):
         except LLMError as e:
             lines.append(f"❌ {title}: {_esc(str(e))}")
         except Exception as e:  # noqa: BLE001
-            log.exception("self test %s failed", key)
+            log.exception("self test %s failed", title)
             lines.append(f"❌ {title}: {_esc(repr(e)[:200])}")
+
+    for key, title in (("owner", "Ваши конспекты"), ("free", "Бесплатный тариф"), ("premium", "Премиум")):
+        await probe(lambda key=key: router.for_plan(key), title)
+    if settings is not None and getattr(settings, "openrouter_api_key", None):
+        async with ctx["sessionmaker"]() as db:
+            rt = await runtime.load(db, settings)
+        picked = [m for m in catalog.models_of(rt) if catalog.is_openrouter(m)]
+        if picked:   # ключ OpenRouter проверяем на первой выбранной модели — запрос стоит доли копейки
+            await probe(lambda: router.for_compare(picked[0]), f"OpenRouter ({catalog.title(picked[0])})")
+        else:
+            lines.append("ℹ️ OpenRouter: ключ есть, модели для сравнения не выбраны — /models")
     lines += ["", "Если всё ✅ — конспекты для пользователей будут работать."]
     await _status(ctx["bot"], chat_id, status_message_id, "\n".join(lines))
 

@@ -104,6 +104,10 @@ class Settings(BaseSettings):
     anthropic_effort: Literal["low", "medium", "high"] = "medium"
     claude_cli_model: str = "opus"
     claude_cli_timeout: int = 600
+    # OpenRouter — модели других компаний (DeepSeek, Google, OpenAI…) для сравнения у владельца (/models)
+    openrouter_api_key: str | None = None
+    compare_models: str = "claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5"
+    usd_rub: float = 90.0           # курс доллара — только чтобы показывать цены в рублях
 
     # YouTube
     transcript_languages: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["ru", "en"])

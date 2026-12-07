@@ -19,12 +19,23 @@ PRICES = {
 ALIASES = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5"}
 TITLES = {"claude-opus-5-5": "Opus 5.5", "claude-sonnet-5-5": "Sonnet 5.5", "claude-haiku-5-5": "Haiku 5.5"}
 
+
+def title(model: str | None) -> str:
+    """Название для человека: «Opus 5.5»; у моделей OpenRouter — часть после «/»."""
+    mid = model_id(model)
+    return TITLES.get(mid) or mid.split("/", 1)[-1]
+
+
 _bucket: ContextVar[list | None] = ContextVar("llm_usage_bucket", default=None)
 
 
 def model_id(name: str | None) -> str:
-    """«opus», «anthropic:claude-opus-5-5», «claude-opus-5-5[1m]» → «claude-opus-5-5»."""
-    name = (name or "").split(":")[-1].split("[")[0].strip()
+    """«opus», «anthropic:claude-opus-5-5», «claude-opus-5-5[1m]» → «claude-opus-5-5».
+    Модели OpenRouter («компания/модель», в том числе «anthropic/claude-…») оставляем как есть."""
+    raw = (name or "").strip()
+    if "/" in raw:
+        return raw.removeprefix("openrouter:")[:64]
+    name = raw.split(":")[-1].split("[")[0].strip()
     if name in ALIASES:
         return ALIASES[name]
     for known in PRICES:
@@ -37,8 +48,12 @@ def model_id(name: str | None) -> str:
 
 
 def price(model: str, input_tokens: int, output_tokens: int, cache_read: int = 0, cache_write: int = 0) -> float:
-    """Стоимость по API в долларах. Запись в кэш стоит в 1,25 раза дороже обычного входа."""
-    inp, out, read = PRICES.get(model_id(model), PRICES["claude-opus-5-5"])
+    """Стоимость по API в долларах. Запись в кэш стоит в 1,25 раза дороже обычного входа.
+    Модели OpenRouter сами присылают цену запроса — по таблице их не считаем."""
+    mid = model_id(model)
+    if mid not in PRICES and "/" in mid:
+        return 0.0
+    inp, out, read = PRICES.get(mid, PRICES["claude-opus-5-5"])
     return (input_tokens * inp + cache_write * inp * 1.25 + cache_read * read + output_tokens * out) / 1_000_000
 
 

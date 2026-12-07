@@ -296,7 +296,7 @@ class LlmUsage(Base):
 
 
 class CompareRun(Base):
-    """«🧪 Конспект ×3» у владельца: конспекты разных моделей одного видео и (после «⚖️ Сравнить их») оценка судьи.
+    """«🧪 Сравнить модели» у владельца: конспекты разных моделей одного видео и (после «⚖️ Сравнить их») оценка судьи.
     results: {модель: {summary, sec, in, out, cost, error}}; judge: ответ судьи + mapping {буква: модель}."""
     __tablename__ = "compare_runs"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

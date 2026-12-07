@@ -231,12 +231,12 @@ async def _enqueue_transcript(o: Origin, settings: Settings, sessionmaker, arq: 
 
 @router.callback_query(F.data.startswith("s3:"))
 async def compare_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRedis):
-    """«🧪 Конспект ×3» (только владельцу): один и тот же конспект от Opus, Sonnet и Haiku — чтобы сравнить качество."""
+    """«🧪 Сравнить модели» (только владельцу): один и тот же конспект от каждой модели из /models."""
     if c.from_user.id not in settings.owner_ids:
         await c.answer()
         return
     vid = c.data.split(":", 1)[1]
-    await c.answer("Делаю три конспекта…")
+    await c.answer("Делаю конспекты разными моделями…")
     status = await c.message.answer("🧪 Сравнение моделей: получаю текст видео…")
     await arq.enqueue_job("compare_summaries", user_id=c.from_user.id, chat_id=c.message.chat.id, video_id=vid,
                           status_message_id=status.message_id)
@@ -244,7 +244,7 @@ async def compare_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: Ar
 
 @router.callback_query(F.data.startswith("cj:"))
 async def judge_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRedis):
-    """«⚖️ Сравнить их» (только владельцу): Opus сверяет три конспекта с текстом видео и оценивает по критериям."""
+    """«⚖️ Сравнить их» (только владельцу): Opus сверяет конспекты с текстом видео и оценивает по критериям."""
     if c.from_user.id not in settings.owner_ids:
         await c.answer()
         return
