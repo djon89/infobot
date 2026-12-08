@@ -1036,6 +1036,9 @@ async def self_test(ctx, *, chat_id: int, status_message_id: int):
             use_tiers(ctx["llm"], await runtime.load(db, settings))
     for key, title in (("owner", "Ваши конспекты"), ("free", "Бесплатный тариф"), ("premium", "Премиум")):
         await probe(lambda key=key: router.for_plan(key), title)
+    if settings is not None and not getattr(settings, "openrouter_api_key", None):
+        lines.append("ℹ️ Ключ OpenRouter: бот его не видит. Если вы его добавляли — повторите "
+                     "<code>bash deploy/setenv.sh OPENROUTER_API_KEY</code>: скрипт покажет, что сохранил")
     if settings is not None and getattr(settings, "openrouter_api_key", None):
         async with ctx["sessionmaker"]() as db:
             rt = await runtime.load(db, settings)

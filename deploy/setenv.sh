@@ -19,11 +19,28 @@ if ! [[ "$key" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
   [ "$guess" != "ИМЯ_НАСТРОЙКИ" ] && echo "Ключ остался в истории команд — удалить её: history -c"
   exit 1
 fi
+lower=$(echo "$key" | tr 'A-Z' 'a-z')
+if ! grep -Eq "^    ${lower}: " app/config.py; then
+  echo "Бот не знает настройку $key — возможно, опечатка. Ничего не сохранено."
+  echo "Пример правильной команды: bash deploy/setenv.sh OPENROUTER_API_KEY"
+  exit 1
+fi
 if [ $# -ge 2 ]; then
   val="$2"
 else
   read -r -s -p "Значение для $key (ввод не отображается): " val < /dev/tty; echo
 fi
+val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"   # пробелы по краям
+if [ -z "$val" ] && [ $# -lt 2 ]; then
+  echo "Пусто — ключ не вставился. Ничего не сохранено, запустите команду ещё раз и вставьте ключ"
+  echo "(в окне сервера вставка — правой кнопкой мыши или Ctrl+Shift+V)."
+  exit 1
+fi
+case "$key:$val" in
+  OPENROUTER_API_KEY:sk-or-*|ANTHROPIC_API_KEY:sk-ant-*) ;;
+  OPENROUTER_API_KEY:*) echo "Ключ OpenRouter должен начинаться с sk-or- — проверьте, что скопировали его целиком. Ничего не сохранено."; exit 1 ;;
+  ANTHROPIC_API_KEY:*) echo "Ключ Claude API должен начинаться с sk-ant- — проверьте, что скопировали его целиком. Ничего не сохранено."; exit 1 ;;
+esac
 [ -f .env ] || { echo "Нет файла .env — сначала установите бота (install.sh)"; exit 1; }
 KEY="$key" VAL="$val" python3 - <<'PY'
 import os
@@ -41,6 +58,7 @@ if not done:
 open(".env", "w").write("\n".join(out) + "\n")
 PY
 chmod 600 .env
-echo "Сохранено: $key. Перезапускаю бота…"
+if [ ${#val} -gt 12 ]; then shown="${val:0:9}…${val: -4} (${#val} символов)"; else shown="${val:-пусто}"; fi
+echo "Сохранено: $key = $shown. Перезапускаю бота…"
 docker compose up -d
 echo "Готово. Проверьте в боте: /admin"

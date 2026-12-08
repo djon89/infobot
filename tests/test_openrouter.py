@@ -310,6 +310,11 @@ async def test_self_test_checks_openrouter_key():
                               chat_id=1, status_message_id=2)
         text = bot.edit_message_text.await_args.args[0]
         assert "✅ OpenRouter (deepseek-v4-flash): <code>openrouter:deepseek</code>" in text
+        assert "бот его не видит" not in text
+        bot = AsyncMock()
+        await tasks.self_test({"bot": bot, "sessionmaker": sm, "settings": ST, "llm": router},
+                              chat_id=1, status_message_id=2)
+        assert "Ключ OpenRouter: бот его не видит" in bot.edit_message_text.await_args.args[0]
     finally:
         await engine.dispose()
 
@@ -327,7 +332,7 @@ def test_user_summaries_go_through_openrouter_without_claude_key():
 
     nothing = Settings(**TIERED)
     assert not factory.public_ready(nothing)
-    with pytest.raises(LLMError, match="нет ключа API"):
+    with pytest.raises(LLMError, match="нет ключа Claude API или OpenRouter"):
         LLMRouter(nothing).for_plan("free")
 
     only_or = Settings(**TIERED, openrouter_api_key="sk-or-x")

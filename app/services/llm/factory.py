@@ -65,7 +65,7 @@ def public_ready(s: Settings, overrides: dict | None = None) -> bool:
 def build_provider(name: str, s: Settings, model: str | None = None) -> LLMProvider:
     if name == "anthropic":
         if not s.anthropic_api_key:
-            raise LLMError("конспекты для этого пользователя пока не настроены (нет ключа API).")
+            raise LLMError("конспекты для этого пользователя пока не настроены (нет ключа Claude API или OpenRouter).")
         return AnthropicProvider(s.anthropic_api_key, model or s.anthropic_model, s.anthropic_effort)
     if name == "claude_cli":
         return ClaudeCliProvider(model or s.claude_cli_model, s.claude_cli_timeout)
