@@ -244,8 +244,10 @@ def view(models: list[ORModel] | None, current: list[str], tokens: tuple[int, in
                   "1. Зайдите на openrouter.ai, войдите (через Google) → Credits → пополните на $5–10 "
                   "(российские карты не принимают — можно криптовалютой).",
                   "2. Keys → Create Key → скопируйте ключ (начинается с sk-or-).",
-                  "3. На сервере: <code>cd /opt/infobot && bash deploy/setenv.sh OPENROUTER_API_KEY</code> — "
-                  "вставьте ключ и нажмите Enter. Бот перезапустится сам."]
+                  "3. На сервере выполните команду <b>как есть</b>, ключ в неё не вставляйте: "
+                  "<code>cd /opt/infobot && bash deploy/setenv.sh OPENROUTER_API_KEY</code>",
+                  "4. Скрипт спросит «Значение для OPENROUTER_API_KEY» — вставьте ключ (на экране он не появится) "
+                  "и нажмите Enter. Бот перезапустится сам."]
     while len("\n".join(lines)) > 4000:          # предел сообщения Telegram — убираем самые дорогие строки
         last = max(i for i, x in enumerate(lines) if x.startswith("• ") and "<code>" in x)
         del lines[last]

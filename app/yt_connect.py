@@ -26,7 +26,7 @@ OWNER_SETUP = (
     "пользователи, а доступ будет слетать через 7 дней.\n"
     "5. Clients → Create client → тип <b>TVs and Limited Input devices</b> → Create. Скопируйте Client ID "
     "и Client secret.\n"
-    "6. На сервере по очереди (каждая команда спросит значение):\n"
+    "6. На сервере по очереди — команду копируйте целиком, значение в неё не вставляйте: после Enter скрипт сам попросит значение:\n"
     "<code>cd /opt/infobot && bash deploy/setenv.sh GOOGLE_CLIENT_ID</code>\n"
     "<code>cd /opt/infobot && bash deploy/setenv.sh GOOGLE_CLIENT_SECRET</code>\n\n"
     "После этого кнопка «🔗 Подключить YouTube» появится у пользователей сама.\n\n"

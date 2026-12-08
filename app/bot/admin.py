@@ -684,7 +684,7 @@ CARD_SETUP = (
     "Как подключить (один раз):\n"
     "1. Личный кабинет CloudPayments → «Сайты» → ваш сайт → «Настройки». Скопируйте <b>Public ID</b> "
     "и <b>Пароль для API</b>.\n"
-    "2. На сервере по очереди (вставьте значение и нажмите Enter):\n"
+    "2. На сервере по очереди — команду копируйте целиком, ключ в неё не вставляйте: после Enter скрипт сам попросит ключ (на экране он не появится), вставьте и нажмите Enter:\n"
     "<code>cd /opt/infobot && bash deploy/setenv.sh CLOUDPAYMENTS_PUBLIC_ID</code>\n"
     "<code>bash deploy/setenv.sh CLOUDPAYMENTS_API_SECRET</code>\n"
     "Бот перезапустится сам, в /premium появится кнопка «💳 Картой».\n"

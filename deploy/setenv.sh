@@ -7,7 +7,18 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 [ $# -ge 1 ] || { echo "Использование: bash deploy/setenv.sh ИМЯ_НАСТРОЙКИ [значение]"; exit 1; }
 key="$1"
-[[ "$key" =~ ^[A-Z][A-Z0-9_]*$ ]] || { echo "Имя настройки — заглавные латинские буквы, цифры и _ (например ANTHROPIC_API_KEY)"; exit 1; }
+if ! [[ "$key" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+  case "$key" in
+    sk-or-*) guess="OPENROUTER_API_KEY" ;;
+    sk-ant-*) guess="ANTHROPIC_API_KEY" ;;
+    *) guess="ИМЯ_НАСТРОЙКИ" ;;
+  esac
+  echo "Похоже, вы вставили само значение вместо имени настройки — ничего не сохранено."
+  echo "Сначала команда с ИМЕНЕМ, ключ скрипт спросит следующим шагом:"
+  echo "  bash deploy/setenv.sh $guess"
+  [ "$guess" != "ИМЯ_НАСТРОЙКИ" ] && echo "Ключ остался в истории команд — удалить её: history -c"
+  exit 1
+fi
 if [ $# -ge 2 ]; then
   val="$2"
 else
