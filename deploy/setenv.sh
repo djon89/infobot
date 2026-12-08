@@ -60,5 +60,6 @@ PY
 chmod 600 .env
 if [ ${#val} -gt 12 ]; then shown="${val:0:9}…${val: -4} (${#val} символов)"; else shown="${val:-пусто}"; fi
 echo "Сохранено: $key = $shown. Перезапускаю бота…"
-docker compose up -d
+# --force-recreate: Docker не всегда замечает, что изменился .env, и оставляет бота со старыми настройками
+docker compose up -d --no-deps --force-recreate bot worker worker-dl
 echo "Готово. Проверьте в боте: /admin"
