@@ -10,6 +10,7 @@
 """
 import html
 import logging
+from datetime import timedelta
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
@@ -18,13 +19,13 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton as B, InlineKeyboa
 from arq.connections import ArqRedis
 from sqlalchemy import func, select
 
-from app import billing, campaigns, costs, plans, pulse, referrals, retention, runtime, texts
+from app import billing, campaigns, card_pay, costs, plans, pulse, referrals, retention, runtime, texts, yt_connect
 from app.bot import elsewhere
 from app.changelog import VERSION
 from app.config import Settings
 from app.db import repo
-from app.db.models import BotMeta, Subscription, User, Video, utcnow
-from app.services.llm import catalog
+from app.db.models import BotMeta, CardOrder, Payment, Subscription, User, Video, utcnow
+from app.services.llm import catalog, factory
 from app.services.summarizer import load_summary
 
 log = logging.getLogger(__name__)
@@ -77,16 +78,28 @@ async def _elsewhere_line(bot, guest_status: str | None = None) -> str | None:
     return "\n".join(lines)
 
 
+def _tiers(settings: Settings, rt) -> list[tuple[str, str, bool]]:
+    """(тариф, модель, через OpenRouter?) — какой моделью сейчас делаются конспекты пользователей."""
+    over = factory.tier_overrides(rt)
+    out = []
+    for key, name in (("free", "Бесплатный"), ("premium", "Премиум")):
+        model = factory.tier_model(settings, key, over)
+        out.append((name, model, factory.public_route(settings, model)[0] == "openrouter"))
+    return out
+
+
+def _tier_desc(settings: Settings, rt, key: str) -> str:
+    _, model, via_or = _tiers(settings, rt)[0 if key == "free" else 1]
+    return f"<b>{html.escape(catalog.title(model))}</b>" + (" через OpenRouter" if via_or else "")
+
+
 async def admin_view(s, settings: Settings, owner_id: int, bot=None):
     rt = await runtime.load(s, settings)
     users = (await s.execute(select(func.count()).select_from(User))).scalar_one()
     premium = (await s.execute(select(func.count()).select_from(Subscription)
                                .where(Subscription.expires_at > utcnow()))).scalar_one()
     public = rt.access_mode == "public"
-    api_needed = settings.llm_provider_public == "anthropic"
-    api_ok = bool(settings.anthropic_api_key) or not api_needed
-    free_model = settings.anthropic_model_free or settings.anthropic_model
-    prem_model = settings.anthropic_model_premium or settings.anthropic_model
+    api_ok = factory.public_ready(settings, factory.tier_overrides(rt))
     proxy_ok = bool((settings.webshare_proxy_username and settings.webshare_proxy_password) or settings.generic_proxy_url)
     demo_ok = False
     if rt.demo_video_id:
@@ -100,16 +113,20 @@ async def admin_view(s, settings: Settings, owner_id: int, bot=None):
         + ("" if public else f" (в списке: {len(await runtime.allowed_ids(s)) + len(set(settings.allowlist_ids))})"),
         f"👥 Пользователей: {users}, с Премиумом: {premium}, тестовых аккаунтов: {len(await runtime.tester_ids(s))}", "",
         "<b>Готовность к запуску</b>",
-        f"{_mark(api_ok)} Ключ Claude API (нейросеть) для конспектов другим людям" + ("" if api_ok else
-            " — без него они получат только текст видео. Вам и тестовым аккаунтам /tester конспекты приходят. "
-            "Это не коды Telegram с my.telegram.org"),
+        f"{_mark(api_ok)} Нейросеть для конспектов другим людям (ключ Claude API или OpenRouter)" + ("" if api_ok else
+            " — без ключа они получат только текст видео. Вам и тестовым аккаунтам /tester конспекты приходят. "
+            "Как добавить ключ OpenRouter — в /models"),
         f"{_mark(proxy_ok, warn=True)} Прокси для текста видео" + ("" if proxy_ok else " — YouTube может блокировать сервер"),
+        f"{_mark(yt_connect.ready(settings), warn=True)} Подключение YouTube-аккаунта (все подписки сразу)"
+        + ("" if yt_connect.ready(settings) else " — нет ключей Google, как настроить: /import"),
         _big_files_line(settings),
         *([line] if bot is not None and (line := await _elsewhere_line(
             bot, (row.value if (row := await s.get(BotMeta, elsewhere.GUEST_STATUS_KEY)) else None))) else []),
         f"{_mark(demo_ok, warn=True)} Видео-пример для новичков" + ("" if demo_ok else " — задайте: /demo ссылка"),
         f"{_mark(bool(rt.support_contact), warn=True)} Контакт поддержки" + (f": {html.escape(rt.support_contact)}" if rt.support_contact else " — /set support_contact @ваш_ник"),
-        "⭐ Оплата звёздами: настройка не нужна, но проверьте её тестовой покупкой — /as free, затем /premium", "",
+        "⭐ Оплата звёздами: настройка не нужна, но проверьте её тестовой покупкой — /as free, затем /premium",
+        f"{_mark(card_pay.ready(settings), warn=True)} Оплата картой (CloudPayments)"
+        + (" — подключена, проверить: /cardpay" if card_pay.ready(settings) else " — не подключена, как подключить: /cardpay"), "",
         "<b>Тарифы</b> (лимиты за " + texts.period(rt.limit_days) + "; повтор с тем же видео — бесплатно; "
         f"бонусы живут {texts.n_days(rt.bonus_days)})",
         f"🆓 Бесплатный: {texts.amounts(rt.free_summaries, rt.free_downloads)} (+ скрыто: "
@@ -117,13 +134,15 @@ async def admin_view(s, settings: Settings, owner_id: int, bot=None):
         f"{texts.n_channels(rt.free_channels)}",
         f"⭐ Премиум: {texts.amounts(rt.premium_summaries, rt.premium_downloads)} (+ {rt.premium_transcripts} текстов), "
         f"{texts.n_channels(rt.premium_channels)} — {texts.price(rt)}",
-        f"🤖 Модели: бесплатный — <code>{free_model}</code>, Премиум — <code>{prem_model}</code>", "",
+        f"🤖 Модели: бесплатный — {_tier_desc(settings, rt, 'free')}, Премиум — {_tier_desc(settings, rt, 'premium')}"
+        " · сменить и сравнить цены: /models", "",
         "<b>Команды</b>",
         "/allow id · /deny id — пустить в закрытый бот или убрать",
         "/tester id — ваш тестовый аккаунт: доступ и конспекты вашей моделью",
         "/set — изменить лимиты и цену",
         "/grant id [дней] · /revoke id — Премиум вручную",
         "/refund id — вернуть звёзды · /reply id текст — ответить",
+        "/cardpay — оплата картой (CloudPayments): подключить и проверить",
         "/demo ссылка — видео-пример · /testapi — проверить модели",
         "/as free | premium | me — посмотреть глазами тарифа",
         "/pulse — пульс за вчера: новые, воронка, источники, когорты, деньги (приходит каждое утро)",
@@ -174,8 +193,8 @@ async def admin_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqR
             new = "allowlist" if rt.access_mode == "public" else "public"
             await runtime.set_value(s, "access_mode", new)
             note = "Бот открыт для всех" if new == "public" else "Бот закрыт (подписчики Премиума сохраняют доступ)"
-            if new == "public" and settings.llm_provider_public == "anthropic" and not settings.anthropic_api_key:
-                note = "Бот открыт, но ключа API нет: люди получат только текст видео, без конспекта."
+            if new == "public" and not factory.public_ready(settings, factory.tier_overrides(rt)):
+                note = "Бот открыт, но ключа API нет: люди получат только текст видео, без конспекта. Ключ — /models."
         text, kb = await admin_view(s, settings, c.from_user.id, c.bot)
         await s.commit()
     await c.answer(note, show_alert=bool(note and "ключа API нет" in note))
@@ -387,7 +406,8 @@ async def refund_cmd(m: Message, command: CommandObject, settings: Settings, ses
         pay = await billing.last_payment(s, user.id) if user else None
         charge_id = args[1] if len(args) > 1 else (pay.charge_id if pay else None)
         if not user or not charge_id:
-            await m.answer("Не нашёл платежей этого пользователя. Формат: <code>/refund 123456789</code>")
+            await m.answer("Не нашёл оплат звёздами у этого пользователя. Формат: <code>/refund 123456789</code>\n"
+                           "Оплату картой возвращают в личном кабинете CloudPayments, затем <code>/revoke id</code>.")
             return
         sub = await s.get(Subscription, user.id)
         stopped = await _stop_renewal(m.bot, user.id, sub)  # сначала выключаем автопродление, чтобы не списалось снова
@@ -456,7 +476,7 @@ async def allow_cmd(m: Message, command: CommandObject, settings: Settings, sess
                      + " — по @нику находятся только те, кто уже писал боту. Нужен числовой ID.")
     if added and rt.access_mode == "public":
         lines.append("Бот сейчас открыт для всех — эти люди и так могут им пользоваться.")
-    if added and settings.llm_provider_public == "anthropic" and not settings.anthropic_api_key:
+    if added and not factory.public_ready(settings, factory.tier_overrides(rt)):
         lines.append("⚠️ Ключа API нет: конспекты им не придут, только текст видео. Подключите ключ — см. /admin.")
     await m.answer("\n".join(lines))
     for uid in added:  # если человек уже писал боту — сообщим, что можно пользоваться
@@ -619,7 +639,8 @@ async def _models_screen(settings: Settings, sessionmaker) -> tuple[str, InlineK
     except catalog.CatalogError:
         log.warning("openrouter catalog is unavailable", exc_info=True)
         models = None
-    text = catalog.view(models, current, tokens, bool(settings.openrouter_api_key), settings.usd_rub)
+    text = catalog.view(models, current, tokens, bool(settings.openrouter_api_key), settings.usd_rub,
+                        tiers=_tiers(settings, rt))
     rows = catalog.buttons(models, current)
     return text, InlineKeyboardMarkup(inline_keyboard=[[B(text=t, callback_data=d) for t, d in rows[i:i + 2]]
                                                        for i in range(0, len(rows), 2)])
@@ -656,6 +677,49 @@ async def models_cb(c: CallbackQuery, settings: Settings, sessionmaker):
         await c.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
     except TelegramAPIError:
         pass
+
+
+CARD_SETUP = (
+    "💳 <b>Оплата картой через CloudPayments</b>\n\n"
+    "Как подключить (один раз):\n"
+    "1. Личный кабинет CloudPayments → «Сайты» → ваш сайт → «Настройки». Скопируйте <b>Public ID</b> "
+    "и <b>Пароль для API</b>.\n"
+    "2. На сервере по очереди (вставьте значение и нажмите Enter):\n"
+    "<code>cd /opt/infobot && bash deploy/setenv.sh CLOUDPAYMENTS_PUBLIC_ID</code>\n"
+    "<code>bash deploy/setenv.sh CLOUDPAYMENTS_API_SECRET</code>\n"
+    "Бот перезапустится сам, в /premium появится кнопка «💳 Картой».\n"
+    "3. Чеки (54-ФЗ): в личном кабинете CloudPayments включите отправку чеков через вашу кассу "
+    "(раздел «Онлайн-касса» или настройки сайта). Если касса подключена не через CloudPayments — "
+    "уточните у их поддержки, как пробивать чеки по оплатам «по ссылке».\n"
+    "4. Проверьте: /as free → /premium → «💳 Картой» → оплатите → через пару минут придёт «Премиум подключён».\n\n"
+    "Как это работает: бот создаёт счёт и даёт ссылку на страницу оплаты CloudPayments, затем раз в 2 минуты "
+    "спрашивает, пришла ли оплата. Вебхуки и свой сайт не нужны. Это разовая оплата на 30 дней, без автопродления.\n"
+    "Цена — настройка price_rub: <code>/set price_rub 299</code>. Возврат — в личном кабинете CloudPayments, "
+    "затем <code>/revoke id</code>."
+)
+
+
+@router.message(Command("cardpay"))
+async def cardpay_cmd(m: Message, settings: Settings, sessionmaker):
+    """Оплата картой: подключена ли, принимает ли CloudPayments ключи, сколько оплат; как подключить."""
+    if not _is_owner(settings, m.from_user.id):
+        return
+    if not card_pay.ready(settings):
+        await m.answer("❌ Оплата картой не подключена.\n\n" + CARD_SETUP)
+        return
+    try:
+        await card_pay.ping(settings)
+        status = "✅ Оплата картой подключена, CloudPayments принимает ключи."
+    except card_pay.CardError as e:
+        status = f"❌ Ключи есть, но CloudPayments ответил: {html.escape(str(e))}"
+    async with sessionmaker() as s:
+        since = utcnow() - timedelta(days=30)
+        paid, rub = (await s.execute(select(func.count(), func.coalesce(func.sum(Payment.amount), 0)).where(
+            Payment.currency == "RUB", Payment.refunded.is_(False), Payment.created_at >= since))).one()
+        waiting = (await s.execute(select(func.count()).select_from(CardOrder)
+                                   .where(CardOrder.status == "new"))).scalar_one()
+    await m.answer(f"{status}\nЗа 30 дней оплат картой: {paid} на {int(rub)} ₽ · счетов ждут оплаты: {waiting}\n\n"
+                   + CARD_SETUP)
 
 
 @router.message(Command("testapi"))

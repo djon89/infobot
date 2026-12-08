@@ -13,6 +13,7 @@ from app.services.transcript.chain import TranscriptChain
 from app.services.transcript.yta import YTATranscriptProvider
 from app.telegram_client import make_bot
 
+from app.card_pay import tick as card_tick
 from app.pulse import tick as pulse_tick
 from app.retention import tick as retention_tick
 
@@ -67,6 +68,7 @@ class WorkerSettings:
         cron(send_backup, weekday={0}, hour={5}, minute={40}, timeout=600),  # копия базы владельцу
         cron(retention_tick, minute={17}, timeout=1500),       # автосообщения для удержания и отчёт по понедельникам
         cron(pulse_tick, minute={7}, timeout=600),             # утренний «Пульс» владельцу
+        cron(card_tick, minute=set(range(1, 60, 2)), timeout=110),  # пришла ли оплата картой (CloudPayments)
     ]
     on_startup = startup
     on_shutdown = shutdown

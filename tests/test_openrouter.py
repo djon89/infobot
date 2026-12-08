@@ -11,7 +11,7 @@ from app import llm_usage, runtime
 from app.bot import admin
 from app.config import Settings
 from app.db.models import CompareRun, LlmUsage, Video
-from app.services.llm import catalog
+from app.services.llm import catalog, factory
 from app.services.llm.base import LLMError
 from app.services.llm.factory import LLMRouter
 from app.services.llm.openrouter import OpenRouterProvider, parse_json
@@ -310,5 +310,79 @@ async def test_self_test_checks_openrouter_key():
                               chat_id=1, status_message_id=2)
         text = bot.edit_message_text.await_args.args[0]
         assert "✅ OpenRouter (deepseek-v4-flash): <code>openrouter:deepseek</code>" in text
+    finally:
+        await engine.dispose()
+
+
+# ---------- конспекты пользователей через OpenRouter ----------
+
+TIERED = dict(bot_token="1:x", owner_ids=[1], anthropic_model_free="claude-haiku-5-5",
+              anthropic_model_premium="claude-sonnet-5-5")
+
+
+def test_user_summaries_go_through_openrouter_without_claude_key():
+    assert factory.openrouter_id("claude-sonnet-5-5") == "anthropic/claude-sonnet-5.5"
+    assert factory.openrouter_id("claude-haiku-4-5-20251001") == "anthropic/claude-haiku-4.5"
+    assert factory.openrouter_id("deepseek/deepseek-v4-flash") == "deepseek/deepseek-v4-flash"
+
+    nothing = Settings(**TIERED)
+    assert not factory.public_ready(nothing)
+    with pytest.raises(LLMError, match="нет ключа API"):
+        LLMRouter(nothing).for_plan("free")
+
+    only_or = Settings(**TIERED, openrouter_api_key="sk-or-x")
+    r = LLMRouter(only_or)
+    assert factory.public_ready(only_or)
+    assert r.for_plan("free").name == "openrouter:anthropic/claude-haiku-5.5"
+    assert r.for_plan("premium").name == "openrouter:anthropic/claude-sonnet-5.5"
+    assert r.rank_for("premium") == 2 and r.rank_for("free") == 1
+
+    both = Settings(**TIERED, openrouter_api_key="sk-or-x", anthropic_api_key="sk-ant-x")
+    r = LLMRouter(both)
+    assert r.for_plan("free").name == "anthropic:claude-haiku-5-5"            # ключ Claude есть — напрямую
+    r.use_runtime(runtime.Runtime({"model_free": "deepseek/deepseek-v4-flash", "model_premium": ""}))
+    assert r.for_plan("free").name == "openrouter:deepseek/deepseek-v4-flash"
+    assert r.for_plan("premium").name == "anthropic:claude-sonnet-5-5"
+
+    only_claude = Settings(**TIERED, anthropic_api_key="sk-ant-x")
+    assert factory.public_ready(only_claude)
+    assert not factory.public_ready(only_claude, {"free": "deepseek/deepseek-v4-flash"})   # нужен ключ OpenRouter
+
+
+def test_tier_model_setting():
+    assert runtime.parse("model_free", "-") == "" and runtime.parse("model_premium", "") == ""
+    assert runtime.parse("model_free", "DeepSeek/DeepSeek-V4-Flash") == "deepseek/deepseek-v4-flash"
+    assert runtime.parse("model_premium", "claude-opus-5-5") == "claude-opus-5-5"
+    with pytest.raises(ValueError, match="одна модель"):
+        runtime.parse("model_premium", "claude-opus-5-5, claude-haiku-5-5")
+    with pytest.raises(ValueError, match="Не похоже на модель"):
+        runtime.parse("model_free", "gpt")
+
+
+async def test_tier_models_chosen_in_bot_are_used_and_shown(fake_catalog):
+    engine, sm = await make_db(users=(1, 2))
+    try:
+        st = Settings(**TIERED, openrouter_api_key="sk-or-x")
+        router = LLMRouter(st)
+        async with sm() as s:
+            await runtime.set_value(s, "model_free", "deepseek/deepseek-v4-flash")
+            await s.commit()
+        assert await tasks._plan_key({"sessionmaker": sm, "settings": st, "llm": router}, 2) == "free"
+        assert router.for_plan("free").name == "openrouter:deepseek/deepseek-v4-flash"
+
+        async with sm() as s:
+            text, _ = await admin.admin_view(s, st, 1)
+        assert "✅ Нейросеть для конспектов" in text
+        assert "бесплатный — <b>DeepSeek V4 Flash</b> через OpenRouter" not in text   # в /admin — короткое имя
+        assert "бесплатный — <b>deepseek-v4-flash</b> через OpenRouter" in text
+        assert "Премиум — <b>Sonnet 5.5</b> через OpenRouter" in text
+
+        m = msg("/models")
+        await admin.models_cmd(m, st, sm)
+        text = m.answer.await_args.args[0]
+        assert "👥 <b>Конспекты пользователей</b>" in text
+        assert "• Бесплатный — DeepSeek V4 Flash ≈ 0,4 ₽" in text
+        assert "• Премиум — Sonnet 5.5 (через OpenRouter) ≈" in text
+        assert "/set model_free" in text
     finally:
         await engine.dispose()

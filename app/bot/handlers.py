@@ -10,6 +10,7 @@ from arq.connections import ArqRedis
 from app.bot import keyboards as kb
 from app.config import DOWNLOAD_QUEUE, Settings
 from app import digest as dg
+from app import yt_connect
 from app.db import repo
 from app.db import subs_repo as sr
 from app import downloads, library, limits, plans, referrals, render, runtime, texts
@@ -39,7 +40,7 @@ HELP = (
     "/digest — что нового на каналах прямо сейчас\n"
     "/library — история ваших видео; /library слово — поиск по названию\n"
     "/channels — за кем я слежу\n"
-    "/import — взять каналы из подписок вашего YouTube\n"
+    "/import — подключить свой YouTube: буду следить за всеми вашими подписками\n"
     "/settings — качество, аудиодорожка, время сводки\n"
     "/premium — тариф, лимиты и Премиум\n"
     "/invite — пригласить друга и получить бонусы\n\n"
@@ -344,25 +345,27 @@ async def follow_cmd(m: Message, sessionmaker, arq: ArqRedis):
 
 
 @router.message(Command("channels"))
-async def channels_cmd(m: Message, sessionmaker):
+async def channels_cmd(m: Message, settings: Settings, sessionmaker):
     async with sessionmaker() as s:
         await repo.upsert_user(s, m.from_user)
         chans = await sr.user_channels(s, m.from_user.id)
+        offer = await yt_connect.can_offer(s, settings, m.from_user.id)
         await s.commit()
-    text, markup = dg.render_channels(chans, 0)
+    text, markup = dg.render_channels(chans, 0, offer_youtube=offer)
     await m.answer(text, reply_markup=markup)
 
 
 @router.callback_query(F.data.startswith("chp:") | F.data.startswith("uf:"))
-async def channels_page_cb(c: CallbackQuery, sessionmaker):
+async def channels_page_cb(c: CallbackQuery, settings: Settings, sessionmaker):
     parts = c.data.split(":")
     async with sessionmaker() as s:
         if parts[0] == "uf":
             await sr.unfollow(s, c.from_user.id, parts[1])
             await s.commit()
         chans = await sr.user_channels(s, c.from_user.id)
+        offer = await yt_connect.can_offer(s, settings, c.from_user.id)
     page = int(parts[-1]) if parts[-1].lstrip("-").isdigit() else 0
-    text, markup = dg.render_channels(chans, page)
+    text, markup = dg.render_channels(chans, page, offer_youtube=offer)
     await c.message.edit_text(text, reply_markup=markup)
     await c.answer("Отписался" if parts[0] == "uf" else None)
 
@@ -487,14 +490,29 @@ async def follow_from_post_cb(c: CallbackQuery, settings: Settings, sessionmaker
             pass
 
 
-@router.message(Command("import"))
-async def import_cmd(m: Message, sessionmaker, arq: ArqRedis):
+async def _start_import(message: Message, user, settings: Settings, sessionmaker, arq: ArqRedis):
+    if not yt_connect.ready(settings):   # ключей Google нет: человеку — понятный ответ, владельцу — инструкция
+        await message.answer(yt_connect.OWNER_SETUP if user.id in settings.owner_ids else yt_connect.NOT_READY,
+                             disable_web_page_preview=True)
+        return
     async with sessionmaker() as s:
-        await repo.upsert_user(s, m.from_user)
+        await repo.upsert_user(s, user)
         await s.commit()
-    status = await m.answer("⏳ Запрашиваю код у Google…")
-    await arq.enqueue_job("import_youtube", user_id=m.from_user.id, chat_id=m.chat.id,
+    status = await message.answer("⏳ Запрашиваю код у Google…")
+    await arq.enqueue_job("import_youtube", user_id=user.id, chat_id=message.chat.id,
                           status_message_id=status.message_id)
+
+
+@router.message(Command("import"))
+async def import_cmd(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
+    await _start_import(m, m.from_user, settings, sessionmaker, arq)
+
+
+@router.callback_query(F.data == yt_connect.CALLBACK)
+async def import_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRedis):
+    """«🔗 Подключить YouTube» в списке каналов и под сводкой."""
+    await c.answer()
+    await _start_import(c.message, c.from_user, settings, sessionmaker, arq)
 
 
 # ---------- конспект: коротко / подробно о части ----------

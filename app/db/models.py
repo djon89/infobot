@@ -184,7 +184,7 @@ class Subscription(Base):
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), primary_key=True)
     plan: Mapped[str] = mapped_column(String(16), default="premium")
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
-    source: Mapped[str] = mapped_column(String(16))  # stars | grant
+    source: Mapped[str] = mapped_column(String(16))  # stars | card | grant | campaign | retention
     charge_id: Mapped[str | None] = mapped_column(Text)  # платёж звёздной подписки — для отмены автопродления
     auto_renew: Mapped[bool] = mapped_column(Boolean, default=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -360,3 +360,18 @@ class RetentionSend(Base):
     sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
     gift: Mapped[str | None] = mapped_column(String(64))
     ok: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class CardOrder(Base):
+    """Счёт на оплату Премиума картой через CloudPayments (app/card_pay.py). status: new — ждём оплату,
+    paid — оплачен и Премиум выдан, expired — за сутки не оплатили (по кнопке «Я оплатил» всё равно проверим)."""
+    __tablename__ = "card_orders"
+    invoice_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), index=True)
+    amount: Mapped[int] = mapped_column(Integer)          # рубли
+    days: Mapped[int] = mapped_column(Integer, default=30)
+    url: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default="new", index=True)
+    transaction_id: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

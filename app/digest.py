@@ -59,22 +59,32 @@ def render(items, page: int, digest_id: int, title: str = "📬 Новые ви�
 CH_PAGE = 10
 
 
-def render_channels(channels, page: int):
+def render_channels(channels, page: int, offer_youtube: bool = False):
+    """offer_youtube — предложить подключить свой YouTube (ключи Google заданы, а человек ещё не подключал)."""
+    from app import yt_connect
     pages = max(1, (len(channels) + CH_PAGE - 1) // CH_PAGE)
     page = min(max(page, 0), pages - 1)
     chunk = channels[page * CH_PAGE:(page + 1) * CH_PAGE]
     if not channels:
-        return ("Вы пока ни за кем не следите.\n\nПришлите ссылку на канал (например, "
-                "<code>youtube.com/@channel</code>) или нажмите «➕ Следить за каналом» под конспектом. "
-                "Импорт подписок YouTube — /import."), None
+        text = ("Вы пока ни за кем не следите.\n\nПришлите ссылку на канал (например, "
+                "<code>youtube.com/@channel</code>) или нажмите «➕ Следить за каналом» под конспектом — "
+                "буду присылать новые видео одной сводкой раз в день.")
+        if offer_youtube:
+            return (text + f"\n\n🔗 Или {yt_connect.OFFER}.",
+                    InlineKeyboardMarkup(inline_keyboard=[yt_connect.button_row()]))
+        return text, None
     text = f"<b>📺 Каналы, за которыми вы следите</b> · {len(channels)}"
     if pages > 1:
         text += f" · стр. {page + 1}/{pages}"
-    text += "\n\n📺 — последние видео канала, ❌ — отписаться."
+    text += "\n\n📺 — последние видео канала, ❌ — отписаться.\n➕ Новый канал — просто пришлите ссылку на него."
+    if offer_youtube:
+        text += f"\n🔗 Или {yt_connect.OFFER}."
     rows = [[B(text=f"📺 {c.title[:40]}", callback_data=f"chv:{c.id}"),
              B(text="❌", callback_data=f"uf:{c.id}:{page}")] for c in chunk]
     if pages > 1:
         rows.append([B(text="◀️", callback_data=f"chp:{page - 1}" if page > 0 else "noop"),
                      B(text=f"{page + 1}/{pages}", callback_data="noop"),
                      B(text="▶️", callback_data=f"chp:{page + 1}" if page < pages - 1 else "noop")])
+    if offer_youtube:
+        rows.append(yt_connect.button_row())
     return text, InlineKeyboardMarkup(inline_keyboard=rows)

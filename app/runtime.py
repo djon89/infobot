@@ -19,7 +19,7 @@ QUALITY_CAPS = ("360", "480", "720", "1080", "best")
 
 @dataclass(frozen=True)
 class Opt:
-    kind: str            # int | choice | video | text | models
+    kind: str            # int | choice | video | text | models | model
     title: str
     lo: int = 0
     hi: int = 100000
@@ -54,6 +54,8 @@ OPTIONS: dict[str, Opt] = {
     "retention": Opt("choice", "Автосообщения для удержания (сценарии в /retention)", choices=("on", "off")),
     "pulse": Opt("choice", "Утренний отчёт «Пульс» (/pulse)", choices=("on", "off")),
     "pulse_hour": Opt("int", "В котором часу присылать «Пульс»", 0, 23),
+    "model_free": Opt("model", "Модель конспектов на бесплатном тарифе (- — как в настройках сервера)"),
+    "model_premium": Opt("model", "Модель конспектов в Премиуме (- — как в настройках сервера)"),
     "compare_models": Opt("models", "Модели для «🧪 Сравнить модели» через запятую (удобнее — кнопками в /models)"),
 }
 
@@ -110,6 +112,14 @@ def parse(key: str, raw: str):
         if raw in ("", "-", "default"):
             return catalog.DEFAULT
         return ", ".join(catalog.parse_models(raw))
+    if opt.kind == "model":
+        from app.services.llm import catalog
+        if raw in ("", "-", "default", "off"):
+            return ""
+        models = catalog.parse_models(raw)
+        if len(models) != 1:
+            raise ValueError("Нужна одна модель, например claude-haiku-5-5 или deepseek/deepseek-v4.")
+        return models[0]
     return "" if raw in ("-", "off") else raw[:opt.hi if opt.hi < 100000 else 64]
 
 

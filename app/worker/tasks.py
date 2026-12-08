@@ -20,7 +20,7 @@ from app.services.downloader import QUALITY_LABELS, DownloadError, human_size
 from app.services.llm.base import LLMError
 from app.services.splitter import split_media
 from app.services.llm import catalog
-from app.services.llm.factory import RANK_OWNER
+from app.services.llm.factory import RANK_OWNER, use_tiers
 from app import byo_prompt, captions, downloads, library, limits, llm_usage, plans, referrals, render, runtime, texts
 from app.services.summarizer import deep_dive as llm_deep_dive
 from app.services import judge
@@ -62,6 +62,7 @@ async def _download_kb(ctx, user_id: int, video_id: str, summary: bool = False):
 async def _plan_key(ctx, user_id: int) -> str:
     """Ключ модели для конспекта: тариф пользователя, а для владельца и его тестовых аккаунтов — «owner»."""
     async with ctx["sessionmaker"]() as db:
+        use_tiers(ctx["llm"], await runtime.load(db, ctx["settings"]))
         return await plans.llm_key_for(db, ctx["settings"], user_id)
 
 
@@ -1030,6 +1031,9 @@ async def self_test(ctx, *, chat_id: int, status_message_id: int):
             log.exception("self test %s failed", title)
             lines.append(f"❌ {title}: {_esc(repr(e)[:200])}")
 
+    if settings is not None:
+        async with ctx["sessionmaker"]() as db:
+            use_tiers(ctx["llm"], await runtime.load(db, settings))
     for key, title in (("owner", "Ваши конспекты"), ("free", "Бесплатный тариф"), ("premium", "Премиум")):
         await probe(lambda key=key: router.for_plan(key), title)
     if settings is not None and getattr(settings, "openrouter_api_key", None):

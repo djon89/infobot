@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import exists, func, select
+from sqlalchemy import case, exists, func, select
 
 from app import plans, referrals
 from app.db.models import Campaign, Job, Payment, UserProfile
@@ -116,8 +116,8 @@ async def funnel(s, c: Campaign) -> Funnel:
     active = (await s.execute(select(func.count()).select_from(UserProfile)
                               .where(UserProfile.source == source_for(c.code), did))).scalar_one()
     paid, stars = (await s.execute(select(func.count(func.distinct(Payment.user_id)),
-                                          func.coalesce(func.sum(Payment.amount), 0))
-                                   .where(Payment.user_id.in_(users), Payment.refunded.is_(False),
-                                          Payment.currency == "XTR"))).one()
+                                          func.coalesce(func.sum(case((Payment.currency == "XTR", Payment.amount),
+                                                                      else_=0)), 0))
+                                   .where(Payment.user_id.in_(users), Payment.refunded.is_(False)))).one()
     granted, spent = await bonus_totals(s, campaign_id=c.id)
     return Funnel(joined, active, paid, int(stars), granted, spent)

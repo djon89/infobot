@@ -84,9 +84,14 @@ async def _money(s, now) -> list[str]:
     stars, pays = (await s.execute(
         select(func.coalesce(func.sum(Payment.amount), 0), func.count())
         .where(Payment.created_at >= now - timedelta(days=30), Payment.currency == "XTR", Payment.refunded.is_(False)))).one()
+    rub, cards = (await s.execute(
+        select(func.coalesce(func.sum(Payment.amount), 0), func.count())
+        .where(Payment.created_at >= now - timedelta(days=30), Payment.currency == "RUB", Payment.refunded.is_(False)))).one()
     out = ["", f"⭐ Премиум сейчас: {premium}" + (f" (с автопродлением: {auto})" if premium else "")]
     if pays:
         out.append(f"💰 Оплат за 30 дн: {pays} на {int(stars)} ⭐")
+    if cards:
+        out.append(f"💳 Оплат картой за 30 дн: {cards} на {int(rub)} ₽")
     return out
 
 

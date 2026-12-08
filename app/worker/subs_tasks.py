@@ -9,11 +9,12 @@ from sqlalchemy import delete, select
 
 from app import digest as dg
 from app import llm_usage
-from app import plans, runtime, texts
+from app import plans, runtime, texts, yt_connect
 from app import posts as pst
 from app.db import subs_repo as sr
 from app.db.models import Channel, DigestSettings, GoogleAccount, Post, UsageWindow, UserChannel, utcnow
 from app.services.blurbs import make_blurbs
+from app.services.llm.factory import use_tiers
 from app.services.feeds import FeedError, channel_url_for_video
 from app.services.google_yt import GoogleAuthError, GoogleYouTube, Pending
 from app.telegram_send import send_or_edit_rich
@@ -52,6 +53,7 @@ async def fill_blurbs(ctx, user_id: int, items) -> dict[str, str]:
         try:
             async with sm() as db:
                 plan_key = await plans.llm_key_for(db, ctx["settings"], user_id)
+                use_tiers(ctx["llm"], await runtime.load(db, ctx["settings"]))
             with llm_usage.collect() as spent:
                 try:
                     new = await make_blurbs(ctx["llm"].for_plan(plan_key), missing)
@@ -261,7 +263,8 @@ async def show_recent(ctx, *, user_id: int, chat_id: int, exclude_post_id: int =
         channel_ids = await sr.channels_to_poll(db, user_id)
         shown = await db.get(Post, exclude_post_id) if exclude_post_id else None
     if not channel_ids:
-        await bot.send_message(chat_id, dg.render_channels([], 0)[0])
+        text, kb = await _no_channels(ctx, user_id)
+        await bot.send_message(chat_id, text, reply_markup=kb)
         return False
     if refresh and offset == 0:
         await _refresh_stale(ctx, channel_ids)
@@ -275,6 +278,9 @@ async def show_recent(ctx, *, user_id: int, chat_id: int, exclude_post_id: int =
     has_more, rows = len(rows) > RECENT_N, rows[:RECENT_N]
     lines = await fill_blurbs(ctx, user_id, rows)
     meta = {"title": "🕘 Последние видео ваших каналов"}
+    async with sm() as db:
+        if await yt_connect.can_offer(db, ctx["settings"], user_id):
+            meta["yt_offer"] = True
     if has_more:
         meta["more"] = {"text": f"Ещё {RECENT_N} видео ▶️", "data": f"rec:{exclude_post_id}:{offset + RECENT_N}"}
     async with sm() as db:
@@ -301,7 +307,7 @@ async def make_digest(ctx, *, user_id: int, chat_id: int, manual: bool = True,
         channel_ids = await sr.channels_to_poll(db, user_id)
     if not channel_ids:
         if manual:
-            await _send(bot, chat_id, status_message_id, dg.render_channels([], 0)[0])
+            await _send(bot, chat_id, status_message_id, *await _no_channels(ctx, user_id))
         return False
 
     await _refresh_stale(ctx, channel_ids)
@@ -330,7 +336,8 @@ async def make_digest(ctx, *, user_id: int, chat_id: int, manual: bool = True,
             for v, c in items], meta={})
         db.add(post)
         await db.flush()  # номер сводки нужен для кнопки: её видео не повторяем
-        post.meta = {"more": {"text": MORE_FROM_CHANNELS, "data": f"rec:{post.id}:0"}}
+        post.meta = {"more": {"text": MORE_FROM_CHANNELS, "data": f"rec:{post.id}:0"},
+                     **({"yt_offer": True} if await yt_connect.can_offer(db, s, user_id) else {})}
         await db.commit()
     if status_message_id:
         try:
@@ -339,6 +346,13 @@ async def make_digest(ctx, *, user_id: int, chat_id: int, manual: bool = True,
             pass
     await send_or_edit_rich(bot, chat_id, pst.blocks(post), pst.as_html(post), pst.keyboard(post))
     return True
+
+
+async def _no_channels(ctx, user_id: int):
+    """(текст, кнопки) для человека, который ещё ни за кем не следит."""
+    async with ctx["sessionmaker"]() as db:
+        offer = await yt_connect.can_offer(db, ctx["settings"], user_id)
+    return dg.render_channels([], 0, offer_youtube=offer)
 
 
 async def _send(bot: Bot, chat_id: int, status_message_id: int | None, text: str, kb=None):
@@ -412,8 +426,8 @@ async def import_youtube(ctx, *, user_id: int, chat_id: int, status_message_id: 
     bot, sm = ctx["bot"], ctx["sessionmaker"]
     g = _google(ctx)
     if g is None:
-        await _edit(bot, chat_id, status_message_id,
-                    "Импорт подписок YouTube ещё не настроен владельцем бота (нет ключей Google).")
+        await _edit(bot, chat_id, status_message_id, yt_connect.OWNER_SETUP
+                    if user_id in ctx["settings"].owner_ids else yt_connect.NOT_READY)
         return
     try:
         flow = await g.start_device_flow()

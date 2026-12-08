@@ -298,7 +298,7 @@ def plan_status(u: Usage, sub, tz: str) -> str:
     return line
 
 
-def premium_pitch(rt, u: Usage, sub, tz: str, stronger_model: bool = False) -> str:
+def premium_pitch(rt, u: Usage, sub, tz: str, stronger_model: bool = False, card: bool = False) -> str:
     per = period(rt.limit_days)
     rows = [
         (f"конспекты на {per}", f"{rt.free_summaries}", f"{rt.premium_summaries}"),
@@ -322,6 +322,8 @@ def premium_pitch(rt, u: Usage, sub, tz: str, stronger_model: bool = False) -> s
     text += ("Оплата — звёздами Telegram: если их не хватает, Telegram предложит купить прямо при оплате. "
              "Сумма в рублях примерная и зависит от способа покупки звёзд. Подписка продлевается раз в 30 дней; "
              "отключить можно в любой момент здесь же — доступ останется до конца оплаченного срока.\n\n")
+    if card:
+        text += (f"💳 Или банковской картой — {rt.price_rub} ₽ за 30 дней, разовый платёж без автопродления.\n\n")
     if rt.stars_help:
         text += f"💡 {html.escape(rt.stars_help)}\n\n"
     if free := amounts(rt.free_summaries, rt.free_downloads):
@@ -347,8 +349,9 @@ TERMS = (
     "важное сверяйте с видео.\n"
     "• Премиум — подписка на 30 дней, оплачивается звёздами Telegram и продлевается автоматически, "
     "пока вы её не отключите (в /premium или в Telegram: Настройки → Мои звёзды).\n"
-    "• После отключения Премиум действует до конца оплаченного срока.\n"
-    "• Возврат: напишите в /paysupport в течение 3 дней после списания — вернём звёзды, "
+    "• После отключения Премиум действует до конца оплаченного срока.\n"    "• Если в /premium есть оплата картой — это разовый платёж за 30 дней, без автопродления; "
+    "чек отправляет платёжный сервис CloudPayments.\n"
+    "• Возврат: напишите в /paysupport в течение 3 дней после списания — вернём звёзды или деньги на карту, "
     "если Премиум почти не использовался.\n"
     "• Скачивайте только те видео, на использование которых у вас есть право.\n"
     "• Вопросы по оплате — /paysupport."

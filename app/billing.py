@@ -76,5 +76,7 @@ async def apply_payment(s, user_id: int, sp) -> tuple[Subscription | None, str |
 
 
 async def last_payment(s, user_id: int) -> Payment | None:
-    q = select(Payment).where(Payment.user_id == user_id, Payment.refunded.is_(False)).order_by(Payment.id.desc()).limit(1)
+    """Последняя оплата звёздами (их возвращает /refund; оплату картой — личный кабинет CloudPayments)."""
+    q = (select(Payment).where(Payment.user_id == user_id, Payment.refunded.is_(False), Payment.currency == "XTR")
+         .order_by(Payment.id.desc()).limit(1))
     return (await s.execute(q)).scalar_one_or_none()

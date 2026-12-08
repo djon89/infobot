@@ -1,9 +1,10 @@
 """«Приведи друга»: личные ссылки, ссылки на конспект, бонусы.
 
 Ссылки:
-- t.me/бот?start=ref_<код>            — личная ссылка-приглашение;
+- t.me/бот?start=<код>                — личная ссылка-приглашение: просто 10 букв и цифр, вида «k3Fq9ZrT0x»;
 - t.me/бот?start=sum_<видео>_<код>    — ссылка на конспект: друг сразу видит этот конспект, а приглашение засчитывается.
-Код — номер пользователя в 36-ричной записи: короткий и без лишних символов.
+Код — номер пользователя, перемешанный обратимым способом, плюс контрольный знак: по ссылке не видно,
+что она пригласительная и чья. Старые ссылки «ref_<номер в 36-ричной записи>» продолжают работать.
 Если по коду такого пользователя нет (например, это рекламная метка «ref_partner»), параметр считается обычной меткой.
 
 Бонус пригласившему начисляется, когда приглашённый обработал первое видео — конспект, расшифровка или
@@ -11,6 +12,7 @@
 Другу подарок — сразу при первом запуске. Бонусы — конспекты и скачивания сверх лимита; действуют bonus_days дней
 (по умолчанию 30), за несколько дней до сгорания бот напоминает.
 """
+import hashlib
 import html
 import re
 from datetime import timedelta
@@ -23,9 +25,16 @@ from app.config import Settings
 from app.db.models import Referral, User, UserProfile, utcnow
 
 _DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
+_B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+# Обратимое перемешивание 53-битного числа (номера Telegram меньше 2^53): умножение на нечётное по модулю 2^53
+# и XOR. Это не шифр — только чтобы код выглядел случайным и соседние номера не давали похожих кодов.
+_M = 1 << 53
+_A, _K = 0x1D872B41C5E7B, 0x0B5F3A9C2E471
+_A_INV = pow(_A, -1, _M)
+_PAYLOAD, CODE_LEN = 9, 10            # 62^9 > 2^53; последний знак — контрольный
 
 
-def code_for(user_id: int) -> str:
+def _legacy_code(user_id: int) -> str:
     n, out = int(user_id), ""
     while True:
         n, r = divmod(n, 36)
@@ -34,11 +43,47 @@ def code_for(user_id: int) -> str:
             return out
 
 
-def decode(code: str) -> int | None:
+def _legacy_decode(code: str) -> int | None:
     if not code or not re.fullmatch(r"[0-9a-z]{1,11}", code):
         return None
     n = int(code, 36)
     return n if 0 < n < 2**53 else None  # номера пользователей Telegram меньше 2^53 — и влезают в базу
+
+
+def _check(payload: str) -> str:
+    return _B62[int.from_bytes(hashlib.blake2s(payload.encode(), digest_size=4).digest(), "big") % 62]
+
+
+def code_for(user_id: int) -> str:
+    """Код приглашения: 10 букв и цифр, по которым не видно ни номера, ни того, что это приглашение."""
+    x = ((int(user_id) % _M) * _A % _M ^ _K) * _A % _M
+    out = ""
+    for _ in range(_PAYLOAD):
+        x, r = divmod(x, 62)
+        out = _B62[r] + out
+    return out + _check(out)
+
+
+def _decode_new(code: str) -> int | None:
+    if len(code) != CODE_LEN or not re.fullmatch(r"[0-9A-Za-z]+", code):
+        return None
+    payload = code[:_PAYLOAD]
+    if _check(payload) != code[-1]:
+        return None
+    x = 0
+    for ch in payload:
+        x = x * 62 + _B62.index(ch)
+    if x >= _M:
+        return None
+    n = ((x * _A_INV % _M) ^ _K) * _A_INV % _M
+    return n if 0 < n < 2**53 else None
+
+
+def decode(code: str | None) -> int | None:
+    """Номер пользователя по коду — новому (10 знаков) или старому (36-ричному, до 8 знаков)."""
+    if not code:
+        return None
+    return _decode_new(code) or _legacy_decode(code)
 
 
 def clean_source(raw: str | None) -> str | None:
@@ -50,17 +95,19 @@ def clean_source(raw: str | None) -> str | None:
 def parse_start(arg: str | None) -> tuple[str | None, int | None, str | None]:
     """Параметр /start → (метка источника, кто пригласил, видео, которым поделились)."""
     arg = (arg or "").strip()
-    m = re.fullmatch(r"ref_([0-9a-z]{1,11})", arg)
-    if m and (inviter := decode(m.group(1))):
+    if inviter := _decode_new(arg):                       # новая ссылка-приглашение: просто код
         return "ref", inviter, None
-    m = re.fullmatch(r"sum_([A-Za-z0-9_-]{11})(?:_([0-9a-z]{1,11}))?", arg)
+    m = re.fullmatch(r"ref_([0-9a-z]{1,11})", arg)        # старые ссылки «ref_…» продолжают работать
+    if m and (inviter := _legacy_decode(m.group(1))):
+        return "ref", inviter, None
+    m = re.fullmatch(r"sum_([A-Za-z0-9_-]{11})(?:_([0-9A-Za-z]{1,11}))?", arg)
     if m:
         return "share", decode(m.group(2)) if m.group(2) else None, m.group(1)
     return clean_source(arg), None, None
 
 
 def ref_link(username: str, user_id: int) -> str:
-    return f"https://t.me/{username}?start=ref_{code_for(user_id)}"
+    return f"https://t.me/{username}?start={code_for(user_id)}"
 
 
 def summary_link(username: str, video_id: str, user_id: int) -> str:

@@ -186,7 +186,62 @@ async def test_import_and_sync_youtube(ctx):
 
 async def test_import_without_keys(ctx):
     await st.import_youtube(ctx, user_id=1, chat_id=1, status_message_id=5)
-    assert "не настроен" in ctx["bot"].edit_message_text.await_args.args[0]
+    assert "пока недоступно" in ctx["bot"].edit_message_text.await_args.args[0]       # человеку — без «ключей»
+    ctx["settings"] = Settings(bot_token="1:x", owner_ids=[1])
+    await st.import_youtube(ctx, user_id=1, chat_id=1, status_message_id=5)
+    assert "TVs and Limited Input devices" in ctx["bot"].edit_message_text.await_args.args[0]   # владельцу — инструкция
+
+
+async def test_import_command_and_button_without_keys():
+    from app.bot import handlers
+    from tests.helpers import cb, make_db, msg
+    engine, sm = await make_db(users=(1, 2))
+    try:
+        arq = AsyncMock()
+        m = msg("/import", uid=2)
+        await handlers.import_cmd(m, Settings(bot_token="1:x", owner_ids=[1]), sm, arq)
+        assert "пока недоступно" in m.answer.await_args.args[0]
+        arq.enqueue_job.assert_not_awaited()                                # в очередь не ставим — сразу отвечаем
+        c = cb("yti", uid=2)
+        keys = Settings(bot_token="1:x", google_client_id="id", google_client_secret="sec")
+        await handlers.import_cb(c, keys, sm, arq)
+        assert arq.enqueue_job.await_args.args[0] == "import_youtube" and arq.enqueue_job.await_args.kwargs["user_id"] == 2
+    finally:
+        await engine.dispose()
+
+
+def test_channels_list_offers_youtube_only_when_possible():
+    text, kb = dg.render_channels([], 0)
+    assert "Пришлите ссылку на канал" in text and "YouTube —" not in text and kb is None
+    text, kb = dg.render_channels([], 0, offer_youtube=True)
+    assert "подключите свой YouTube" in text and kb.inline_keyboard[0][0].callback_data == "yti"
+    ch = MagicMock(id=CID, title="Канал Тест")
+    text, kb = dg.render_channels([ch], 0, offer_youtube=True)
+    assert "просто пришлите ссылку" in text and "подключите свой YouTube" in text
+    assert kb.inline_keyboard[-1][0].text == "🔗 Подключить YouTube"
+    text, kb = dg.render_channels([ch], 0)
+    assert "подключите свой YouTube" not in text and all(b.callback_data != "yti" for r in kb.inline_keyboard for b in r)
+
+
+async def test_digest_suggests_more_channels_and_youtube(ctx):
+    ctx["settings"] = Settings(bot_token="1:x", google_client_id="id", google_client_secret="sec")
+    async with ctx["sessionmaker"]() as s:
+        await sr.follow(s, 1, CID, "Канал Тест")
+        (await sr.get_digest_settings(s, 1, "Europe/Moscow", 9)).cursor = datetime(2026, 11, 1, tzinfo=timezone.utc)
+        await s.commit()
+    await st.make_digest(ctx, user_id=1, chat_id=1, manual=True, status_message_id=6)
+    blocks, kb = _rich(ctx["bot"])
+    t = _texts(blocks)
+    assert "Хотите больше каналов? Пришлите ссылку" in t and "подключите свой YouTube" in t
+    assert kb.inline_keyboard[-1][0].callback_data == "yti"
+    async with ctx["sessionmaker"]() as s:                       # YouTube уже подключён — не предлагаем
+        s.add(GoogleAccount(user_id=1, refresh_token="r"))
+        (await s.get(DigestSettings, 1)).cursor = datetime(2026, 11, 1, tzinfo=timezone.utc)
+        await s.commit()
+    await st.make_digest(ctx, user_id=1, chat_id=1, manual=True, status_message_id=7)
+    blocks, kb = _rich(ctx["bot"])
+    assert "Хотите больше каналов?" in _texts(blocks) and "подключите свой YouTube" not in _texts(blocks)
+    assert all(b.callback_data != "yti" for r in kb.inline_keyboard for b in r)
 
 
 # ---------- «Ещё видео канала» и понятная сводка ----------

@@ -58,8 +58,14 @@ def test_codes_and_start_params():
     for uid in (1, 35, 36, 901138529, 7_000_000_000):
         assert referrals.decode(referrals.code_for(uid)) == uid
     code = referrals.code_for(901138529)
-    assert referrals.parse_start(f"ref_{code}") == ("ref", 901138529, None)
+    assert len(code) == 10 and code.isalnum() and "ref" not in referrals.ref_link("b", 901138529)
+    assert code != referrals.code_for(901138530)[:9] + code[-1]                 # соседние номера — непохожие коды
+    assert referrals.parse_start(code) == ("ref", 901138529, None)
+    assert referrals.parse_start("ref_ewiixt") == ("ref", 901138529, None)       # старые ссылки работают
     assert referrals.parse_start(f"sum_{VID}_{code}") == ("share", 901138529, VID)
+    assert referrals.parse_start(f"sum_{VID}_ewiixt") == ("share", 901138529, VID)
+    assert referrals.parse_start(code[:-1] + ("A" if code[-1] != "A" else "B")) == (code[:-1] + (
+        "A" if code[-1] != "A" else "B"), None, None)                              # испорченный код — просто метка
     assert referrals.parse_start(f"sum_{VID}") == ("share", None, VID)
     assert referrals.parse_start("vc_post") == ("vc_post", None, None)           # обычные метки — как раньше
     assert referrals.parse_start("reddit") == ("reddit", None, None)
@@ -112,7 +118,7 @@ async def test_owner_unaffected_by_bonuses(sm):
 
 async def test_invite_link_gift_and_reward_once(sm):
     code = referrals.code_for(2)
-    m = await _start(sm, 3, f"ref_{code}")                                       # новый пользователь по ссылке
+    m = await _start(sm, 3, code)                                       # новый пользователь по ссылке
     assert ("Подарок от друга:</b> ещё 2 конспекта и 2 скачивания сверх бесплатного лимита — действуют 30 дней"
             in m.answer.await_args.args[0])
     async with sm() as s:
@@ -123,7 +129,7 @@ async def test_invite_link_gift_and_reward_once(sm):
         assert u.bonus == {"summary": 2, "download": 2} and u.bonus_expires["summary"]   # подарок со сроком
         assert await limits.bonus_left(s, 2, "summary") == 0                     # за «Старт» — ещё ничего
 
-    await _start(sm, 3, f"ref_{code}")                                           # повторный /start — без второго подарка
+    await _start(sm, 3, code)                                           # повторный /start — без второго подарка
     async with sm() as s:
         assert len((await s.execute(BonusPack.__table__.select())).all()) == 2   # конспекты и скачивания
 
@@ -142,8 +148,8 @@ async def test_invite_link_gift_and_reward_once(sm):
 
 
 async def test_no_referral_for_old_users_self_or_unknown(sm):
-    await _start(sm, 2, f"ref_{referrals.code_for(1)}")                         # уже был в базе — не новый
-    await _start(sm, 4, f"ref_{referrals.code_for(4)}")                         # сам себя
+    await _start(sm, 2, referrals.code_for(1))                         # уже был в базе — не новый
+    await _start(sm, 4, referrals.code_for(4))                         # сам себя
     m = await _start(sm, 5, "ref_" + referrals.code_for(999))                   # такого пригласившего нет
     assert "Подарок" not in m.answer.await_args.args[0]
     async with sm() as s:
@@ -156,7 +162,7 @@ async def test_monthly_cap_and_switch_off(sm):
         await runtime.set_value(s, "ref_month_cap", "1")
         await s.commit()
     for uid in (3, 4):
-        await _start(sm, uid, f"ref_{referrals.code_for(2)}")
+        await _start(sm, uid, referrals.code_for(2))
     async with sm() as s:
         rt = await runtime.load(s, ST)
         assert (await referrals.activate(s, ST, rt, 3))[1] is True
@@ -179,7 +185,7 @@ async def test_shared_summary_opens_for_new_user_without_limit(sm):
     m = await _start(sm, 3, f"sum_{VID}_{referrals.code_for(2)}", bot=bot)
     assert bot.send_rich_message.await_count == 1                                # сразу открыли конспект
     share = url_buttons(bot.send_rich_message.await_args.kwargs["reply_markup"])
-    assert len(share) == 1 and "start%3Dsum_dQw4w9WgXcQ_3" in share[0]          # «Поделиться» — уже со своей ссылкой
+    assert len(share) == 1 and f"start%3Dsum_dQw4w9WgXcQ_{referrals.code_for(3)}" in share[0]          # «Поделиться» — уже со своей ссылкой
     assert "поделились" in m.answer.await_args.args[0] and "Подарок от друга" in m.answer.await_args.args[0]
     async with sm() as s:
         assert (await s.get(Referral, 3)).via == "share"
@@ -201,13 +207,13 @@ async def test_invite_command_and_limit_button(sm):
     m.bot = named_bot()
     await invite.invite_cmd(m, ST, sm)
     text, markup = m.answer.await_args.args[0], m.answer.await_args.kwargs["reply_markup"]
-    assert "https://t.me/seven_ideas_bot?start=ref_2" in text and "вам — <b>3 конспекта и 3 скачивания</b>" in text
+    assert f"https://t.me/seven_ideas_bot?start={referrals.code_for(2)}" in text and "вам — <b>3 конспекта и 3 скачивания</b>" in text
     assert url_buttons(markup)[0].startswith("https://t.me/share/url?url=https%3A%2F%2Ft.me%2Fseven_ideas_bot")
 
     c = cb("inv", uid=2)
     c.bot = named_bot()
     await invite.invite_cb(c, ST, sm)
-    assert "ref_2" in c.message.answer.await_args.args[0]
+    assert referrals.code_for(2) in c.message.answer.await_args.args[0]
 
     arq = AsyncMock()
     for i in range(ST.free_downloads):
@@ -228,7 +234,7 @@ async def test_share_nudge_after_third_summary_not_too_often(sm):
     await tasks._share_nudge(ctx, 2, 10, VID, "Тест")
     text, markup = bot.send_message.await_args.args[1], bot.send_message.await_args.kwargs["reply_markup"]
     assert "Отправьте его другу" in text and "вам — 3 конспекта и 3 скачивания" in text
-    assert "start%3Dsum_dQw4w9WgXcQ_2" in url_buttons(markup)[0]
+    assert f"start%3Dsum_dQw4w9WgXcQ_{referrals.code_for(2)}" in url_buttons(markup)[0]
     assert [b.callback_data for row in markup.inline_keyboard for b in row if b.callback_data] == ["inv"]
     async with sm() as s:                                                         # ещё раз в нужный момент — но рано
         for _ in range(5):
@@ -287,7 +293,7 @@ async def test_download_caption_uses_summary_and_personal_links(sm, tmp_path):
     assert SUMMARY["tldr"][:30] in cap and "Описание автора" not in cap           # суть из конспекта
     first = SUMMARY["sections"][0]
     assert f"{captions.ts(first['start'])} {first['title'][:20]}" in cap         # таймкоды — по разделам конспекта
-    assert "start=sum_dQw4w9WgXcQ_3" in cap and "start=ref_3" in cap and "7 идей" in cap
+    assert f"start=sum_dQw4w9WgXcQ_{referrals.code_for(3)}" in cap and f"start={referrals.code_for(3)}" in cap and "7 идей" in cap
     assert "<i>Канал</i> · #v001" in cap                                         # номер видео в библиотеке
     async with sm() as s:
         assert (await library.marks_for(s, 3, [VID]))[VID] == {"download": "720p"}

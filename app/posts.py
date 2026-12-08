@@ -18,10 +18,17 @@ from aiogram.types import (
     RichTextUrl,
 )
 
+from app import yt_connect
 from app.digest import ago
 
 DIGEST_PAGE = 6
 CHANNEL_PAGE = 5
+MORE_CHANNELS = "➕ Хотите больше каналов? Пришлите ссылку на канал — добавлю его в сводку."
+
+
+def more_channels(post) -> str:
+    """Подсказка под сводкой: как добавить каналы (и подключить YouTube, если это доступно человеку)."""
+    return MORE_CHANNELS + (f" Или {yt_connect.OFFER}." if (post.meta or {}).get("yt_offer") else "")
 
 
 def item(video_id: str, title: str, channel: str, published: datetime | None = None,
@@ -128,6 +135,8 @@ def blocks(post, page: int = 0) -> list:
             cmds += ["   ", RichTextBold(type="bold", text="📺 "), f"/ch_{post.id}_{n}"]
         b.append(_p(cmds))
     b.append(InputRichBlockDivider(type="divider"))
+    if digest:
+        b.append(_p(more_channels(post)))
     b.append(InputRichBlockFooter(type="footer", text=(
         "📝 — конспект, ⬇️ — скачать" + (", 📺 — другие видео канала" if digest else "")
         + ". Нажмите команду под видео или кнопку внизу.")))
@@ -155,6 +164,8 @@ def as_html(post, page: int = 0) -> str:
             out.append(f"     <i>{html.escape(meta)}</i>")
         out.append(f"     📝 /sum_{post.id}_{n}   ⬇️ /dl_{post.id}_{n}" + (f"   📺 /ch_{post.id}_{n}" if digest else ""))
         out.append("")
+    if digest:
+        out.append(more_channels(post))
     return "\n".join(out).strip()
 
 
@@ -190,6 +201,8 @@ def keyboard(post, page: int = 0) -> InlineKeyboardMarkup:
             ])
         if more := m.get("more"):  # «📺 Ещё видео с ваших каналов» / «Ещё 10 видео ▶️»
             rows.append([B(text=more["text"], callback_data=more["data"])])
+        if m.get("yt_offer"):
+            rows.append(yt_connect.button_row())
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

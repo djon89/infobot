@@ -8,10 +8,11 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import (BotSubscriptionUpdated, CallbackQuery, InlineKeyboardButton as B, InlineKeyboardMarkup,
                            Message, PreCheckoutQuery)
 
-from app import billing, limits, plans, runtime, texts
+from app import billing, card_pay, limits, plans, runtime, texts
 from app.config import Settings
 from app.db import repo
-from app.db.models import Subscription
+from app.db.models import CardOrder, Subscription
+from app.services.llm import factory
 
 log = logging.getLogger(__name__)
 router = Router()
@@ -31,12 +32,14 @@ async def premium_view(bot: Bot, s, settings: Settings, user_id: int):
             rows.append([B(text=f"⭐ {label} — {rt.price_stars} ⭐", url=link)])
         except TelegramAPIError as e:
             log.error("cannot create invoice link: %s", e)
+        if card_pay.ready(settings):
+            rows.append([B(text=f"💳 Картой — {rt.price_rub} ₽ за 30 дней", callback_data="prem:card")])
         if sub and sub.charge_id and sub.source == "stars":
             rows.append([B(text="Вернуть автопродление", callback_data="prem:resume")])
     rows.append([B(text="📄 Условия", callback_data="prem:terms")])
-    stronger = ((settings.anthropic_model_premium or settings.anthropic_model)
-                != (settings.anthropic_model_free or settings.anthropic_model))
-    text = texts.premium_pitch(rt, u, sub, settings.default_tz, stronger_model=stronger)
+    tiers = factory.tier_overrides(rt)
+    stronger = factory.tier_model(settings, "premium", tiers) != factory.tier_model(settings, "free", tiers)
+    text = texts.premium_pitch(rt, u, sub, settings.default_tz, stronger_model=stronger, card=card_pay.ready(settings))
     if not sub and len(rows) == 1:
         text += "\n\n⚠️ Оплата временно недоступна — попробуйте позже."
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
@@ -183,6 +186,67 @@ async def paid(m: Message, settings: Settings, sessionmaker):
             await m.answer(texts.payment_thanks(sub, rt, settings.default_tz))
     except TelegramAPIError as e:
         log.warning("payment thanks to %s failed: %s", m.from_user.id, e)
+
+
+# ---------- оплата картой (CloudPayments) ----------
+
+CARD_TEXT = ("💳 <b>Оплата картой</b>\n\n"
+             "Премиум на 30 дней — <b>{amount} ₽</b>, разовый платёж без автопродления.\n\n"
+             "1. Нажмите «Оплатить» — откроется защищённая страница CloudPayments.\n"
+             "2. Введите данные карты (подойдут карты российских банков, СБП — если есть на странице).\n"
+             "3. Возвращайтесь сюда: Премиум включится сам за пару минут. Можно не ждать — нажмите «Я оплатил».")
+
+
+@router.callback_query(F.data == "prem:card")
+async def card_cb(c: CallbackQuery, settings: Settings, sessionmaker):
+    """Счёт на оплату картой: ссылка на страницу CloudPayments и кнопка «Я оплатил»."""
+    if not card_pay.ready(settings):
+        await c.answer("Оплата картой сейчас недоступна.", show_alert=True)
+        return
+    try:
+        async with sessionmaker() as s:
+            await repo.upsert_user(s, c.from_user)
+            rt = await runtime.load(s, settings)
+            if not await _may_buy(s, settings, rt, c.from_user.id):
+                await c.answer("Бот временно закрыт — оплата сейчас не принимается.", show_alert=True)
+                return
+            order = await card_pay.create_order(s, settings, rt, c.from_user.id)
+            await s.commit()
+    except card_pay.CardError as e:
+        log.error("card order for %s failed: %s", c.from_user.id, e)
+        await c.answer("Не получилось создать счёт. Попробуйте через пару минут или оплатите звёздами.", show_alert=True)
+        return
+    await c.answer()
+    await c.message.answer(CARD_TEXT.format(amount=order.amount), reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        [B(text=f"💳 Оплатить {order.amount} ₽", url=order.url)],
+        [B(text="✅ Я оплатил", callback_data=f"prem:cardok:{order.invoice_id}")]]))
+
+
+@router.callback_query(F.data.startswith("prem:cardok:"))
+async def card_paid_cb(c: CallbackQuery, settings: Settings, sessionmaker):
+    invoice = c.data.split(":", 2)[2]
+    async with sessionmaker() as s:
+        order = await s.get(CardOrder, invoice)
+        if order is None or order.user_id != c.from_user.id:
+            await c.answer("Счёт не найден. Откройте /premium и оформите заново.", show_alert=True)
+            return
+        if order.status == "paid":
+            sub = await s.get(Subscription, c.from_user.id)
+            until = f" до {texts.when(sub.expires_at, settings.default_tz)}" if sub else ""
+            await c.answer(f"Оплата уже пришла — Премиум действует{until}.", show_alert=True)
+            return
+    try:
+        order, sub = await card_pay.check_and_save(sessionmaker, settings, invoice)
+    except card_pay.CardError as e:
+        log.warning("card check %s failed: %s", invoice, e)
+        await c.answer("Не получилось проверить оплату. Попробуйте через минуту.", show_alert=True)
+        return
+    if not sub:
+        await c.answer("Оплата пока не пришла. Если вы уже оплатили — подождите минуту: Премиум включится сам "
+                       "и я напишу. Не пришло за 15 минут — /paysupport.", show_alert=True)
+        return
+    await c.answer("✅ Оплата получена!")
+    await card_pay.announce(c.bot, sessionmaker, settings, order, sub)
 
 
 # ---------- условия и поддержка (Telegram требует их от ботов с оплатой) ----------

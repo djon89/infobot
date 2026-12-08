@@ -125,7 +125,7 @@ async def test_admin_view_set_and_as(sm):
     m = msg("/admin")
     await admin.admin_cmd(m, ST, sm)
     text = m.answer.await_args.args[0]
-    assert "❌ Ключ Claude API" in text and "Видео-пример" in text and "/set" in text
+    assert "❌ Нейросеть для конспектов" in text and "Видео-пример" in text and "/set" in text
     assert "⚠️ Коды Telegram (api_id, api_hash) не введены" in text
     m = msg("/admin", uid=2)
     await admin.admin_cmd(m, ST, sm)

@@ -9,7 +9,7 @@ from aiogram.methods import AnswerInlineQuery
 from aiogram.types import (CallbackQuery, Chat, ChosenInlineResult, InlineQuery, InputRichMessageContent,
                            InputTextMessageContent, Message, MessageEntity, User)
 
-from app import library, limits
+from app import library, limits, referrals
 from app.bot import inline
 from app.bot.middlewares import AccessMiddleware
 from app.config import DOWNLOAD_QUEUE, Settings
@@ -105,11 +105,11 @@ async def test_inline_query_ready_summary_and_file(sm):
     blocks = summary.input_message_content.rich_message.blocks
     assert blocks[0].type == "heading" and not any(b.type == "photo" for b in blocks)      # без обложки
     urls = [b.url for row in summary.reply_markup.inline_keyboard for b in row if b.url]
-    assert urls == [f"https://t.me/seven_ideas_bot?start=sum_{VID}_2"]                     # приглашение от того, кто поделился
+    assert urls == [f"https://t.me/seven_ideas_bot?start=sum_{VID}_{referrals.code_for(2)}"]                     # приглашение от того, кто поделился
     sw = [b.switch_inline_query_current_chat for row in summary.reply_markup.inline_keyboard for b in row]
     assert LINK in sw                                                                       # «Видео сюда» — новым сообщением
     assert video.id == f"cv:{VID}:360:orig" and video.video_file_id == "FILEID" and video.title.startswith("⚡")
-    assert "start=ref_2" in video.caption and "Сон и спорт" in video.caption
+    assert f"start={referrals.code_for(2)}" in video.caption and "Сон и спорт" in video.caption
 
 
 async def test_inline_rich_rejected_falls_back_to_text(sm):
@@ -290,7 +290,7 @@ async def test_worker_inline_download(sm, tmp_path):
     assert bot.delete_message.await_args.args == (1, 555)                     # служебное сообщение убрали
     media = bot.edit_message_media.await_args.kwargs
     assert media["inline_message_id"] == "IM" and media["media"].media == "NEWFILE"
-    assert "start=ref_2" in media["media"].caption
+    assert f"start={referrals.code_for(2)}" in media["media"].caption
     async with sm() as s:
         assert (await s.get(Job, job.id)).status == "done"
         assert (await repo.find_video_file(s, VID, "360", "orig")).file_id == "NEWFILE"   # в следующий раз — мгновенно

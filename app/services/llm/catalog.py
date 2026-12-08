@@ -193,10 +193,31 @@ def label(model: str, models: list[ORModel] | None = None) -> str:
     return _names(models).get(model) or title(model)
 
 
+def tier_price(model: str, models: list[ORModel] | None, tokens: tuple[int, int]) -> float | None:
+    """Сколько стоит обычный конспект у модели тарифа; None — цена неизвестна (каталог недоступен)."""
+    if "/" not in model:
+        return llm_usage.price(model, *tokens)
+    return next((m.cost(tokens) for m in models or [] if m.id == model), None)
+
+
+def tiers_view(tiers: list[tuple[str, str, bool]], models: list[ORModel] | None, tokens: tuple[int, int],
+               rate: float) -> list[str]:
+    """Строки «модели пользователей»: tiers — (тариф, модель, через OpenRouter?)."""
+    lines = ["👥 <b>Конспекты пользователей</b>"]
+    for name, model, via_or in tiers:
+        cost = tier_price(model, models, tokens)
+        lines.append(f"• {name} — {label(model, models)}" + (" (через OpenRouter)" if via_or and "/" not in model else "")
+                     + ("" if cost is None else f" ≈ {rub(cost, rate)}"))
+    lines += ["Сменить: <code>/set model_free claude-haiku-5-5</code> или <code>/set model_premium компания/модель</code> "
+              "(id — из списка ниже; <code>-</code> — вернуть как было)", ""]
+    return lines
+
+
 def view(models: list[ORModel] | None, current: list[str], tokens: tuple[int, int], has_key: bool,
-         rate: float) -> str:
+         rate: float, tiers: list[tuple[str, str, bool]] | None = None) -> str:
     names = ", ".join(label(m, models) for m in current)
-    lines = ["🤖 <b>Модели для «🧪 Сравнить модели»</b>",
+    lines = [*(tiers_view(tiers, models, tokens, rate) if tiers else []),
+             "🤖 <b>Модели для «🧪 Сравнить модели»</b>",
              f"Сейчас: <b>{names}</b> · оценивает вслепую {title(JUDGE)}",
              f"Нажмите модель ниже: ➕ — добавить, ✅ — убрать (до {MAX_MODELS}).", "",
              f"<b>Цена одного конспекта</b> (обычный конспект — {_k(tokens[0])} токенов на входе, "
@@ -218,7 +239,8 @@ def view(models: list[ORModel] | None, current: list[str], tokens: tuple[int, in
     lines += ["", f"<i>Курс для расчёта — {rate:g} ₽ за $. Модель не из списка: "
                   "<code>/set compare_models claude-opus-5-5, компания/модель</code></i>"]
     if not has_key:
-        lines += ["", "⚠️ <b>Ключ OpenRouter не добавлен</b> — модели OpenRouter в сравнении пока выдадут ошибку.",
+        lines += ["", "⚠️ <b>Ключ OpenRouter не добавлен</b> — модели OpenRouter пока выдадут ошибку. "
+                  "С ним конспекты пользователям пойдут и без ключа Claude API (те же модели Claude через OpenRouter).",
                   "1. Зайдите на openrouter.ai, войдите (через Google) → Credits → пополните на $5–10 "
                   "(российские карты не принимают — можно криптовалютой).",
                   "2. Keys → Create Key → скопируйте ключ (начинается с sk-or-).",

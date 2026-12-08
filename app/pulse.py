@@ -230,6 +230,11 @@ async def build(s, settings: Settings, now: datetime | None = None) -> str:
         Payment.currency == "XTR"))).one()
     paying = (await s.execute(select(func.count()).select_from(Subscription).where(
         Subscription.source == "stars", Subscription.expires_at > now, Subscription.user_id.not_in(owners)))).scalar_one()
+    cards, rub = (await s.execute(select(func.count(), func.coalesce(func.sum(Payment.amount), 0)).where(
+        Payment.created_at >= ys, Payment.created_at < ye, Payment.refunded.is_(False),
+        Payment.currency == "RUB"))).one()
+    by_card = (await s.execute(select(func.count()).select_from(Subscription).where(
+        Subscription.source == "card", Subscription.expires_at > now, Subscription.user_id.not_in(owners)))).scalar_one()
     trials = (await s.execute(select(func.count()).select_from(Subscription).where(
         Subscription.source.in_(("campaign", "retention")), Subscription.expires_at > now))).scalar_one()
     lapsed = (await s.execute(select(func.count()).select_from(Subscription).where(
@@ -237,7 +242,9 @@ async def build(s, settings: Settings, now: datetime | None = None) -> str:
         Subscription.user_id.not_in(owners)))).scalar_one()
     out += ["", "<b>⭐ Деньги</b>",
             f"Оплат вчера: {pays}" + (f" на {int(stars)} ⭐" if pays else "")
-            + f" · платят сейчас: {paying} (≈ {paying * rt.price_stars} ⭐ в месяц)"]
+            + (f" · картой: {cards} на {int(rub)} ₽" if cards else "")
+            + f" · платят сейчас: {paying} (≈ {paying * rt.price_stars} ⭐ в месяц)"
+            + (f" · оплатили картой, Премиум идёт: {by_card}" if by_card else "")]
     extra = []
     if trials:
         extra.append(f"на пробном Премиуме: {trials}")
