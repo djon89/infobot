@@ -151,6 +151,7 @@ async def admin_view(s, settings: Settings, owner_id: int, bot=None):
         "/retention — автосообщения: сценарии и что они дают (отчёт приходит по понедельникам)",
         "/costs — расходы за 30 дней: токены, трафик, на одного человека",
         "/models — какие модели сравнивать (Claude и OpenRouter) и сколько стоит конспект у каждой",
+        "/bench — проверить модели из /models сразу на 5 видео: Opus оценит вслепую, придёт сводка и файл",
         "🧪 Сравнить модели — кнопка в карточке видео и под конспектом: конспект от каждой модели из /models; "
         "затем «⚖️ Сравнить их» — Opus оценит их вслепую",
     ]
@@ -720,6 +721,82 @@ async def cardpay_cmd(m: Message, settings: Settings, sessionmaker):
                                    .where(CardOrder.status == "new"))).scalar_one()
     await m.answer(f"{status}\nЗа 30 дней оплат картой: {paid} на {int(rub)} ₽ · счетов ждут оплаты: {waiting}\n\n"
                    + CARD_SETUP)
+
+
+BENCH_KEY = "bench:plan:"     # BotMeta: какие видео проверять, пока владелец не нажал «Запустить»
+
+
+@router.message(Command("bench"))
+async def bench_cmd(m: Message, command: CommandObject, settings: Settings, sessionmaker):
+    """/bench [ссылки] — проверить модели из /models на нескольких видео: Opus оценит вслепую, придёт сводка."""
+    if not _is_owner(settings, m.from_user.id):
+        return
+    from app import bench
+    from app.services.youtube import extract_video_ids
+    ids = extract_video_ids(command.args or "")[:bench.MAX_VIDEOS]
+    async with sessionmaker() as s:
+        rt = await runtime.load(s, settings)
+        if ids:
+            known = {v.id: v for v in (await s.execute(select(Video).where(Video.id.in_(ids)))).scalars()}
+            videos = [known.get(i) or Video(id=i, title=f"https://youtu.be/{i}", segments=None) for i in ids]
+        else:
+            videos = await bench.pick_videos(s)
+        if not videos:
+            await m.answer("Пока нет разобранных видео. Пришлите ссылки: <code>/bench ссылка ссылка …</code>")
+            return
+        row = await s.get(BotMeta, BENCH_KEY + str(m.from_user.id))
+        value = ",".join(v.id for v in videos)
+        if row:
+            row.value = value
+        else:
+            s.add(BotMeta(key=BENCH_KEY + str(m.from_user.id), value=value))
+        await s.commit()
+    models = catalog.models_of(rt)
+    try:
+        or_models = await catalog.fetch()
+    except catalog.CatalogError:
+        or_models = None
+    prices = {}
+    for model in models:
+        total = 0.0
+        for v in videos:
+            one = catalog.tier_price(model, or_models, bench.tokens_for(v) if v.segments else catalog.TYPICAL)
+            if one is None:
+                total = None
+                break
+            total += one
+        prices[model] = total
+    text = bench.plan_text(videos, models, prices, settings.llm_provider_owner == "claude_cli", settings.usd_rub)
+    await m.answer(text, disable_web_page_preview=True, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+        B(text="▶️ Запустить", callback_data="bench:go"), B(text="Отмена", callback_data="bench:no")]]))
+
+
+@router.callback_query(F.data.in_({"bench:go", "bench:no"}))
+async def bench_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRedis):
+    if not _is_owner(settings, c.from_user.id):
+        await c.answer()
+        return
+    async with sessionmaker() as s:
+        row = await s.get(BotMeta, BENCH_KEY + str(c.from_user.id))
+        ids = [i for i in (row.value.split(",") if row else []) if i]
+        if row:
+            await s.delete(row)
+        await s.commit()
+    if c.data == "bench:no" or not ids:
+        await c.answer("Отменено" if c.data == "bench:no" else "План устарел — отправьте /bench ещё раз.")
+        try:
+            await c.message.edit_reply_markup(reply_markup=None)
+        except TelegramAPIError:
+            pass
+        return
+    await c.answer("Запускаю…")
+    try:
+        await c.message.edit_reply_markup(reply_markup=None)
+    except TelegramAPIError:
+        pass
+    status = await c.message.answer("🧪 Проверка моделей запущена. Ждать в чате не обязательно — пришлю итоги.")
+    await arq.enqueue_job("bench_models", user_id=c.from_user.id, chat_id=c.message.chat.id, video_ids=ids,
+                          status_message_id=status.message_id)
 
 
 @router.message(Command("testapi"))

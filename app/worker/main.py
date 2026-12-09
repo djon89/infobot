@@ -21,7 +21,7 @@ from .maintenance import send_backup
 from .subs_tasks import (browse_channel, follow_channel, import_youtube, make_digest, notify_limit_resets, recent_videos,
                          poll_feeds, send_due_digests, sync_youtube_subs)
 from .inline_tasks import inline_download, inline_summary
-from .tasks import card_sizes, compare_summaries, deep_dive, judge_summaries, make_transcript, download_video, probe_video, process_youtube, self_test
+from .tasks import bench_models, card_sizes, compare_summaries, deep_dive, judge_summaries, make_transcript, download_video, probe_video, process_youtube, self_test
 
 settings = get_settings()
 
@@ -59,7 +59,8 @@ async def shutdown(ctx):
 class WorkerSettings:
     """Основной воркер: конспекты, разборы, каналы, сводки."""
     functions = [process_youtube, func(inline_summary, timeout=900), func(make_transcript, timeout=300), func(card_sizes, timeout=90), func(compare_summaries, timeout=1800), func(judge_summaries, timeout=1200), func(follow_channel, timeout=180), func(browse_channel, timeout=180), func(make_digest, timeout=600), func(recent_videos, timeout=300),
-                 func(import_youtube, timeout=2400), func(deep_dive, timeout=900), func(self_test, timeout=420)]
+                 func(import_youtube, timeout=2400), func(deep_dive, timeout=900), func(self_test, timeout=420),
+                 func(bench_models, timeout=4 * 3600)]
     cron_jobs = [
         cron(poll_feeds, minute={5, 20, 35, 50}, timeout=900),  # каналы — порциями, каждый ~раз в час
         cron(send_due_digests, minute={0}, timeout=1800),       # ежедневные сводки в выбранный час

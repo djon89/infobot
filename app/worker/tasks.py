@@ -300,6 +300,24 @@ def _compare_line(title: str, r: dict, model: str = "", rate: float = 0) -> str:
             f"разделов {len(d.get('sections') or [])}, {size} знаков")
 
 
+async def _summary_by(ctx, model: str, meta, transcript, user_id: int, video_id: str) -> dict:
+    """Конспект одной модели для сравнения: {summary | error, sec, in, out, cost}. Общий кэш конспектов не трогает."""
+    started = time.monotonic()
+    with llm_usage.collect() as spent:
+        try:
+            r = {"summary": await summarize(ctx["llm"].for_compare(model), meta, transcript)}
+        except LLMError as e:
+            r = {"error": str(e)}
+        except Exception as e:  # noqa: BLE001
+            log.exception("compare %s on %s failed", model, video_id)
+            r = {"error": type(e).__name__}
+        finally:
+            await llm_usage.save_now(ctx["sessionmaker"], spent, "compare", user_id, video_id)
+    r["sec"] = time.monotonic() - started
+    r["in"], r["out"], r["cost"] = _spent(spent)
+    return r
+
+
 async def compare_summaries(ctx, *, user_id: int, chat_id: int, video_id: str, status_message_id: int):
     """«🧪 Сравнить модели» у владельца: один и тот же конспект от каждой модели из /models (Claude и OpenRouter),
     каждый отдельным сообщением с временем, токенами и ценой, и в конце — сводка для сравнения.
@@ -330,20 +348,7 @@ async def compare_summaries(ctx, *, user_id: int, chat_id: int, video_id: str, s
         await _status(bot, chat_id, status_message_id, "\n".join(lines))
 
     async def one(model: str, title: str):
-        started = time.monotonic()
-        with llm_usage.collect() as spent:
-            try:
-                d = await summarize(ctx["llm"].for_compare(model), meta, transcript)
-                r = {"summary": d}
-            except LLMError as e:
-                r = {"error": str(e)}
-            except Exception as e:  # noqa: BLE001
-                log.exception("compare %s on %s failed", model, video_id)
-                r = {"error": type(e).__name__}
-            finally:
-                await llm_usage.save_now(sm, spent, "compare", user_id, video_id)
-        r["sec"] = time.monotonic() - started
-        r["in"], r["out"], r["cost"] = _spent(spent)
+        r = await _summary_by(ctx, model, meta, transcript, user_id, video_id)
         results[model] = r
         await progress()
         if r.get("summary"):
@@ -420,6 +425,29 @@ def _judge_text(meta, ranked: list[dict], verdict: str, history: dict[str, list[
     return "\n".join(lines)
 
 
+async def _judge_run(ctx, run: CompareRun, meta, transcript) -> tuple[list[dict], dict]:
+    """Судья вслепую оценивает конспекты сравнения и сохраняет оценку. → (от лучшего к худшему, ответ судьи).
+    ValueError — ответил не по форме; LLMError — модель недоступна."""
+    sm = ctx["sessionmaker"]
+    done = {m: r["summary"] for m, r in run.results.items() if r.get("summary")}
+    mapping = judge.blind(list(done))
+    with llm_usage.collect() as spent:
+        try:
+            result = await ctx["llm"].for_compare(JUDGE_MODEL).complete_json(
+                judge.SYSTEM, judge.build_prompt(meta, transcript, {k: done[m] for k, m in mapping.items()}),
+                judge.SCHEMA)
+        finally:
+            await llm_usage.save_now(sm, spent, "judge", run.user_id, run.video_id)
+    ranked = judge.reveal(result, mapping)
+    if not ranked:
+        raise ValueError("judge answered off-schema")
+    async with sm() as db:
+        row = await db.get(CompareRun, run.id)
+        row.judge, row.judge_model = {**result, "mapping": mapping}, JUDGE_MODEL
+        await db.commit()
+    return ranked, result
+
+
 async def judge_summaries(ctx, *, run_id: int, chat_id: int, status_message_id: int):
     """«⚖️ Сравнить их»: сильная модель сверяет конспекты с текстом видео и оценивает по критериям."""
     bot, sm = ctx["bot"], ctx["sessionmaker"]
@@ -431,34 +459,19 @@ async def judge_summaries(ctx, *, run_id: int, chat_id: int, status_message_id: 
         await _status(bot, chat_id, status_message_id, "❌ Сравнение устарело — нажмите «🧪 Сравнить модели» ещё раз.")
         return
     meta = VideoMeta(video.id, video.title, video.author)
-    done = {m: r["summary"] for m, r in run.results.items() if r.get("summary")}
-    mapping = judge.blind(list(done))
-    used: dict = {}
     try:
-        with llm_usage.collect() as spent:
-            try:
-                llm = ctx["llm"].for_compare(JUDGE_MODEL)
-                used["llm"] = llm.name
-                result = await llm.complete_json(
-                    judge.SYSTEM, judge.build_prompt(meta, transcript, {k: done[m] for k, m in mapping.items()}),
-                    judge.SCHEMA)
-            finally:
-                await llm_usage.save_now(sm, spent, "judge", run.user_id, run.video_id)
+        ranked, result = await _judge_run(ctx, run, meta, transcript)
     except LLMError as e:
         await _status(bot, chat_id, status_message_id, f"❌ Оценка не получилась: {html.escape(str(e))}")
+        return
+    except ValueError:
+        await _status(bot, chat_id, status_message_id, "❌ Оценщик ответил не по форме. Попробуйте ещё раз.")
         return
     except Exception:  # noqa: BLE001
         log.exception("judge %s failed", run_id)
         await _status(bot, chat_id, status_message_id, "❌ Оценка не получилась. Попробуйте ещё раз.")
         return
-    ranked = judge.reveal(result, mapping)
-    if not ranked:
-        await _status(bot, chat_id, status_message_id, "❌ Оценщик ответил не по форме. Попробуйте ещё раз.")
-        return
     async with sm() as db:
-        row = await db.get(CompareRun, run_id)
-        row.judge, row.judge_model = {**result, "mapping": mapping}, JUDGE_MODEL
-        await db.commit()
         history: dict[str, list[float]] = {}
         for r in (await db.execute(select(CompareRun).where(CompareRun.user_id == run.user_id,
                                                             CompareRun.judge.is_not(None)))).scalars():
@@ -470,6 +483,62 @@ async def judge_summaries(ctx, *, run_id: int, chat_id: int, status_message_id: 
         pass
     for part in split_message(_judge_text(meta, ranked, result.get("verdict", ""), history)):
         await bot.send_message(chat_id, part, disable_web_page_preview=True)
+
+
+async def bench_models(ctx, *, user_id: int, chat_id: int, video_ids: list[str], status_message_id: int):
+    """/bench: каждая модель из /models пишет конспект каждого видео, Opus вслепую оценивает, в конце — сводка
+    по моделям и подробный файл (app/bench.py). Видео идут по очереди, модели на одном видео — одновременно."""
+    from app import bench
+    bot, sm, settings = ctx["bot"], ctx["sessionmaker"], ctx["settings"]
+    async with sm() as db:
+        rt = await runtime.load(db, settings)
+    models = catalog.models_of(rt)
+    rate = getattr(settings, "usd_rub", 0) or 0
+    videos: list[dict] = []
+    n = len(video_ids)
+    for i, vid in enumerate(video_ids, 1):
+        entry = {"id": vid, "title": vid, "duration": 0}
+        videos.append(entry)
+        step = f"🧪 <b>Проверка моделей</b> · видео {i} из {n}"
+        await _status(bot, chat_id, status_message_id, f"{step}\n📄 Получаю текст видео…")
+        try:
+            meta, transcript = await _get_transcript(ctx, vid)
+        except Exception as e:  # noqa: BLE001
+            log.warning("bench: transcript %s failed: %s", vid, e)
+            entry["error"] = "не получилось получить текст видео"
+            continue
+        entry["title"] = meta.title
+        entry["duration"] = int(transcript.segments[-1].start) if transcript.segments else 0
+        await _status(bot, chat_id, status_message_id,
+                      f"{step}: «{_esc(meta.title[:60])}»\n✍️ {len(models)} моделей пишут конспекты…")
+        outs = await asyncio.gather(*(_summary_by(ctx, m, meta, transcript, user_id, vid) for m in models))
+        entry["results"] = dict(zip(models, outs))
+        if sum(1 for r in outs if r.get("summary")) < 2:
+            entry["error"] = "меньше двух конспектов — сравнивать нечего"
+            continue
+        async with sm() as db:
+            run = CompareRun(user_id=user_id, video_id=vid, results=entry["results"])
+            db.add(run)
+            await db.commit()
+        await _status(bot, chat_id, status_message_id,
+                      f"{step}: «{_esc(meta.title[:60])}»\n⚖️ Оценивает {JUDGE_TITLE}…")
+        try:
+            entry["ranked"], result = await _judge_run(ctx, run, meta, transcript)
+            entry["verdict"] = result.get("verdict", "")
+        except Exception as e:  # noqa: BLE001
+            log.warning("bench: judge on %s failed: %s", vid, e)
+            entry["error"] = "оценка не получилась"
+    stats = bench.aggregate(videos, models)
+    claude_free = getattr(settings, "llm_provider_owner", "") == "claude_cli"
+    try:
+        await bot.delete_message(chat_id, status_message_id)
+    except TelegramBadRequest:
+        pass
+    for part in split_message(bench.report_text(videos, stats, rate, claude_free)):
+        await bot.send_message(chat_id, part, disable_web_page_preview=True)
+    await bot.send_document(chat_id, BufferedInputFile(bench.report_markdown(videos, stats, rate).encode(),
+                                                       filename=f"Проверка моделей {utcnow():%Y-%m-%d}.md"),
+                            caption="📎 Подробный отчёт: по каждому видео — оценки, выдумки и упущения каждой модели.")
 
 
 async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video_id: str,
