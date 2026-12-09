@@ -15,7 +15,8 @@ from app.db import repo
 from app.db import subs_repo as sr
 from app import downloads, library, limits, plans, referrals, render, runtime, texts
 from app import posts as pst
-from app.db.models import Digest, Post, Video, VideoExtra
+from app.db.models import Digest, ExtVideo, Post, Video, VideoExtra
+from app.services import platforms
 from app.services.summarizer import load_summary
 from app.services.youtube import VideoMeta, fetch_meta, pick_thumbnail
 from app.stats import build_stats
@@ -32,6 +33,7 @@ HELP = (
     "• 📝 конспект с ключевыми мыслями и таймкодами;\n"
     "• 📄 текст видео — всё, что в нём говорят, файлом;\n"
     "• ⬇️ скачать само видео или звук.\n"
+    "Видео с RuTube, VK и Instagram тоже скачаю — просто пришлите ссылку.\n"
     "Лимиты — отдельно на конспекты и скачивания за неделю; повторно открыть свой конспект, разобрать его часть "
     "или скачать то же видео в другом качестве — бесплатно. "
     "Можно прислать сразу несколько ссылок — до 10 за раз.\n\n"
@@ -732,11 +734,28 @@ async def read_toggle_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq
 
 # ---------- ссылки (последним: ловит любой текст) ----------
 
+async def _send_ext_card(send, chat_id: int, user_id: int, settings: Settings, sessionmaker, arq, vid: str):
+    """Карточка видео с RuTube, VK или Instagram: скачать видео или звук. Название и размер дописываются в фоне."""
+    sizes = await downloads.cached_sizes(arq, vid)
+    async with sessionmaker() as s:
+        row = await s.get(ExtVideo, vid)
+        markup, dl = await downloads.card_markup(s, settings, user_id, vid, sizes)
+    card = await send(texts.ext_card(platforms.name_of(vid), row.url, row.title, row.author), reply_markup=markup,
+                      link_preview_options=CARD_PREVIEW)
+    if (not dl.size or not row.title) and arq is not None:
+        try:
+            await arq.enqueue_job("card_sizes", chat_id=chat_id, message_id=card.message_id, user_id=user_id,
+                                  video_id=vid)
+        except Exception:  # noqa: BLE001 — без названия и размера кнопки всё равно работают
+            pass
+
+
 @router.message(F.text | F.caption)
 async def on_text(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
     text = m.text or m.caption or ""
     ids = extract_video_ids(text)
-    if not ids:
+    links = platforms.extract_links(text)       # RuTube, VK, Instagram — только скачивание
+    if not ids and not links:
         ref = extract_channel_ref(text)
         if ref:
             await _start_follow(m, arq, sessionmaker, m.from_user, m.chat.id, channel_url=ref)
@@ -748,11 +767,14 @@ async def on_text(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
         await m.answer(texts.NEED_LINK, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="👀 Показать пример", callback_data="demo")]]) if demo else None)
         return
-    skipped_over_max = max(0, len(ids) - MAX_LINKS)
+    skipped_over_max = max(0, len(ids) + len(links) - MAX_LINKS)
     ids = ids[:MAX_LINKS]
+    links = links[:MAX_LINKS - len(ids)]
     async with sessionmaker() as s:
         await repo.upsert_user(s, m.from_user)
         known = {v.id: v for v in (await s.execute(Video.__table__.select().where(Video.id.in_(ids)))).all()}
+        for link in links:
+            await platforms.remember(s, link)
         await s.commit()
 
     async def meta_for(vid: str) -> VideoMeta | None:
@@ -769,3 +791,5 @@ async def on_text(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
         await m.answer(f"⚠️ За раз — не больше {MAX_LINKS} ссылок, остальные {skipped_over_max} пришлите отдельно.")
     for vid, meta in zip(ids, metas):  # на каждое видео — карточка с выбором: конспект, расшифровка, скачать
         await _send_card(m.answer, m.chat.id, m.from_user.id, settings, sessionmaker, arq, vid, meta)
+    for link in links:
+        await _send_ext_card(m.answer, m.chat.id, m.from_user.id, settings, sessionmaker, arq, link.id)

@@ -1,6 +1,7 @@
-"""Скачивание видео/аудио с YouTube через yt-dlp.
+"""Скачивание видео/аудио с YouTube (а также RuTube, VK и Instagram — app/services/platforms.py) через yt-dlp.
 
 Против блокировок: PO-токены (сервис bgutil) + JS-рантайм node + опционально прокси.
+Видео с других площадок качается по ссылке (url=…); без неё — YouTube по номеру видео.
 """
 import asyncio
 import logging
@@ -43,6 +44,7 @@ class ProbeResult:
     duration: int
     sizes: dict[str, int] = field(default_factory=dict)  # quality -> примерный размер в байтах
     audio_tracks: list[AudioTrack] = field(default_factory=list)
+    author: str | None = None
 
 
 @dataclass
@@ -72,15 +74,16 @@ def chapter_list(info: dict) -> list:
     return [c for c in out if c[1]]
 
 
-def format_selector(quality: str, audio: str) -> str:
-    """Строка выбора форматов yt-dlp. audio: 'orig' или код языка."""
+def format_selector(quality: str, audio: str, any_site: bool = False) -> str:
+    """Строка выбора форматов yt-dlp. audio: 'orig' или код языка.
+    any_site — не YouTube: там часто нет отдельной звуковой дорожки, звук берём из обычного видео."""
     if audio == "orig":
         # yt-dlp по умолчанию ставит оригинальную дорожку первой
         audios = ["ba[ext=m4a]", "ba"]
     else:
         audios = [f"ba[language^={audio}][ext=m4a]", f"ba[language^={audio}]", "ba[ext=m4a]", "ba"]
     if quality == "audio":
-        return "/".join(audios)
+        return "/".join(audios + (["b[height<=480]", "w"] if any_site else []))
     if quality == "best":
         videos, fallback = ["bv*"], "b"
     else:
@@ -136,7 +139,7 @@ def summarize_formats(info: dict) -> ProbeResult:
     return ProbeResult(info.get("id", ""), info.get("title") or "", duration, sizes, track_list)
 
 
-def selected_formats(ydl, info: dict, quality: str, audio: str = "orig") -> list[dict]:
+def selected_formats(ydl, info: dict, quality: str, audio: str = "orig", any_site: bool = False) -> list[dict]:
     """Какие форматы yt-dlp реально скачает для этого качества (видео + звук), по тем же правилам выбора."""
     formats = info.get("formats") or []
     if not formats:
@@ -148,7 +151,7 @@ def selected_formats(ydl, info: dict, quality: str, audio: str = "orig") -> list
                                or all(f.get("acodec") == "none" for f in formats)),
     }
     try:
-        chosen = next(iter(ydl.build_format_selector(format_selector(quality, audio))(ctx)), None)
+        chosen = next(iter(ydl.build_format_selector(format_selector(quality, audio, any_site))(ctx)), None)
     except Exception:  # noqa: BLE001 — оценка не должна ломать выбор качества
         return []
     if not chosen:
@@ -156,14 +159,14 @@ def selected_formats(ydl, info: dict, quality: str, audio: str = "orig") -> list
     return chosen.get("requested_formats") or [chosen]
 
 
-def selector_sizes(ydl, info: dict) -> dict[str, int]:
+def selector_sizes(ydl, info: dict, any_site: bool = False) -> dict[str, int]:
     """Размер каждого варианта ровно по тем форматам, которые будут скачаны.
     Качество, которое даёт тот же файл, что и вариант пониже (видео не бывает в таком разрешении), не показываем."""
     duration = info.get("duration") or 0
     sizes: dict[str, int] = {}
     seen: set[tuple] = set()
     for q in ("360", "480", "720", "1080", "best"):
-        fmts = selected_formats(ydl, info, q)
+        fmts = selected_formats(ydl, info, q, any_site=any_site)
         if not fmts:
             continue
         key = tuple(sorted(str(f.get("format_id")) for f in fmts))
@@ -171,7 +174,7 @@ def selector_sizes(ydl, info: dict) -> dict[str, int]:
             continue
         seen.add(key)
         sizes[q] = sum(_fmt_size(f, duration) for f in fmts)
-    audio = selected_formats(ydl, info, "audio")
+    audio = selected_formats(ydl, info, "audio", any_site=any_site)
     if audio:
         sizes["audio"] = sum(_fmt_size(f, duration) for f in audio)
     return sizes
@@ -218,13 +221,13 @@ class Downloader:
             o["proxy"] = self.proxy
         return o
 
-    def _with_fallback(self, fn):
+    def _with_fallback(self, fn, url: str | None = None):
         """Сначала напрямую (быстро и бесплатно), при отказе YouTube — через прокси.
         Возвращает (результат, через_прокси, напрямую_заблокировано)."""
         try:
             return fn(False), False, False
         except yt_dlp.utils.DownloadError as e:
-            err = _user_error(e)
+            err = _user_error(e, url)
             blocked = isinstance(err, Blocked)
             if not self.proxy:
                 err.direct_blocked = blocked
@@ -233,24 +236,28 @@ class Downloader:
             try:
                 return fn(True), True, blocked
             except yt_dlp.utils.DownloadError as e2:
-                err2 = _user_error(e2)
+                err2 = _user_error(e2, url)
                 err2.direct_blocked = blocked
                 raise err2 from e2
 
     # --- probe ---
-    def _probe_sync(self, video_id: str) -> ProbeResult:
+    def _probe_sync(self, video_id: str, url: str | None = None) -> ProbeResult:
         def run(use_proxy):
             with yt_dlp.YoutubeDL(self._opts(use_proxy)) as ydl:
-                info = ydl.extract_info(_url(video_id), download=False)
-                return info, selector_sizes(ydl, info)
-        (info, sizes), *_ = self._with_fallback(run)
+                info = ydl.extract_info(url or _url(video_id), download=False)
+                return info, selector_sizes(ydl, info, any_site=bool(url))
+        (info, sizes), *_ = self._with_fallback(run, url)
         result = summarize_formats(info)  # аудиодорожки и запасная оценка
+        result.video_id = video_id
+        if url:
+            result.audio_tracks = []      # выбор дорожки — только у YouTube
+            result.author = info.get("uploader") or info.get("channel") or None
         if sizes:
             result.sizes = sizes
         return result
 
-    async def probe(self, video_id: str) -> ProbeResult:
-        return await asyncio.to_thread(self._probe_sync, video_id)
+    async def probe(self, video_id: str, url: str | None = None) -> ProbeResult:
+        return await asyncio.to_thread(self._probe_sync, video_id, url)
 
     # --- список видео канала (для страниц дальше 15 последних из RSS) ---
     def _uploads_sync(self, channel_id: str, start: int, count: int) -> list[dict]:
@@ -270,11 +277,11 @@ class Downloader:
 
     # --- download ---
     def _download_sync(self, video_id: str, quality: str, audio: str,
-                       on_progress: Callable[[int, int], None] | None) -> DownloadedFile:
+                       on_progress: Callable[[int, int], None] | None, url: str | None = None) -> DownloadedFile:
         def run(use_proxy):
             o = self._opts(use_proxy)
-            o["format"] = format_selector(quality, audio)
-            o["outtmpl"] = os.path.join(self.dir, f"{video_id}-{quality}-{audio}-{int(time.time())}.%(ext)s")
+            o["format"] = format_selector(quality, audio, any_site=bool(url))
+            o["outtmpl"] = os.path.join(self.dir, f"{video_id.lstrip('.')}-{quality}-{audio}-{int(time.time())}.%(ext)s")
             if quality == "audio":
                 o["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a"}]
             else:
@@ -282,7 +289,7 @@ class Downloader:
             progress = OverallProgress(on_progress)
             o["progress_hooks"] = [progress]
             with yt_dlp.YoutubeDL(o) as ydl:
-                info = ydl.extract_info(_url(video_id), download=False)
+                info = ydl.extract_info(url or _url(video_id), download=False)
                 est = sum(_fmt_size(f, info.get("duration") or 0) for f in (info.get("requested_formats") or [info]))
                 progress.expected = est
                 if est > self.max_bytes:
@@ -300,13 +307,13 @@ class Downloader:
                                   int(info.get("duration") or 0), info.get("width"), info.get("height"), size,
                                   author=info.get("channel") or info.get("uploader"),
                                   description=info.get("description"), chapters=chapter_list(info))
-        f, via_proxy, blocked = self._with_fallback(run)
+        f, via_proxy, blocked = self._with_fallback(run, url)
         f.via_proxy, f.direct_blocked = via_proxy, blocked
         return f
 
     async def download(self, video_id: str, quality: str, audio: str,
-                       on_progress: Callable[[int, int], None] | None = None) -> DownloadedFile:
-        return await asyncio.to_thread(self._download_sync, video_id, quality, audio, on_progress)
+                       on_progress: Callable[[int, int], None] | None = None, url: str | None = None) -> DownloadedFile:
+        return await asyncio.to_thread(self._download_sync, video_id, quality, audio, on_progress, url)
 
     def cleanup(self, older_than_s: int = 3600) -> None:
         now = time.time()
@@ -330,8 +337,42 @@ def _url(video_id: str) -> str:
     return f"https://www.youtube.com/watch?v={video_id}"
 
 
-def _user_error(e: Exception) -> DownloadError:
+def site_name(url: str | None) -> str:
+    u = (url or "").lower()
+    for host, name in (("rutube", "RuTube"), ("vk.", "VK"), ("vkvideo", "VK"), ("instagram", "Instagram"),
+                       ("instagr.am", "Instagram")):
+        if host in u:
+            return name
+    return "YouTube"
+
+
+def _other_site_error(msg: str, site: str) -> DownloadError:
+    low = msg.lower()
+    if "unsupported url" in low:
+        return DownloadError("Эту ссылку скачать не получится — пришлите ссылку на само видео.")
+    if "no video" in low or "there is no video" in low:
+        return DownloadError("В этой публикации нет видео.")
+    if site == "Instagram" and any(w in low for w in ("login", "rate-limit", "rate limit", "not available",
+                                                      "cookies", "401", "403")):
+        return Blocked("Instagram не отдал это видео: закрытый профиль или Instagram просит войти в аккаунт. "
+                       "Попробуйте позже или другой ролик.")
+    if "registered users" in low or "login" in low or "sign in" in low or "authoriz" in low:
+        return Blocked(f"{site} показывает это видео только после входа в аккаунт — скачать не получится.")
+    if "private" in low or ("access" in low and "denied" in low):
+        return DownloadError("Видео закрыто автором — скачать нельзя.")
+    if "live" in low and "not" not in low:
+        return DownloadError("Прямые эфиры скачивать нельзя — дождитесь записи.")
+    if any(w in low for w in ("not found", "404", "unavailable", "removed", "deleted")):
+        return DownloadError("Видео не найдено — удалено или закрыто.")
+    if "geo" in low or "country" in low:
+        return DownloadError(f"{site} не показывает это видео в стране, где работает бот.")
+    return DownloadError(f"Не удалось скачать видео с {site}.")
+
+
+def _user_error(e: Exception, url: str | None = None) -> DownloadError:
     msg = str(e)
+    if url:
+        return _other_site_error(msg, site_name(url))
     if "Sign in to confirm" in msg or "bot" in msg.lower() or "403" in msg:
         return Blocked("YouTube заблокировал скачивание с сервера. Нужен прокси.")
     if "Private video" in msg or "unavailable" in msg.lower():

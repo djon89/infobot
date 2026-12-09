@@ -141,6 +141,17 @@ def _dl_buttons(video_id: str, dl, extras=()) -> tuple[B, list[list[B]]]:
     return main, more
 
 
+def ext_card(video_id: str, dl, extras=()) -> InlineKeyboardMarkup:
+    """Видео с RuTube, VK или Instagram: только скачать (конспекты — для YouTube)."""
+    main, more = _dl_buttons(video_id, dl, extras)
+    rows = [[main], *more]
+    tail = [B(text="🎚 Другое качество", callback_data=f"pick:{video_id}")]
+    if dl.quality != "audio":
+        tail.insert(0, B(text="🎧 Только звук", callback_data=f"dl:{video_id}:audio:orig"))
+    rows.append(tail)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def channel_button(video_id: str) -> B:
     """Следующий шаг после видео: список других видео этого канала."""
     return B(text="📺 Ещё видео канала", callback_data=f"chx:{video_id}")

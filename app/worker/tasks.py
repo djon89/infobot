@@ -9,13 +9,15 @@ import time
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
-from aiogram.types import BufferedInputFile, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, ReplyParameters
+from aiogram.types import (BufferedInputFile, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions,
+                           ReplyParameters)
 from sqlalchemy import delete, func, select
 
 from app.bot import keyboards as kb
 from app.db import repo
-from app.db.models import (CompareRun, DownloadLog, Job, SectionDeepDive, UserProfile, Video, VideoExtra, VideoFile,
-                            utcnow)
+from app.db.models import (CompareRun, DownloadLog, ExtVideo, Job, SectionDeepDive, UserProfile, Video, VideoExtra,
+                            VideoFile, utcnow)
+from app.services import platforms
 from app.services.downloader import QUALITY_LABELS, DownloadError, human_size
 from app.services.llm.base import LLMError
 from app.services.splitter import split_media
@@ -551,11 +553,33 @@ async def _log_download(ctx, **kw):
         log.exception("download log failed")
 
 
+async def _source_url(ctx, video_id: str) -> str | None:
+    """Ссылка на видео с RuTube, VK или Instagram; у YouTube — None (качаем по номеру)."""
+    if not platforms.is_ext(video_id):
+        return None
+    async with ctx["sessionmaker"]() as db:
+        return await platforms.url_of(db, video_id)
+
+
+class StaleLink(DownloadError):
+    def __init__(self):
+        super().__init__("Ссылка устарела — пришлите её ещё раз.")
+
+
+async def _probe(ctx, video_id: str):
+    if not platforms.is_ext(video_id):
+        return await ctx["downloader"].probe(video_id)
+    url = await _source_url(ctx, video_id)
+    if not url:
+        raise StaleLink()
+    return await ctx["downloader"].probe(video_id, url=url)
+
+
 async def probe_video(ctx, *, chat_id: int, video_id: str, status_message_id: int,
                       max_quality: str | None = None):
     bot: Bot = ctx["bot"]
     try:
-        p = await ctx["downloader"].probe(video_id)
+        p = await _probe(ctx, video_id)
     except DownloadError as e:
         await _status(bot, chat_id, status_message_id, f"❌ {e}")
         return
@@ -583,13 +607,22 @@ async def card_sizes(ctx, *, chat_id: int, message_id: int, user_id: int, video_
     """Карточка видео пришла сразу, а размер скачивания узнаём в фоне (yt-dlp, несколько секунд) и дописываем
     на кнопку: «⬇️ Скачать (720p · ~85 МБ)». Не вышло — кнопка остаётся без размера."""
     sizes = await downloads.cached_sizes(ctx.get("redis"), video_id)
+    ext = platforms.is_ext(video_id)
     if sizes is None:
         try:
-            p = await ctx["downloader"].probe(video_id)
+            p = await _probe(ctx, video_id)
         except Exception as e:  # noqa: BLE001 — видео недоступно, YouTube не ответил и т.п.
             log.info("card sizes for %s: %s", video_id, e)
+            if ext and isinstance(e, DownloadError):   # у других площадок сразу честно говорим, что не скачать
+                try:
+                    await ctx["bot"].edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)
+                    await ctx["bot"].send_message(chat_id, f"❌ {_esc(str(e))}", reply_to_message_id=message_id)
+                except TelegramAPIError:
+                    pass
             return
         sizes = p.sizes
+        if ext:
+            await _remember_title(ctx, video_id, p.title, p.author)
         try:
             await ctx["redis"].set(downloads.probe_key(video_id), json.dumps(dataclasses.asdict(p)),
                                    ex=downloads.PROBE_TTL)
@@ -597,12 +630,34 @@ async def card_sizes(ctx, *, chat_id: int, message_id: int, user_id: int, video_
             pass
     async with ctx["sessionmaker"]() as db:
         markup, dl = await downloads.card_markup(db, ctx["settings"], user_id, video_id, sizes, from_library)
+        row = await db.get(ExtVideo, video_id) if ext else None
+    if ext and row is not None:   # у других площадок дописываем и название видео
+        try:
+            await ctx["bot"].edit_message_text(
+                texts.ext_card(platforms.name_of(video_id), row.url, row.title, row.author), chat_id=chat_id,
+                message_id=message_id, reply_markup=markup,
+                link_preview_options=LinkPreviewOptions(prefer_small_media=True))
+        except TelegramAPIError:
+            pass
+        return
     if not dl.size:
         return
     try:
         await ctx["bot"].edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=markup)
     except TelegramAPIError:
         pass  # карточку удалили или кнопки уже те же
+
+
+async def _remember_title(ctx, video_id: str, title: str | None, author: str | None) -> None:
+    try:
+        async with ctx["sessionmaker"]() as db:
+            row = await db.get(ExtVideo, video_id)
+            if row is not None:
+                row.title = (title or "")[:500] or row.title
+                row.author = (author or "")[:200] or row.author
+                await db.commit()
+    except Exception:  # noqa: BLE001 — название не должно мешать скачиванию
+        log.exception("ext title for %s failed", video_id)
 
 
 # ---------- прогресс ----------
@@ -787,13 +842,37 @@ async def _captioner(ctx, user_id: int, video_id: str, f=None, tag: str | None =
     return captions.maker(video_id, extra, video, rt.promo_text, username, name, user_id, tag)
 
 
+async def _ext_captioner(ctx, user_id: int, video_id: str, f=None):
+    """Подпись к видео с RuTube, VK или Instagram: название (ссылка на оригинал), автор, описание и строка о боте."""
+    if f is not None:
+        await _remember_title(ctx, video_id, f.title, f.author)
+    async with ctx["sessionmaker"]() as db:
+        row = await db.get(ExtVideo, video_id)
+        rt = await runtime.load(db, ctx["settings"])
+    username, name = await referrals.bot_identity(ctx["bot"])
+    title = (row and row.title) or (f and f.title) or f"Видео · {platforms.name_of(video_id)}"
+    url = row.url if row else ""
+    author = (row and row.author) or (f and f.author) or None
+    desc = captions.short_description(f.description if f else None)
+    bot_link = referrals.ref_link(username, user_id) if username else None
+
+    def make(part: int | None = None, parts: int | None = None, offset: int | None = 0,
+             duration: int | None = None) -> str:
+        return captions.video_caption(title=title, url=url, author=author, description=desc, bot_link=bot_link,
+                                      bot_name=name, promo=rt.promo_text, part=part, parts=parts)
+    return make, captions.simple_caption(title, url)
+
+
 async def _captions_or_plain(ctx, user_id: int, video_id: str, f=None, tag: str | None = None):
     """Подпись не должна мешать отправке видео: при любой ошибке — простая подпись с названием."""
     try:
+        if platforms.is_ext(video_id):
+            return await _ext_captioner(ctx, user_id, video_id, f)
         return await _captioner(ctx, user_id, video_id, f, tag)
     except Exception:  # noqa: BLE001
         log.exception("caption for %s failed", video_id)
-        plain = captions.simple_caption(f.title if f else video_id, f"https://www.youtube.com/watch?v={video_id}")
+        plain = (html.escape((f.title if f else "") or "Видео") if platforms.is_ext(video_id) else
+                 captions.simple_caption(f.title if f else video_id, f"https://www.youtube.com/watch?v={video_id}"))
         return (lambda *a, **k: plain), plain
 
 
@@ -813,6 +892,9 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
     sm = ctx["sessionmaker"]
     settings = ctx["settings"]
     label = QUALITY_LABELS.get(quality, quality)
+    other_site = platforms.is_ext(video_id)   # RuTube, VK, Instagram: без библиотеки и кнопки «Конспект»
+    site = platforms.name_of(video_id)
+    after = None if other_site else kb.after_video(video_id)
 
     async def finish(ok: bool, err: str | None = None):
         async with sm() as db:
@@ -830,7 +912,7 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
         cached = await repo.find_video_file(db, video_id, quality, audio)
     if cached:
         items = _cached_parts(cached.file_id)
-        tag = await _mark_download(ctx, user_id, video_id, quality)
+        tag = None if other_site else await _mark_download(ctx, user_id, video_id, quality)
         make, short = await _captions_or_plain(ctx, user_id, video_id, tag=tag)
         n = len(items)
         try:
@@ -838,7 +920,7 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
                 caption = make(i, n, start, dur) if n > 1 else make()
                 await _send_media(bot, chat_id, fid, is_audio=cached.is_audio, silent=i > 1, caption=caption,
                                   fallback_caption=short + (f"\nЧасть {i} из {n}" if n > 1 else ""),
-                                  reply_markup=kb.after_video(video_id) if i == n else None)
+                                  reply_markup=after if i == n else None)
         except TelegramBadRequest:
             log.warning("cached file_id for %s is invalid, downloading again", video_id)
         else:
@@ -859,21 +941,27 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
             return
         last["t"] = now
         frac = min(0.99, done / total)
-        text = (f"⬇️ Скачиваю с YouTube · {label}\n"
+        text = (f"⬇️ Скачиваю с {site} · {label}\n"
                 f"{progress_bar(frac)} {int(frac * 100)}% · {human_size(done)} из ~{human_size(total)}")
         asyncio.run_coroutine_threadsafe(_status(bot, chat_id, status_message_id, text), loop)
 
     await _status(bot, chat_id, status_message_id, f"⬇️ Скачиваю ({label})…")
     path = None
     try:
-        f = await ctx["downloader"].download(video_id, quality, audio, on_progress)
+        if other_site:
+            url = await _source_url(ctx, video_id)
+            if not url:
+                raise StaleLink()
+            f = await ctx["downloader"].download(video_id, quality, audio, on_progress, url=url)
+        else:
+            f = await ctx["downloader"].download(video_id, quality, audio, on_progress)
         # человеческое имя файла: «Название видео.mp4»
         ext = f.path.rsplit(".", 1)[-1]
         job_dir = os.path.join(os.path.dirname(f.path), f"job{job_id}")
         os.makedirs(job_dir, exist_ok=True)
         path = os.path.join(job_dir, f"{nice_name(f.title)}.{ext}")
         os.replace(f.path, path)
-        tag = await _mark_download(ctx, user_id, video_id, quality, f.title, f.author)
+        tag = None if other_site else await _mark_download(ctx, user_id, video_id, quality, f.title, f.author)
         make, short = await _captions_or_plain(ctx, user_id, video_id, f, tag)
         if f.size <= settings.max_upload_bytes:
             local = bool(settings.telegram_api_url)
@@ -881,7 +969,7 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
                 media = f"file://{path}" if local else up.file(path)
                 stored = await _send_media(bot, chat_id, media, is_audio=f.is_audio, caption=make(), title=f.title,
                                            duration=f.duration, width=f.width, height=f.height, fallback_caption=short,
-                                           reply_markup=kb.after_video(video_id))
+                                           reply_markup=after)
         else:
             # Telegram принимает от бота файл до 50 МБ — большое видео режем на части без потери качества
             await _status(bot, chat_id, status_message_id,
@@ -897,7 +985,7 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
                         bot, chat_id, up.file(named), is_audio=f.is_audio, caption=make(i, n, start, part.duration),
                         title=f"{f.title} — часть {i} из {n}", duration=part.duration, width=f.width, height=f.height,
                         silent=i > 1, fallback_caption=f"{short}\nЧасть {i} из {n}",
-                        reply_markup=kb.after_video(video_id) if i == n else None)
+                        reply_markup=after if i == n else None)
                     up.part_done(part.size)
                     sent.append([fid, start, part.duration])  # начало части — чтобы из кэша подписать её так же
                     start += part.duration

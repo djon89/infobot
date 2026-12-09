@@ -98,16 +98,18 @@ def quality_label(q: str | None) -> str:
 BOT_DESCRIPTION = (
     "Пришлите ссылку на YouTube-видео и выберите, что нужно: конспект (главные идеи, выводы и таймкоды), "
     "текст видео или само видео в Telegram.\n\n"
+    "Скачиваю видео и с RuTube, VK и Instagram.\n\n"
     "Ещё умею раз в день присылать сводку новых видео с ваших каналов.\n\n"
     "Попробовать можно бесплатно. Нажмите «Старт»."
 )
-BOT_SHORT_DESCRIPTION = "Конспекты YouTube-видео за пару минут, скачивание в Telegram и ежедневная сводка каналов."
+BOT_SHORT_DESCRIPTION = ("Конспекты YouTube-видео за пару минут, скачивание видео с YouTube, RuTube, VK и Instagram "
+                         "и ежедневная сводка каналов.")
 
 
 # ---------- онбординг ----------
 
 WHAT_I_DO = ("Пришлите ссылку на YouTube-видео — и выберите, что нужно: 📝 конспект (главные идеи, выводы "
-             "и таймкоды), 📄 текст видео или ⬇️ само видео в Telegram.")
+             "и таймкоды), 📄 текст видео или ⬇️ само видео в Telegram. Видео с RuTube, VK и Instagram тоже скачаю.")
 
 
 def _free_line(rt) -> str:
@@ -182,7 +184,16 @@ DEMO_INTRO = (
 )
 
 NEED_LINK = ("Мне нужна ссылка на YouTube-видео или канал. В приложении YouTube нажмите «Поделиться» → "
-             "«Копировать ссылку» и вставьте её сюда.\n\nВсе команды — /help")
+             "«Копировать ссылку» и вставьте её сюда.\n\n"
+             "Видео с RuTube, VK и Instagram тоже скачаю — пришлите ссылку на него.\n\nВсе команды — /help")
+
+
+def ext_card(platform_name: str, url: str, title: str | None = None, author: str | None = None) -> str:
+    """Карточка видео с RuTube, VK или Instagram: что это за видео и что с ним можно сделать."""
+    head = f"🎬 <b>{html.escape(title[:200])}</b>" if title else f"🎬 <b>Видео · {platform_name}</b>"
+    sub = " · ".join(x for x in (html.escape(author[:80]) if author else "", platform_name) if x)
+    return (f"{head}\n<i>{sub}</i>\n{html.escape(url)}\n\n"
+            "Это видео могу скачать — видео или только звук. Конспект и текст пока делаю только для YouTube.")
 
 WRITING_SUMMARY = ("✍️ Пишу конспект — обычно 1–3 минуты. Ждать в чате не обязательно: "
                    "когда будет готово, придёт уведомление.")

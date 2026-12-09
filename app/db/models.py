@@ -375,3 +375,15 @@ class CardOrder(Base):
     transaction_id: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
     paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ExtVideo(Base):
+    """Видео с RuTube, VK или Instagram, которое прислали боту (app/services/platforms.py): номер внутри бота
+    («.r…», «.v…», «.i…» — 11 знаков, как у YouTube) → ссылка. Название и автор — после первой проверки."""
+    __tablename__ = "ext_videos"
+    id: Mapped[str] = mapped_column(String(16), primary_key=True)
+    platform: Mapped[str] = mapped_column(String(16))
+    url: Mapped[str] = mapped_column(Text)
+    title: Mapped[str | None] = mapped_column(Text)
+    author: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

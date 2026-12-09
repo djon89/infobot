@@ -90,7 +90,11 @@ async def card_markup(s, settings: Settings, user_id: int, video_id: str, sizes:
     from app import library
     from app.bot import keyboards as kb
     from app.db.models import Video
+    from app.services import platforms
     from app.services.summarizer import load_summary
+    if platforms.is_ext(video_id):
+        dl, extras = await options(s, settings, user_id, video_id, sizes)
+        return kb.ext_card(video_id, dl, extras), dl
     marks = (await library.marks_for(s, user_id, [video_id])).get(video_id, {})
     v = await s.get(Video, video_id)
     has_summary = "summary" in marks and bool(v and load_summary(v.summary))
