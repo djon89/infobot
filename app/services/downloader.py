@@ -1,4 +1,4 @@
-"""Скачивание видео/аудио с YouTube (а также RuTube, VK и Instagram — app/services/platforms.py) через yt-dlp.
+"""Скачивание видео/аудио с YouTube (и других площадок — app/services/platforms.py) через yt-dlp.
 
 Против блокировок: PO-токены (сервис bgutil) + JS-рантайм node + опционально прокси.
 Видео с других площадок качается по ссылке (url=…); без неё — YouTube по номеру видео.
@@ -337,13 +337,21 @@ def _url(video_id: str) -> str:
     return f"https://www.youtube.com/watch?v={video_id}"
 
 
+SITES = (("rutube.ru", "RuTube"), ("vk.com", "VK"), ("vk.ru", "VK"), ("vkvideo.ru", "VK"),
+         ("instagram.com", "Instagram"), ("instagr.am", "Instagram"), ("tiktok.com", "TikTok"), ("x.com", "X"),
+         ("twitter.com", "X"), ("dzen.ru", "Дзен"), ("zen.yandex.ru", "Дзен"), ("ok.ru", "Одноклассники"),
+         ("likee.video", "Likee"), ("pinterest.com", "Pinterest"), ("pin.it", "Pinterest"),
+         ("facebook.com", "Facebook"), ("fb.watch", "Facebook"), ("twitch.tv", "Twitch"))
+STRICT_SITES = ("Instagram", "TikTok", "Facebook", "X")   # часто не отдают видео серверам без входа
+
+
 def site_name(url: str | None) -> str:
-    u = (url or "").lower()
-    for host, name in (("rutube", "RuTube"), ("vk.", "VK"), ("vkvideo", "VK"), ("instagram", "Instagram"),
-                       ("instagr.am", "Instagram")):
-        if host in u:
+    from urllib.parse import urlsplit
+    host = (urlsplit(url or "").hostname or "").lower()
+    for domain, name in SITES:
+        if host == domain or host.endswith("." + domain):
             return name
-    return "YouTube"
+    return "YouTube" if not url else "сайта"
 
 
 def _other_site_error(msg: str, site: str) -> DownloadError:
@@ -352,12 +360,12 @@ def _other_site_error(msg: str, site: str) -> DownloadError:
         return DownloadError("Эту ссылку скачать не получится — пришлите ссылку на само видео.")
     if "no video" in low or "there is no video" in low:
         return DownloadError("В этой публикации нет видео.")
-    if site == "Instagram" and any(w in low for w in ("login", "rate-limit", "rate limit", "not available",
-                                                      "cookies", "401", "403")):
-        return Blocked("Instagram не отдал это видео: закрытый профиль или Instagram просит войти в аккаунт. "
-                       "Попробуйте позже или другой ролик.")
+    if site in STRICT_SITES and any(w in low for w in ("login", "log in", "rate-limit", "rate limit", "not available",
+                                                       "cookies", "401", "403", "ip address", "blocked")):
+        return Blocked(f"{site} не отдал это видео: закрытый профиль или {site} просит войти в аккаунт. "
+                       "Попробуйте позже или другое видео.")
     if "registered users" in low or "login" in low or "sign in" in low or "authoriz" in low:
-        return Blocked(f"{site} показывает это видео только после входа в аккаунт — скачать не получится.")
+        return Blocked(f"Это видео доступно только после входа в аккаунт ({site}) — скачать не получится.")
     if "private" in low or ("access" in low and "denied" in low):
         return DownloadError("Видео закрыто автором — скачать нельзя.")
     if "live" in low and "not" not in low:
@@ -365,8 +373,8 @@ def _other_site_error(msg: str, site: str) -> DownloadError:
     if any(w in low for w in ("not found", "404", "unavailable", "removed", "deleted")):
         return DownloadError("Видео не найдено — удалено или закрыто.")
     if "geo" in low or "country" in low:
-        return DownloadError(f"{site} не показывает это видео в стране, где работает бот.")
-    return DownloadError(f"Не удалось скачать видео с {site}.")
+        return DownloadError(f"Это видео недоступно в стране, где работает бот ({site}).")
+    return DownloadError(f"Не удалось скачать видео ({site}). Попробуйте позже.")
 
 
 def _user_error(e: Exception, url: str | None = None) -> DownloadError:

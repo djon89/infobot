@@ -72,8 +72,65 @@ def test_formats_and_errors_of_other_sites():
     assert "закрыто автором" in str(err("This video is private", RT))
     assert "не найдено" in str(err("HTTP Error 404: Not Found", RT))
     assert "нет видео" in str(err("There is no video in this post", ig))
-    assert str(err("something odd", RT)) == "Не удалось скачать видео с RuTube."
+    assert str(err("something odd", RT)) == "Не удалось скачать видео (RuTube). Попробуйте позже."
+    tt = "https://www.tiktok.com/@/video/7301234567890123456"
+    assert str(err("Your IP address is blocked from accessing this post", tt)).startswith("TikTok не отдал")
+    assert "нет видео" in str(err("No video could be found in this tweet", "https://x.com/i/status/1790000000000000000"))
+    assert "только после входа в аккаунт (Одноклассники)" in str(err("Login required", "https://ok.ru/video/123456"))
     assert "YouTube" in str(_user_error(yt_dlp.utils.DownloadError("Sign in to confirm you're not a bot")))
+
+
+NEW = {   # ссылка, как её присылают → (площадка, ссылка для yt-dlp)
+    "https://www.tiktok.com/@user.name/video/7301234567890123456?is_from_webapp=1":
+        ("tiktok", "https://www.tiktok.com/@/video/7301234567890123456"),
+    "https://m.tiktok.com/v/7301234567890123457.html": ("tiktok", "https://www.tiktok.com/@/video/7301234567890123457"),
+    "https://vm.tiktok.com/ZMabcd123/": ("tiktok", "https://vm.tiktok.com/ZMabcd123/"),
+    "vt.tiktok.com/ZSabcd124": ("tiktok", "https://vt.tiktok.com/ZSabcd124/"),
+    "https://www.tiktok.com/t/ZTabcd125/": ("tiktok", "https://www.tiktok.com/t/ZTabcd125/"),
+    "https://x.com/someone/status/1790000000000000000?s=46": ("x", "https://x.com/i/status/1790000000000000000"),
+    "https://twitter.com/a_b/status/1790000000000000001/video/1": ("x", "https://x.com/i/status/1790000000000000001"),
+    "https://mobile.twitter.com/i/web/status/1790000000000000002": ("x", "https://x.com/i/status/1790000000000000002"),
+    "https://dzen.ru/video/watch/64F1C0A1B2C3D4E5F6A7B8C9": ("dzen", "https://dzen.ru/video/watch/64f1c0a1b2c3d4e5f6a7b8c9"),
+    "https://dzen.ru/shorts/64f1c0a1b2c3d4e5f6a7b8ca": ("dzen", "https://dzen.ru/video/watch/64f1c0a1b2c3d4e5f6a7b8ca"),
+    "https://m.ok.ru/video/1234567890123": ("ok", "https://ok.ru/video/1234567890123"),
+    "https://ok.ru/live/1234567890124": ("ok", "https://ok.ru/video/1234567890124"),
+    "https://likee.video/@user/video/7123456789012345678": ("likee", "https://likee.video/@user/video/7123456789012345678"),
+    "https://l.likee.video/v/AbCdE": ("likee", "https://l.likee.video/v/AbCdE"),
+    "https://ru.pinterest.com/pin/123456789012345678/": ("pinterest", "https://www.pinterest.com/pin/123456789012345678/"),
+    "https://pin.it/AbCdEf123": ("pinterest", "https://pin.it/AbCdEf123"),
+    "https://www.facebook.com/watch/?v=1234567890": ("facebook", "https://www.facebook.com/watch/?v=1234567890"),
+    "https://web.facebook.com/reel/1234567891": ("facebook", "https://www.facebook.com/watch/?v=1234567891"),
+    "https://www.facebook.com/some.page/videos/1234567892/": ("facebook", "https://www.facebook.com/watch/?v=1234567892"),
+    "https://www.facebook.com/share/v/AbCdEf/": ("facebook", "https://www.facebook.com/share/v/AbCdEf/"),
+    "https://fb.watch/abcDEF123/": ("facebook", "https://fb.watch/abcDEF123/"),
+    "https://www.twitch.tv/streamer/clip/SomeClip-Slug_1": ("twitch", "https://clips.twitch.tv/SomeClip-Slug_1"),
+    "https://clips.twitch.tv/OtherClip": ("twitch", "https://clips.twitch.tv/OtherClip"),
+    "https://www.twitch.tv/videos/1234567890": ("twitch", "https://www.twitch.tv/videos/1234567890"),
+}
+
+
+def test_more_platforms_are_recognized():
+    for raw, (platform, url) in NEW.items():
+        links = platforms.extract_links(f"вот {raw} ок")
+        assert [(x.platform, x.url) for x in links] == [(platform, url)], raw
+        assert links[0].id[1] == platforms.LETTER[platform] and len(links[0].id) == 11
+    ids = [x.id for x in platforms.extract_links(" ".join(NEW))]
+    assert len(ids) == len(set(ids)) == len(NEW)                      # у каждого видео свой номер
+    assert platforms.extract_links("https://box.com/user/status/1234567890") == []          # не x.com
+    assert platforms.extract_links("https://www.tiktok.com/@user/photo/7301234567890123456") == []   # фото — не видео
+    assert platforms.name_of(platforms.ext_id("x", "1")) == "X (Twitter)"
+
+
+def test_ytdlp_understands_every_link_we_build():
+    """Каждую ссылку, которую бот отдаёт yt-dlp, тот узнаёт по своим правилам (короткие — через переадресацию)."""
+    from yt_dlp.extractor import gen_extractor_classes
+    ies = [ie for ie in gen_extractor_classes() if ie.IE_NAME != "generic"]
+    short = ("pin.it", "fb.watch", "l.likee.video", "facebook.com/share/")
+    for _, url in [*NEW.values(), ("rutube", RT), ("vk", "https://vk.com/video-1_2"),
+                   ("instagram", "https://www.instagram.com/p/DAbc123xyz/")]:
+        if any(s in url for s in short):
+            continue
+        assert any(ie.suitable(url) for ie in ies), url
 
 
 def test_card_buttons_fit_and_offer_audio():

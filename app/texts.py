@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from app.limits import Denied, Usage
 from app.plans import Plan
 from app.services.downloader import QUALITY_LABELS
+from app.services.platforms import SUPPORTED
 
 
 def plural(n: int, one: str, few: str, many: str) -> str:
@@ -98,18 +99,19 @@ def quality_label(q: str | None) -> str:
 BOT_DESCRIPTION = (
     "Пришлите ссылку на YouTube-видео и выберите, что нужно: конспект (главные идеи, выводы и таймкоды), "
     "текст видео или само видео в Telegram.\n\n"
-    "Скачиваю видео и с RuTube, VK и Instagram.\n\n"
+    f"Скачиваю видео и с других площадок: {SUPPORTED}.\n\n"
     "Ещё умею раз в день присылать сводку новых видео с ваших каналов.\n\n"
     "Попробовать можно бесплатно. Нажмите «Старт»."
 )
-BOT_SHORT_DESCRIPTION = ("Конспекты YouTube-видео за пару минут, скачивание видео с YouTube, RuTube, VK и Instagram "
-                         "и ежедневная сводка каналов.")
+BOT_SHORT_DESCRIPTION = ("Конспекты YouTube-видео за пару минут, скачивание с YouTube, TikTok, Instagram, VK "
+                         "и других площадок.")
 
 
 # ---------- онбординг ----------
 
 WHAT_I_DO = ("Пришлите ссылку на YouTube-видео — и выберите, что нужно: 📝 конспект (главные идеи, выводы "
-             "и таймкоды), 📄 текст видео или ⬇️ само видео в Telegram. Видео с RuTube, VK и Instagram тоже скачаю.")
+             "и таймкоды), 📄 текст видео или ⬇️ само видео в Telegram. Видео с TikTok, Instagram, VK, RuTube и других "
+             "площадок тоже скачаю.")
 
 
 def _free_line(rt) -> str:
@@ -185,7 +187,7 @@ DEMO_INTRO = (
 
 NEED_LINK = ("Мне нужна ссылка на YouTube-видео или канал. В приложении YouTube нажмите «Поделиться» → "
              "«Копировать ссылку» и вставьте её сюда.\n\n"
-             "Видео с RuTube, VK и Instagram тоже скачаю — пришлите ссылку на него.\n\nВсе команды — /help")
+             f"Скачаю видео и с других площадок: {SUPPORTED} — пришлите ссылку на него.\n\nВсе команды — /help")
 
 
 def ext_card(platform_name: str, url: str, title: str | None = None, author: str | None = None) -> str:
