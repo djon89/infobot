@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 import shutil
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Callable
@@ -66,6 +67,7 @@ class DownloadedFile:
     chapters: list | None = None  # [[начало в секундах, название], …] — главы, которые автор разметил на YouTube
     est_exact: int = 0            # из оценки до скачивания: точно известная часть размера…
     est_approx: dict = field(default_factory=dict)   # …и примерная по видам форматов {"hls": байт} — для поправки
+    reserved: int = 0             # сколько места на диске обещано этому скачиванию (освободить: release_space)
 
 
 def chapter_list(info: dict) -> list:
@@ -333,21 +335,28 @@ class Downloader:
                 progress.expected = est
                 if est > self.max_bytes:
                     raise TooBig(est, self.max_bytes)
-                check_space(self.dir, est * 2.2)   # видео и звук по отдельности, склейка, потом ещё и нарезка
-                info = ydl.process_ie_result(info, download=True)
+                # видео и звук по отдельности, склейка, потом ещё и нарезка; освобождает задача после отправки
+                reserved = check_space(self.dir, est * 2.2, reserve=True)
+                try:
+                    info = ydl.process_ie_result(info, download=True)
+                except BaseException:
+                    release_space(reserved)
+                    raise
             req = (info.get("requested_downloads") or [{}])[0]
             path = req.get("filepath") or req.get("_filename")
             if not path or not os.path.exists(path):
+                release_space(reserved)
                 raise DownloadError("Файл не скачался.")
             size = os.path.getsize(path)
             if size > self.max_bytes:
                 os.remove(path)
+                release_space(reserved)
                 raise TooBig(size, self.max_bytes)
             return DownloadedFile(path, quality == "audio", info.get("title") or video_id,
                                   int(info.get("duration") or 0), info.get("width"), info.get("height"), size,
                                   author=info.get("channel") or info.get("uploader"),
                                   description=info.get("description"), chapters=chapter_list(info),
-                                  est_exact=est_exact, est_approx=est_approx)
+                                  est_exact=est_exact, est_approx=est_approx, reserved=reserved)
         f, via_proxy, blocked = self._with_fallback(run, url)
         f.via_proxy, f.direct_blocked = via_proxy, blocked
         return f
@@ -378,22 +387,44 @@ class TooBig(DownloadError):
 NO_SPACE = ("На сервере сейчас не хватает места для такого большого видео. Выберите качество пониже "
             "или попробуйте позже.")
 
+# Место, которое уже обещано идущим скачиваниям (их может быть несколько одновременно): иначе каждое по отдельности
+# решит, что места хватает, а вместе они заполнят диск.
+_space_lock = threading.Lock()
+_reserved = 0
 
-def check_space(path: str, need: float) -> None:
-    """Хватит ли места на диске; нет — понятная ошибка человеку, а владельцу — запись в журнал (придёт в Telegram)."""
+
+def reserved_space() -> int:
+    return _reserved
+
+
+def check_space(path: str, need: float, reserve: bool = False, own: int = 0) -> int:
+    """Хватит ли места на диске с учётом других идущих скачиваний (own — уже обещанное этому же скачиванию).
+    reserve=True — запомнить обещание и вернуть его размер (потом release_space). Нет места — понятная ошибка
+    человеку, а владельцу — запись в журнал (придёт в Telegram)."""
+    global _reserved
     if need <= 0:
-        return
-    try:
-        free = shutil.disk_usage(path).free
-    except OSError:
-        return
-    if free < need:
-        log.error("Мало места на диске для скачивания: нужно ~%s, свободно %s", human_size(int(need)), human_size(free))
-        raise DownloadError(NO_SPACE)
+        return 0
+    with _space_lock:
+        try:
+            free = shutil.disk_usage(path).free
+        except OSError:
+            return 0
+        others = max(0, _reserved - own)
+        if free - others < need:
+            log.error("Мало места на диске для скачивания: нужно ~%s, свободно %s, обещано другим скачиваниям %s",
+                      human_size(int(need)), human_size(free), human_size(others))
+            raise DownloadError(NO_SPACE)
+        if not reserve:
+            return 0
+        _reserved += int(need)
+        return int(need)
 
 
-def _url(video_id: str) -> str:
-    return f"https://www.youtube.com/watch?v={video_id}"
+def release_space(amount: int) -> None:
+    global _reserved
+    if amount > 0:
+        with _space_lock:
+            _reserved = max(0, _reserved - amount)
 
 
 SITES = (("rutube.ru", "RuTube"), ("vk.com", "VK"), ("vk.ru", "VK"), ("vkvideo.ru", "VK"),

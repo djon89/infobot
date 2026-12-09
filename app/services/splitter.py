@@ -46,56 +46,90 @@ def _duration(path: str) -> float:
 PAYLOAD_SHARE = 0.98   # содержимое части — до 98% лимита: остальное — служебные данные файла (оглавление mp4)
 
 
-def _probe_packets(path: str, is_audio: bool) -> tuple[list[float], list[tuple[float, int]]] | None:
-    """(времена ключевых кадров, [(время, вес) всех пакетов]) — времена от начала файла, как их видит ffmpeg."""
-    try:
-        res = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
-                              "packet=codec_type,stream_index,pts_time,dts_time,size,flags:format=start_time",
-                              "-of", "compact=p=0:nk=0", path], capture_output=True, text=True, timeout=1800)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if res.returncode != 0:
-        return None
-    start, main, keys, packets = 0.0, None, [], []
+STEP = 0.5   # вес видео считаем по полусекундам: точности хватает, а памяти — пара мегабайт даже на фильм
+
+
+class Weights:
+    """Сколько весит видео до каждого момента: по полусекундам. Список пакетов не храним — у фильма их сотни тысяч."""
+
+    def __init__(self, bins: list[int], step: float = STEP):
+        self.step, self.cum = step, [0]
+        for b in bins:
+            self.cum.append(self.cum[-1] + b)
+
+    @property
+    def total(self) -> int:
+        return self.cum[-1]
+
+    def before(self, t: float) -> int:
+        return self.cum[max(0, min(len(self.cum) - 1, int(t / self.step)))]
+
+    @classmethod
+    def from_packets(cls, packets, step: float = STEP) -> "Weights":
+        bins: list[int] = []
+        for when, size in packets:
+            i = max(0, int(when / step))
+            if i >= len(bins):
+                bins.extend([0] * (i + 1 - len(bins)))
+            bins[i] += size
+        return cls(bins, step)
+
+
+def _probe_packets(path: str, is_audio: bool) -> tuple[list[float], Weights] | None:
+    """(времена ключевых кадров, вес видео по времени) — времена от начала файла, как их видит ffmpeg.
+    Вывод ffprobe читаем построчно, не держа его целиком в памяти."""
+    cmd = ["ffprobe", "-v", "error", "-show_entries",
+           "packet=codec_type,stream_index,pts_time,dts_time,size,flags:format=start_time",
+           "-of", "compact=p=0:nk=0", path]
     main_type = "audio" if is_audio else "video"
-    for line in res.stdout.splitlines():
-        d = dict(kv.split("=", 1) for kv in line.split("|") if "=" in kv)
-        if "codec_type" not in d:
-            if "start_time" in d:
+    start, main, keys, bins = 0.0, None, [], []
+    try:
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1 << 20) as proc:
+            for line in proc.stdout:
+                d = dict(kv.split("=", 1) for kv in line.rstrip("\n").split("|") if "=" in kv)
+                kind = d.get("codec_type")
+                if kind is None:
+                    if "start_time" in d:
+                        try:
+                            start = float(d["start_time"])
+                        except ValueError:
+                            pass
+                    continue
+                if kind not in ("video", "audio"):
+                    continue
                 try:
-                    start = float(d["start_time"])
-                except ValueError:
-                    pass
-            continue
-        if d["codec_type"] not in ("video", "audio"):
-            continue
-        try:
-            when = float(d["pts_time"] if d.get("pts_time") not in (None, "N/A") else d["dts_time"])
-            size = int(d["size"])
-        except (KeyError, ValueError):
-            continue
-        packets.append((when, size))
-        if d["codec_type"] == main_type:
-            main = d.get("stream_index") if main is None else main
-            if d.get("stream_index") == main and "K" in d.get("flags", ""):
-                keys.append(when)
-    if not packets or not keys:
+                    when = float(d["pts_time"] if d.get("pts_time") not in (None, "N/A") else d["dts_time"])
+                    size = int(d["size"])
+                except (KeyError, ValueError):
+                    continue
+                i = max(0, int(when / STEP))
+                if i >= len(bins):
+                    if i > 10_000_000:          # больше 58 суток — что-то не так с временем, не разбираем
+                        continue
+                    bins.extend([0] * (i + 1 - len(bins)))
+                bins[i] += size
+                if kind == main_type:
+                    main = d.get("stream_index") if main is None else main
+                    if d.get("stream_index") == main and "K" in d.get("flags", ""):
+                        keys.append(when)
+            proc.wait(timeout=1800)
+            if proc.returncode != 0:
+                return None
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    return sorted(k - start for k in set(keys)), sorted((w - start, s) for w, s in packets)
+    if not bins or not keys:
+        return None
+    shift = int(start / STEP) if start > 0 else 0       # время от начала файла, как его видит ffmpeg при нарезке
+    return sorted(k - start for k in set(keys)), Weights(bins[shift:])
 
 
-def plan_cuts(keys: list[float], packets: list[tuple[float, int]], budget: int) -> list[float] | None:
+def plan_cuts(keys: list[float], weights, budget: int) -> list[float] | None:
     """Где резать (по ключевым кадрам), чтобы каждая часть весила не больше budget: сначала наименьшее число
-    частей, затем — по возможности равные части. None — не получается (между ключевыми кадрами больше budget)."""
-    import bisect
-    times = [w for w, _ in packets]
-    cum = [0]
-    for _, s in packets:
-        cum.append(cum[-1] + s)
-    total = cum[-1]
-
-    def bytes_before(t: float) -> int:
-        return cum[bisect.bisect_left(times, t)]
+    частей, затем — по возможности равные части. None — не получается (между ключевыми кадрами больше budget).
+    weights — Weights или список (время, вес) пакетов."""
+    if not isinstance(weights, Weights):
+        weights = Weights.from_packets(weights)
+    total, bytes_before = weights.total, weights.before
 
     def greedy(limit: int) -> list[float] | None:
         cuts, start_bytes, best = [], 0, None
@@ -150,10 +184,10 @@ def _split_by_size(path: str, out_dir: str, part_bytes: int, maps: list[str], is
     found = _probe_packets(path, is_audio)
     if not found:
         return None
-    keys, packets = found
+    keys, weights = found
     budget = int(part_bytes * PAYLOAD_SHARE)
     for _attempt in range(3):
-        cuts = plan_cuts(keys, packets, budget)
+        cuts = plan_cuts(keys, weights, budget)
         if cuts is None:
             return None
         if not cuts:                                    # помещается целиком — режем не мы

@@ -168,6 +168,42 @@ def test_too_big_and_no_space_messages(tmp_path, monkeypatch):
     downloader.check_space(str(tmp_path), 5 * 2**20)                       # места хватает — молчим
 
 
+def test_parallel_downloads_share_disk_space(tmp_path, monkeypatch):
+    """Несколько скачиваний сразу: каждое «обещает» себе место, и вместе они не переполнят диск."""
+    import shutil
+    from app.services import downloader
+    monkeypatch.setattr(downloader, "_reserved", 0)
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: MagicMock(free=100 * 2**20))
+    first = downloader.check_space(str(tmp_path), 60 * 2**20, reserve=True)
+    assert first == 60 * 2**20 and downloader.reserved_space() == first
+    with pytest.raises(DownloadError, match="не хватает места"):          # второму 60 МБ уже не хватает
+        downloader.check_space(str(tmp_path), 60 * 2**20, reserve=True)
+    downloader.check_space(str(tmp_path), 90 * 2**20, own=first)            # своё обещание себе не мешает
+    downloader.release_space(first)
+    assert downloader.reserved_space() == 0
+    assert downloader.check_space(str(tmp_path), 60 * 2**20, reserve=True) == 60 * 2**20
+    downloader.release_space(60 * 2**20)
+
+
+async def test_download_task_releases_reserved_space(ctx, monkeypatch):
+    from app.services import downloader
+    monkeypatch.setattr(downloader, "_reserved", 0)
+
+    class Reserving(FakeDownloader):
+        async def download(self, video_id, quality, audio, on_progress=None):
+            f = await super().download(video_id, quality, audio, on_progress)
+            f.reserved = downloader.check_space(self.tmp, 1000, reserve=True)
+            return f
+    ctx["downloader"] = Reserving(str(ctx["tmp"]))
+    await tasks.download_video(ctx, job_id=1, user_id=1, chat_id=10, video_id="dQw4w9WgXcQ", quality="720",
+                               audio="orig", status_message_id=5)
+    assert downloader.reserved_space() == 0
+    ctx["bot"].send_video.side_effect = RuntimeError("telegram down")      # и при ошибке отправки — тоже
+    await tasks.download_video(ctx, job_id=2, user_id=1, chat_id=10, video_id="otherVideo1", quality="720",
+                               audio="orig", status_message_id=5)
+    assert downloader.reserved_space() == 0
+
+
 # ---------- большие видео: нарезка на части ----------
 
 async def test_split_keeps_parts_under_limit(tmp_path):

@@ -18,7 +18,8 @@ from app.db import repo
 from app.db.models import (CompareRun, DownloadLog, ExtVideo, Job, SectionDeepDive, UserProfile, Video, VideoExtra,
                             VideoFile, utcnow)
 from app.services import platforms
-from app.services.downloader import QUALITY_LABELS, DownloadError, check_space, human_size, site_name
+from app.services.downloader import (QUALITY_LABELS, DownloadError, check_space, human_size, release_space,
+                                     site_name)
 from app.services.llm.base import LLMError
 from app.services.splitter import split_media
 from app.services.llm import catalog
@@ -960,6 +961,7 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
     await _status(bot, chat_id, status_message_id, f"⬇️ Скачиваю ({label})…")
     path = None
     url = None
+    f = None
     try:
         await _use_size_ratios(ctx)
         if other_site:
@@ -993,7 +995,7 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
             await _status(bot, chat_id, status_message_id,
                           f"✂️ Видео весит {human_size(f.size)}, а Telegram принимает от ботов файлы до "
                           f"{settings.file_limit_label} — это его ограничение. Делю видео на части, качество то же…")
-            check_space(job_dir, f.size * 1.1)
+            check_space(job_dir, f.size * 1.1, own=getattr(f, "reserved", 0))
             parts = await split_media(path, os.path.join(job_dir, "parts"), settings.part_bytes, f.duration, f.is_audio)
             sent, n, start = [], len(parts), 0
             local = bool(settings.telegram_api_url)
@@ -1037,6 +1039,7 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
     finally:
         if path:
             shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        release_space(getattr(f, "reserved", 0) or 0)   # место на диске больше не нужно этому скачиванию
 
 
 async def deep_dive(ctx, *, job_id: int, user_id: int, chat_id: int, video_id: str, idx: int,

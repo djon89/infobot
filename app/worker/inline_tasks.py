@@ -19,7 +19,7 @@ from app import inline_msgs, library, referrals
 from app.bot import keyboards as kb
 from app.db import repo
 from app.db.models import VideoFile
-from app.services.downloader import QUALITY_LABELS, DownloadError, human_size
+from app.services.downloader import QUALITY_LABELS, DownloadError, human_size, release_space
 from app.services.llm.base import LLMError
 from app.services.transcript.base import TranscriptError
 from app.telegram_format import nice_name
@@ -98,6 +98,7 @@ async def inline_download(ctx, *, job_id: int, user_id: int, video_id: str, qual
     wait = kb.inline_wait(url)
     label = QUALITY_LABELS.get(quality, quality)
     path = None
+    f = None
     async with sm() as db:
         cached = await repo.find_video_file(db, video_id, quality, audio)
     try:
@@ -163,4 +164,5 @@ async def inline_download(ctx, *, job_id: int, user_id: int, video_id: str, qual
     finally:
         if path:
             shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        release_space(getattr(f, "reserved", 0) or 0)
 
