@@ -38,6 +38,10 @@ def n_downloads(n: int) -> str:
     return plural(n, "скачивание", "скачивания", "скачиваний")
 
 
+def n_hd(n: int) -> str:
+    return plural(n, "скачивание", "скачивания", "скачиваний") + " в HD"
+
+
 def amounts(summaries: int | None, downloads: int | None) -> str:
     """«2 конспекта и 3 скачивания», «2 конспекта»; пусто, если оба 0."""
     parts = [f(n) for f, n in ((n_summaries, summaries), (n_downloads, downloads)) if n]
@@ -86,8 +90,27 @@ def day(dt: datetime, tz: str) -> str:
 
 
 def price(rt) -> str:
-    """Цена — в звёздах; рубли примерные: зависят от того, где человек покупает звёзды."""
-    return f"{rt.price_stars} ⭐ в месяц (≈ {rt.price_rub} ₽)"
+    """Цена месяца: в рублях (как привычно людям) и в звёздах, которыми платят."""
+    return f"{rt.price_rub} ₽ в месяц ({rt.price_stars} ⭐)"
+
+
+def year_saving(rt) -> int:
+    """На сколько процентов год выгоднее помесячной оплаты."""
+    full = rt.price_rub * 12
+    return max(0, round((1 - rt.year_rub / full) * 100)) if full else 0
+
+
+STARS_ONLY = "Оплата сейчас — только звёздами Telegram."
+
+
+def week_offer(rt, until, tz: str) -> str:
+    return (f"🔥 <b>Только для вас, один раз:</b> неделя Премиума за {rt.week_rub} ₽ ({rt.week_stars} ⭐) — "
+            f"предложение действует до {when(until, tz)}. Без автопродления.")
+
+
+def sale_offer(rt, until, tz: str) -> str:
+    return (f"💥 <b>Скидка для вас:</b> Премиум за {rt.sale_rub} ₽ в месяц вместо {rt.price_rub} ₽ "
+            f"({rt.sale_stars} ⭐) — до {when(until, tz)}. Цена сохранится и при продлении.")
 
 
 def quality_label(q: str | None) -> str:
@@ -233,8 +256,8 @@ _DENIED = {
 
 def premium_offer(rt, per: str) -> str:
     plan = amounts(rt.premium_summaries, rt.premium_downloads)
-    return (f"⭐ <b>Если нужно больше</b> — Премиум: {plan} на {per}, текстов видео — с запасом, видео в полном "
-            f"качестве. {price(rt)}, отключить можно в любой момент.")
+    return (f"⭐ <b>Если нужно больше</b> — Премиум: {plan} на {per}, короткие видео без лимита, видео в полном "
+            f"качестве, без очереди. {price(rt)}, отключить можно в любой момент.")
 
 
 def limit_denied(d: Denied, rt, tz: str) -> str:
@@ -270,7 +293,7 @@ def limits_refreshed(plan: Plan, rt) -> str:
 
 def quality_capped(plan: Plan, rt) -> str:
     q = quality_label(plan.max_quality)
-    return (f"🔒 На бесплатном тарифе видео скачивается в качестве до {q}. "
+    return (f"💎 На бесплатном тарифе видео скачивается в качестве до {q}. "
             f"Сейчас можно скачать в {q} или только звук.\n\n"
             f"Полное качество — в Премиуме: {price(rt)}.")
 
@@ -289,7 +312,7 @@ def channels_full(plan: Plan, rt) -> str:
 def bonus_status(u: Usage, tz: str) -> str:
     """«3 конспекта (до 05.01) и 2 скачивания»; пусто, если бонусов нет."""
     parts = []
-    for bucket, fmt in (("summary", n_summaries), ("download", n_downloads)):
+    for bucket, fmt in (("summary", n_summaries), ("download", n_downloads), ("hd", n_hd)):
         if n := u.bonus_left(bucket):
             exp = u.bonus_expires.get(bucket)
             parts.append(fmt(n) + (f" (ближайшие сгорят {day(exp, tz)})" if exp else ""))
@@ -311,7 +334,8 @@ def plan_status(u: Usage, sub, tz: str) -> str:
     return line
 
 
-def premium_pitch(rt, u: Usage, sub, tz: str, stronger_model: bool = False, card: bool = False) -> str:
+def premium_pitch(rt, u: Usage, sub, tz: str, stronger_model: bool = False, card: bool = False,
+                  offers: dict | None = None) -> str:
     per = period(rt.limit_days)
     rows = [
         (f"конспекты на {per}", f"{rt.free_summaries}", f"{rt.premium_summaries}"),
@@ -320,10 +344,11 @@ def premium_pitch(rt, u: Usage, sub, tz: str, stronger_model: bool = False, card
         ("каналы в сводке", f"{rt.free_channels}", f"{rt.premium_channels}"),
     ]
     table = "\n".join(f"• {name}: {free} → <b>{prem}</b>" for name, free, prem in rows)
-    table += "\n• тексты видео — с запасом"
+    table += "\n• короткие видео (до 5 минут: Reels, Shorts, TikTok) — скачивание без лимита"
+    table += "\n• тексты видео — с запасом\n• без очереди, когда бот загружен"
     if stronger_model:
         table += "\n• конспекты пишет более сильная модель"
-    text = (f"⭐ <b>Премиум — {price(rt)}</b>\n\n"
+    text = (f"⭐ <b>Премиум — от {rt.price_rub} ₽ в месяц</b>\n\n"
             f"Что меняется:\n{table}\n\n"
             "Разборы частей видео и повторные конспекты — без лимита.\n\n")
     if u.plan.key == "premium" and sub:
@@ -332,13 +357,25 @@ def premium_pitch(rt, u: Usage, sub, tz: str, stronger_model: bool = False, card
             text += ("\n\nПодписка продлевается автоматически раз в 30 дней. Отключить можно кнопкой ниже — "
                      "доступ останется до конца оплаченного срока.")
         return text
-    text += ("Оплата — звёздами Telegram: если их не хватает, Telegram предложит купить прямо при оплате. "
-             "Сумма в рублях примерная и зависит от способа покупки звёзд. Подписка продлевается раз в 30 дней; "
-             "отключить можно в любой момент здесь же — доступ останется до конца оплаченного срока.\n\n")
+    offers = offers or {}
+    text += "<b>Цены:</b>\n"
+    text += (f"• месяц — {rt.price_rub} ₽ ({rt.price_stars} ⭐), продлевается сам раз в 30 дней, отключить можно "
+             "в любой момент — доступ останется до конца оплаченного срока;\n")
+    saving = year_saving(rt)
+    text += f"• год — {rt.year_rub} ₽ ({rt.year_stars} ⭐)" + (f", на {saving}% выгоднее" if saving else "") + \
+        ", разовый платёж.\n\n"
+    if "week" in offers:
+        text += week_offer(rt, offers["week"], tz) + "\n\n"
+    if "sale" in offers:
+        text += sale_offer(rt, offers["sale"], tz) + "\n\n"
     if card:
-        text += (f"💳 Или банковской картой — {rt.price_rub} ₽ за 30 дней, разовый платёж без автопродления.\n\n")
+        text += (f"Оплата — звёздами Telegram или банковской картой ({rt.price_rub} ₽ за 30 дней, "
+                 "разовый платёж без автопродления).")
+    else:
+        text += STARS_ONLY
     if rt.stars_help:
-        text += f"💡 {html.escape(rt.stars_help)}\n\n"
+        text += f" {html.escape(rt.stars_help)}"
+    text += " Если звёзд не хватает, Telegram предложит купить их прямо при оплате.\n\n"
     if free := amounts(rt.free_summaries, rt.free_downloads):
         text += f"<i>Бесплатный тариф остаётся: {free} {every_days(rt.limit_days)}.</i>\n\n"
     return text + plan_status(u, sub, tz)
@@ -362,6 +399,7 @@ TERMS = (
     "важное сверяйте с видео.\n"
     "• Премиум — подписка на 30 дней, оплачивается звёздами Telegram и продлевается автоматически, "
     "пока вы её не отключите (в /premium или в Telegram: Настройки → Мои звёзды).\n"
+    "• Премиум на год и на неделю (по особому предложению) — разовый платёж, без автопродления.\n"
     "• После отключения Премиум действует до конца оплаченного срока.\n"    "• Если в /premium есть оплата картой — это разовый платёж за 30 дней, без автопродления; "
     "чек отправляет платёжный сервис CloudPayments.\n"
     "• Возврат: напишите в /paysupport в течение 3 дней после списания — вернём звёзды или деньги на карту, "

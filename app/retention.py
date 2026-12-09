@@ -1,15 +1,16 @@
 """Автосообщения для удержания: кому, когда и что бот пишет сам, и еженедельный отчёт владельцу.
 
 Сценарии (в порядке важности — человеку уходит не больше одного сообщения за раз):
-- premium_lapsed   — Премиум (платный или пробный) закончился 1 час – 7 дней назад: итоги и «продлить»;
+- premium_lapsed   — Премиум (платный или пробный) закончился 1 час – 7 дней назад: итоги и скидка на месяц
+                     (offers.give_sale, 3 дня);
 - bonus_expiring   — бонусы сгорят в ближайшие 3 дня: напоминание, сколько и когда;
-- limit_gift       — бесплатный упёрся в лимит, а до обновления ещё больше 2 дней: 2 конспекта (или скачивания)
-                     в подарок на 3 дня; не чаще раза в 30 дней;
 - onboard_1d       — запустил бота сутки назад и ничего не сделал: инструкция в три шага и пример;
 - comeback_21      — бесплатный пропал на 3 недели и не вернулся после comeback_7: неделя Премиума в подарок
                      (один раз в жизни и только тем, у кого Премиума никогда не было);
-- comeback_7       — бесплатный не заходил 7–20 дней: 2 конспекта в подарок на 7 дней и напоминание про /digest;
-- regular_pitch    — бесплатный пользуется регулярно (6+ видео за 4 недели): его итоги и предложение Премиума;
+- comeback_7       — бесплатный не заходил 7–20 дней: 2 конспекта, 2 скачивания и одно скачивание в HD в подарок
+                     на 7 дней и напоминание про /digest;
+(Подарка при лимите нет: упёрся в лимит — время предложить Премиум, см. app/offers.py.)
+- regular_pitch    — бесплатный пользуется регулярно (6+ видео за 4 недели): его итоги и скидка на месяц;
 - premium_idle     — платит за Премиум, но неделю не пользуется: подсказки, что ещё умеет бот.
 
 Правила: не больше одного автосообщения человеку за 3 дня; только с 11 до 21 по времени бота; не пишем владельцу,
@@ -25,7 +26,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.types import InlineKeyboardButton as B, InlineKeyboardMarkup
 from sqlalchemy import exists, func, select
 
-from app import limits, plans, runtime, texts
+from app import limits, offers, plans, runtime, texts
 from app.config import Settings
 from app.db.models import (BonusPack, BotMeta, Job, Payment, RetentionSend, Subscription, User, UserChannel,
                            UserProfile, UsageWindow, utcnow)
@@ -48,14 +49,13 @@ class Scenario:
 
 
 SCENARIOS = [
-    Scenario("premium_lapsed", "Премиум закончился", "Премиум истёк 1 ч – 7 дней назад", "—"),
+    Scenario("premium_lapsed", "Премиум закончился", "Премиум истёк 1 ч – 7 дней назад", "скидка на месяц, 3 дня"),
     Scenario("bonus_expiring", "Бонусы скоро сгорят", "есть бонусы, сгорают в ближайшие 3 дня", "—"),
-    Scenario("limit_gift", "Подарок при лимите", "бесплатный упёрся в лимит, до обновления > 2 дней",
-             "2 конспекта или скачивания на 3 дня"),
     Scenario("onboard_1d", "Не попробовал", "запустил бота сутки назад и ничего не сделал", "—"),
     Scenario("comeback_21", "Пропал на 3 недели", "не вернулся после «Давно не виделись»", "неделя Премиума"),
-    Scenario("comeback_7", "Давно не виделись", "бесплатный не заходил 7–20 дней", "2 конспекта на 7 дней"),
-    Scenario("regular_pitch", "Постоянный бесплатный", "6+ видео за 4 недели, не платил", "—"),
+    Scenario("comeback_7", "Давно не виделись", "бесплатный не заходил 7–20 дней",
+             "2 конспекта, 2 скачивания и 1 в HD на 7 дней"),
+    Scenario("regular_pitch", "Постоянный бесплатный", "6+ видео за 4 недели, не платил", "скидка на месяц, 3 дня"),
     Scenario("premium_idle", "Премиум без дела", "платит, но неделю не пользуется", "—"),
 ]
 BY_KEY = {sc.key: sc for sc in SCENARIOS}
@@ -103,14 +103,7 @@ async def candidates(s, key: str, now: datetime) -> list[int]:
         q = (select(BonusPack.user_id).distinct()
              .where(BonusPack.expires_at > now, BonusPack.expires_at <= now + timedelta(days=3),
                     BonusPack.reminded_at.is_(None), BonusPack.created_at <= now - timedelta(days=1),
-                    BonusPack.reason != "retention:limit_gift"))
-        return await _ids(s, q)
-    if key == "limit_gift":
-        q = (select(UsageWindow.user_id).where(UsageWindow.notify.is_(True),
-                                               UsageWindow.started_at <= now - timedelta(hours=6),
-                                               UsageWindow.ends_at >= now + timedelta(days=2),
-                                               ~_active_sub(UsageWindow.user_id, now),
-                                               ~_sent(UsageWindow.user_id, (key,), now - timedelta(days=30))))
+                    BonusPack.kind.in_(limits.BONUS_BUCKETS)))
         return await _ids(s, q)
     if key == "onboard_1d":
         q = (select(UserProfile.user_id).where(UserProfile.started_at <= now - timedelta(hours=24),
@@ -154,8 +147,12 @@ class Message:
     gift: str | None = None       # что подарили — для отчёта
 
 
+def _sale_row(rt) -> list:
+    return [B(text=f"💥 Премиум за {rt.sale_rub} ₽ вместо {rt.price_rub}", callback_data="prem")]
+
+
 def _prem_row(rt) -> list:
-    return [B(text=f"⭐ Премиум — {rt.price_stars} ⭐/мес", callback_data="prem")]
+    return [B(text=f"⭐ Премиум — {rt.price_rub} ₽/мес", callback_data="prem")]
 
 
 async def _counts(s, uid: int, since: datetime) -> tuple[int, int]:
@@ -182,8 +179,10 @@ async def compose(s, settings: Settings, rt, uid: int, key: str, now: datetime, 
         text = head + (f" За это время: {did}." if did else "")
         free = texts.amounts(rt.free_summaries, rt.free_downloads)
         text += (f"\n\nТеперь снова бесплатный тариф: {free} {texts.every_days(rt.limit_days)}, видео до "
-                 f"{texts.quality_label(rt.free_quality)}.\n\nВернуть Премиум — кнопкой ниже: {texts.price(rt)}.")
-        return Message(text, InlineKeyboardMarkup(inline_keyboard=[_prem_row(rt)]))
+                 f"{texts.quality_label(rt.free_quality)}.")
+        until = await offers.give_sale(s, uid, now)
+        text += "\n\n" + texts.sale_offer(rt, until, tz)
+        return Message(text, InlineKeyboardMarkup(inline_keyboard=[_sale_row(rt)]), f"скидка {rt.sale_rub} ₽")
     if key == "bonus_expiring":
         packs = [(p, left) for p, left in await limits.packs(s, uid) if left > 0 and p.expires_at
                  and _aware(p.expires_at) <= now + timedelta(days=3) and p.reminded_at is None]
@@ -197,24 +196,6 @@ async def compose(s, settings: Settings, rt, uid: int, key: str, now: datetime, 
                 f"{texts.when(soonest, tz)}.\n\nОни тратятся, когда кончился обычный лимит. Пришлите ссылку "
                 "на видео — лекцию, интервью, подкаст — и я сделаю конспект.")
         return Message(text, None)
-    if key == "limit_gift":
-        u = await limits.usage(s, settings, uid, rt)
-        if u.plan.key != "free":
-            return None
-        bucket = next((b for b in limits.BONUS_BUCKETS
-                       if u.limit(b) and u.left(b) == 0 and u.bonus_left(b) == 0), None)
-        if not bucket:
-            return None
-        await limits.grant(s, uid, bucket, 2, f"retention:{key}", days=3)
-        gift = (texts.n_summaries if bucket == "summary" else texts.n_downloads)(2)
-        until = texts.when(now + timedelta(days=3), tz)
-        text = (f"🎁 <b>Подарок: {gift} сверх лимита</b> — до {until}.\n\n"
-                f"Лимит этой недели у вас кончился, а ждать до {texts.when(u.reset_at, tz)} не обязательно. "
-                "Пришлите ссылку на видео.")
-        rows = [_prem_row(rt)]
-        return Message(text + f"\n\nА если нужно больше каждую неделю — Премиум: "
-                       f"{texts.amounts(rt.premium_summaries, rt.premium_downloads)}.",
-                       InlineKeyboardMarkup(inline_keyboard=rows), gift)
     if key == "onboard_1d":
         demo = bool(rt.demo_video_id)
         text = ("👋 <b>Как получить первый конспект — за минуту:</b>\n"
@@ -235,25 +216,31 @@ async def compose(s, settings: Settings, rt, uid: int, key: str, now: datetime, 
         return Message(text, None, "Премиум 7 дней")
     if key == "comeback_7":
         await limits.grant(s, uid, "summary", 2, f"retention:{key}", days=7)
+        await limits.grant(s, uid, "download", 2, f"retention:{key}", days=7)
+        await limits.grant(s, uid, limits.HD, 1, f"retention:{key}", days=7)
         follows = (await s.execute(select(func.count()).select_from(UserChannel)
                                    .where(UserChannel.user_id == uid))).scalar_one()
-        text = (f"👋 <b>Давно не виделись!</b> Вот {texts.n_summaries(2)} в подарок сверх лимита — "
-                f"до {texts.when(now + timedelta(days=7), tz)}.\n\n")
+        text = (f"👋 <b>Давно не виделись!</b> Подарок сверх лимита — до {texts.when(now + timedelta(days=7), tz)}:\n"
+                f"• {texts.n_summaries(2)};\n• {texts.n_downloads(2)};\n"
+                f"• 1 скачивание в HD — видео в качестве до {texts.quality_label(limits.HD_MAX)}, а не "
+                f"{texts.quality_label(rt.free_quality)}: просто выберите это качество.\n\n")
         text += ("Что нового вышло на ваших каналах и что в этих видео — покажет /digest."
                  if follows else "Пришлите ссылку на любое видео — лекцию, интервью, подкаст, и я сделаю конспект.")
-        return Message(text, None, "2 конспекта на 7 дней")
+        return Message(text, None, "2 конспекта, 2 скачивания и 1 в HD на 7 дней")
     if key == "regular_pitch":
         n_s, n_d = await _counts(s, uid, now - timedelta(days=28))
         did = texts.amounts(n_s, n_d) or texts.n_videos(n_s + n_d)
         text = (f"📊 <b>За 4 недели вы сделали {did}.</b> Похоже, бот вам пригодился 🙂\n\n"
                 f"Если бесплатного лимита не хватает — в Премиуме "
-                f"{texts.amounts(rt.premium_summaries, rt.premium_downloads)} в неделю, видео в полном качестве и "
-                f"тексты видео с запасом. {texts.price(rt)}, отключить можно в любой момент.")
-        rows = [_prem_row(rt)]
+                f"{texts.amounts(rt.premium_summaries, rt.premium_downloads)} в неделю, короткие видео без лимита, "
+                "видео в полном качестве и без очереди.")
+        until = await offers.give_sale(s, uid, now)
+        text += "\n\n" + texts.sale_offer(rt, until, tz)
+        rows = [_sale_row(rt)]
         from app import referrals
         if referrals.enabled(rt):
             rows.append([B(text="🎁 Или бонусы за друга", callback_data="inv")])
-        return Message(text, InlineKeyboardMarkup(inline_keyboard=rows))
+        return Message(text, InlineKeyboardMarkup(inline_keyboard=rows), f"скидка {rt.sale_rub} ₽")
     if key == "premium_idle":
         text = ("⭐ <b>Пока Премиум активен, попробуйте:</b>\n"
                 "• /channels — пришлите ссылку на канал, и раз в день будет сводка: что вышло и что в этих видео;\n"

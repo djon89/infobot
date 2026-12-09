@@ -71,25 +71,17 @@ async def test_blocked_bot_is_remembered(sm):
         assert (await s.get(User, 2)).is_blocked
 
 
-async def test_limit_gift_for_free_user_who_ran_out(sm):
+async def test_no_gift_when_free_user_runs_out(sm):
+    """Упёрся в лимит — подарка нет: это момент предложить Премиум, а не раздавать бесплатное."""
     async with sm() as s:
         for vid in ("a" * 11, "b" * 11):
             assert await limits.reserve(s, ST, 2, "summary", vid) is None
-            j = Job(user_id=2, target=vid, status="done")
-            s.add(j)
+            s.add(Job(user_id=2, target=vid, status="done"))
         win = await s.get(UsageWindow, 2)
         win.started_at, win.ends_at = NOW - timedelta(hours=7), NOW + timedelta(days=6, hours=17)
         await s.commit()
-        assert win.notify
-    bot = AsyncMock()
-    assert await retention.run(bot, sm, ST, NOW) == {"limit_gift": 1}
-    text = _sent(bot)[0][1]
-    assert "Подарок: 2 конспекта сверх лимита" in text and "Премиум: 10 конспектов и 30 скачиваний" in text
-    async with sm() as s:
-        u = await limits.usage(s, ST, 2)
-        assert u.bonus["summary"] == 2 and timedelta(days=2) < u.bonus_expires["summary"] - utcnow() < timedelta(days=4)
-        assert await limits.reserve(s, ST, 2, "summary", "c" * 11) is None   # подарком можно пользоваться сразу
-    assert await retention.run(bot, sm, ST, NOW + timedelta(days=4)) == {}  # не чаще раза в 30 дней
+    assert "limit_gift" not in retention.BY_KEY
+    assert await retention.run(AsyncMock(), sm, ST, NOW) == {}
 
 
 async def test_bonus_expiring_reminder_once(sm):
@@ -110,9 +102,13 @@ async def test_comeback_gift_then_premium_week_then_lapsed(sm):
     await _done(sm, 2, "a" * 11, days_ago=10)
     bot = AsyncMock()
     assert await retention.run(bot, sm, ST, NOW) == {"comeback_7": 1}
-    assert "Давно не виделись" in _sent(bot)[0][1] and "/digest" not in _sent(bot)[0][1]
+    text = _sent(bot)[0][1]
+    assert "Давно не виделись" in text and "/digest" not in text
+    assert "2 конспекта" in text and "2 скачивания" in text and "1 скачивание в HD" in text and "1080p" in text
     async with sm() as s:
-        assert await limits.bonus_left(s, 2, "summary") == 2
+        assert await limits.bonus_left(s, 2, "summary") == 2 and await limits.bonus_left(s, 2, "download") == 2
+        assert await limits.hd_left(s, 2) == 1
+        assert (await limits.usage(s, ST, 2)).bonus["hd"] == 1
 
     later = NOW + timedelta(days=14)                               # не вернулся — неделя Премиума
     assert await retention.run(bot, sm, ST, later) == {"comeback_21": 1}
@@ -145,6 +141,11 @@ async def test_regular_user_gets_premium_pitch(sm):
     assert await retention.run(bot, sm, ST, NOW) == {"regular_pitch": 1}
     text, markup = _sent(bot)[0][1], bot.send_message.await_args.kwargs["reply_markup"]
     assert "За 4 недели вы сделали 6 конспектов" in text and buttons(markup) == ["prem", "inv"]
+    assert "Скидка для вас:</b> Премиум за 290 ₽ в месяц вместо 390 ₽" in text
+    assert markup.inline_keyboard[0][0].text == "💥 Премиум за 290 ₽ вместо 390"
+    from app import offers
+    async with sm() as s:
+        assert "sale" in await offers.active(s, 2, NOW)            # в /premium теперь цена со скидкой
     async with sm() as s:                                          # кто уже платил — не уговариваем
         s.add(Payment(user_id=2, currency="XTR", amount=150, payload="p", charge_id="x"))
         await s.commit()
@@ -197,7 +198,7 @@ async def test_report_counts_returns_and_payments_and_weekly_once(sm):
     m = msg("/retention", uid=1)
     await admin.retention_cmd(m, ST, sm)
     out = m.answer.await_args.args[0]
-    assert "Сценарии</b> — включены" in out and "Подарок при лимите" in out and "Автосообщения за 30 дней" in out
+    assert "Сценарии</b> — включены" in out and "Давно не виделись" in out and "Автосообщения за 30 дней" in out
     m = msg("/retention", uid=2)
     await admin.retention_cmd(m, ST, sm)
     assert m.answer.await_count == 0

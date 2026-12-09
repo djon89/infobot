@@ -201,7 +201,7 @@ async def test_free_download_is_capped_and_explicit_choice_explained(sm):
     await handlers.pick_cb(c, ST, sm, arq)
     assert arq.enqueue_job.await_args.kwargs["max_quality"] == "360"
     locked = handlers.kb.quality_picker(VID, {"360": 1, "720": 2, "audio": 1}, 10**9, "360")
-    assert [b.text[:1] for row in locked.inline_keyboard for b in row] == ["3", "🔒", "Т"]
+    assert [b.text[:1] for row in locked.inline_keyboard for b in row] == ["3", "💎", "🎧"]
 
     async with sm() as s:
         await plans.grant(s, 2, 30)

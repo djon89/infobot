@@ -72,33 +72,57 @@ def inline_video(video_id: str, open_url: str | None) -> InlineKeyboardMarkup:
 def upsell(rt) -> InlineKeyboardMarkup:
     """Кнопка «Премиум» под сообщениями о лимитах."""
     return InlineKeyboardMarkup(inline_keyboard=[[
-        B(text=f"⭐ Премиум — {rt.price_stars} ⭐/мес", callback_data="prem")]])
+        B(text=f"⭐ Премиум — {rt.price_rub} ₽/мес", callback_data="prem")]])
 
 
-def quality_picker(video_id: str, sizes: dict[str, int], limit: int,
-                   max_quality: str | None = None, part: int | None = None) -> InlineKeyboardMarkup:
-    """limit — сколько бот вообще может отправить; part — сколько помещается в один файл (больше — придёт частями).
-    max_quality — потолок тарифа: качества выше показываются с замком (нажатие объяснит про Премиум)."""
+PREMIUM_MARK = "💎"   # качество только для Премиума: нажатие объяснит и предложит Премиум
+HD_GIFT_MARK = "🎁"   # выше потолка тарифа, но есть бонус «скачивание в HD»
+
+
+def _quality_buttons(video_id: str, sizes: dict[str, int], limit: int, max_quality: str | None, part: int | None,
+                     hd: bool, data, cached=()) -> list[list[B]]:
     order = ["360", "480", "720", "1080", "best"]
     rows, row = [], []
     for q in ("360", "480", "720", "1080", "best", "audio"):
         if q not in sizes:
             continue
         size = sizes[q]
-        text = QUALITY_LABELS[q] + (f" · ~{human_size(size)}" if size else "")
         if size > limit:
-            continue  # такой файл Telegram не примет — и показывать нечего
-        if max_quality in order and q in order and order.index(q) > order.index(max_quality):
-            text = "🔒 " + QUALITY_LABELS[q]
+            continue  # такой файл Telegram не примет даже частями — и показывать нечего
+        label = QUALITY_LABELS[q] if q != "audio" else f"🎧 {QUALITY_LABELS[q]}"
+        text = label + (f" · ~{human_size(size)}" if size else "")
+        above = max_quality in order and q in order and order.index(q) > order.index(max_quality)
+        if above and hd and order.index(q) <= order.index("1080"):
+            text = f"{HD_GIFT_MARK} {text}"
+        elif above:
+            text = f"{PREMIUM_MARK} {label}"
+        elif q in cached:
+            text = f"⚡ {text}"
         elif part and size > part:
             text = "✂️ " + text
-        row.append(B(text=text, callback_data=f"q:{video_id}:{q}"))
+        row.append(B(text=text, callback_data=data(q)))
         if len(row) == 2:
             rows.append(row)
             row = []
     if row:
         rows.append(row)
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return rows
+
+
+def quality_picker(video_id: str, sizes: dict[str, int], limit: int,
+                   max_quality: str | None = None, part: int | None = None, hd: bool = False) -> InlineKeyboardMarkup:
+    """limit — сколько бот вообще может отправить; part — сколько помещается в один файл (больше — придёт частями).
+    max_quality — потолок тарифа: качества выше помечены 💎 (нажатие объяснит про Премиум), а если есть бонус
+    «скачивание в HD» — 🎁."""
+    return InlineKeyboardMarkup(inline_keyboard=_quality_buttons(
+        video_id, sizes, limit, max_quality, part, hd, lambda q: f"q:{video_id}:{q}"))
+
+
+def ext_qualities(video_id: str, sizes: dict[str, int], limit: int, max_quality: str | None, part: int | None,
+                  hd: bool = False, cached=()) -> InlineKeyboardMarkup:
+    """Видео с других площадок, когда размеры уже известны: все качества сразу (кнопок там и так немного)."""
+    return InlineKeyboardMarkup(inline_keyboard=_quality_buttons(
+        video_id, sizes, limit, max_quality, part, hd, lambda q: f"dl:{video_id}:{q}:orig", cached))
 
 
 def audio_picker(video_id: str, quality: str, tracks: list[AudioTrack]) -> InlineKeyboardMarkup:

@@ -1,6 +1,7 @@
 import asyncio
 import html
 import json
+import logging
 
 from aiogram import F, Router
 from aiogram.filters import Command, CommandObject
@@ -13,7 +14,8 @@ from app import digest as dg
 from app import yt_connect
 from app.db import repo
 from app.db import subs_repo as sr
-from app import downloads, library, limits, plans, referrals, render, runtime, texts
+from app import billing, downloads, library, limits, offers, plans, referrals, render, runtime, texts
+from app import queue as jobq
 from app import posts as pst
 from app.db.models import Digest, ExtVideo, Post, Video, VideoExtra
 from app.services import platforms
@@ -25,6 +27,7 @@ from app.services.downloader import AUDIO_DEFAULTS, QUALITY_LABELS, human_size
 from app.services.feeds import extract_channel_ref
 from app.services.youtube import extract_video_ids
 
+log = logging.getLogger(__name__)
 router = Router()
 MAX_LINKS = 10  # видео за одно сообщение
 
@@ -127,14 +130,30 @@ async def _drop_jobs(sessionmaker, jobs) -> None:
         await s.commit()
 
 
-async def _deny(o: Origin, settings: Settings, rt, d: limits.Denied):
-    """Лимит исчерпан: понятное сообщение в чат (а не всплывающее окно) и, если тариф бесплатный, кнопка Премиума."""
+async def _deny(o: Origin, settings: Settings, rt, d: limits.Denied, sessionmaker=None):
+    """Лимит исчерпан: понятное сообщение в чат (а не всплывающее окно) и, если тариф бесплатный, кнопка Премиума.
+    Бесплатному, который упёрся впервые и ни разу не платил, — разовое предложение «неделя за 99 ₽» (app/offers.py)."""
     await o.ack(None)
     rows = kb.upsell(rt).inline_keyboard if d.plan.key == "free" else []
+    text = texts.limit_denied(d, rt, settings.default_tz)
+    if d.plan.key == "free" and d.limit and sessionmaker is not None and o.bot is not None:
+        try:
+            async with sessionmaker() as s:
+                until = await offers.give_week(s, o.user.id)
+                await s.commit()
+            if until:
+                link = await billing.create_link(o.bot, rt, "week")
+                week = texts.week_offer(rt, until, settings.default_tz)
+                invite = texts.invite_offer(rt)
+                # предложение — сразу после рассказа о Премиуме, до «пригласите друга»
+                text = text.replace(invite, f"{week}\n\n{invite}", 1) if invite and invite in text \
+                    else f"{text}\n\n{week}"
+                rows = [[InlineKeyboardButton(text=f"🔥 Неделя Премиума — {rt.week_rub} ₽", url=link)], *rows]
+        except Exception:  # noqa: BLE001 — без предложения сообщение о лимите всё равно уходит
+            log.exception("week offer failed")
     if d.limit and d.bucket != "transcript" and referrals.enabled(rt):
         rows = [*rows, [InlineKeyboardButton(text="🎁 Получить бесплатно — пригласить друга", callback_data="inv")]]
-    await o.reply(texts.limit_denied(d, rt, settings.default_tz),
-                  reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
+    await o.reply(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
 
 
 async def _deny_quality(o: Origin, plan, rt, video_id: str):
@@ -150,7 +169,7 @@ async def _enqueue_download(o, settings: Settings, sessionmaker, arq: ArqRedis,
                             video_id: str, quality: str, audio: str):
     if not isinstance(o, Origin):
         o = Origin.from_cb(o)
-    capped = False
+    capped = hd = False
     async with sessionmaker() as s:
         await repo.upsert_user(s, o.user)
         rt = await runtime.load(s, settings)
@@ -161,23 +180,36 @@ async def _enqueue_download(o, settings: Settings, sessionmaker, arq: ArqRedis,
             quality = us.quality if quality == "d" else quality
             audio = us.audio if audio == "d" else audio
         if not plans.quality_allowed(plan, quality):
-            if chosen_explicitly:  # выбрал качество выше тарифа — объясняем, а не подменяем молча
+            if chosen_explicitly and limits.hd_allows(quality) and await limits.hd_left(s, o.user.id):
+                hd = True      # бонус «скачивание в HD»: один раз выше потолка бесплатного тарифа
+            elif chosen_explicitly:  # выбрал качество выше тарифа — объясняем, а не подменяем молча
                 await _deny_quality(o, plan, rt, video_id)
                 return
-            quality, capped = plans.cap_quality(plan, quality), True
-        if d := await limits.reserve(s, settings, o.user.id, "download", video_id):
+            else:
+                quality, capped = plans.cap_quality(plan, quality), True
+        short = plan.key == "premium" and limits.short_free(plan, await downloads.cached_duration(arq, video_id))
+        if not short and (d := await limits.reserve(s, settings, o.user.id, "download", video_id)):
             await s.commit()
-            await _deny(o, settings, rt, d)
+            await _deny(o, settings, rt, d, sessionmaker)
             return
         job = await repo.create_job(s, o.user.id, f"{video_id}:{quality}:{audio}", kind="youtube_video")
+        if hd:
+            await limits.use_hd(s, o.user.id, job.id)
+        if short:              # короткое видео в Премиуме — лимит не тратит
+            await limits.mark_uncounted(s, job.id, "short")
+        priority = await jobq.has_priority(s, settings, o.user.id)
         await s.commit()
     try:
         await o.ack("Скачиваю…")
-        label = QUALITY_LABELS.get(quality, quality) + (" — максимум бесплатного тарифа" if capped else "")
-        status = await o.reply(f"⏳ Скачивание в очереди ({label})…")
+        label = QUALITY_LABELS.get(quality, quality) + (" — максимум бесплатного тарифа" if capped else "") + \
+            (" — бонусное скачивание в HD 🎁" if hd else "")
+        ahead = await jobq.waiting(arq, DOWNLOAD_QUEUE)
+        status = await o.reply(f"⏳ Скачивание в очереди ({label})…" + jobq.note(ahead, priority),
+                               reply_markup=None if priority or not ahead else kb.upsell(rt))
         await arq.enqueue_job(
             "download_video", _queue_name=DOWNLOAD_QUEUE, job_id=job.id, user_id=o.user.id, chat_id=o.chat_id,
             video_id=video_id, quality=quality, audio=audio, status_message_id=status.message_id,
+            **jobq.priority_kw(priority),
         )
     except Exception:
         await _drop_jobs(sessionmaker, [job])
@@ -198,15 +230,21 @@ async def _enqueue_summary(o: Origin, settings: Settings, sessionmaker, arq: Arq
         if d := await limits.reserve(s, settings, o.user.id, "summary", vid):
             rt = await runtime.load(s, settings)
             await s.commit()
-            await _deny(o, settings, rt, d)
+            await _deny(o, settings, rt, d, sessionmaker)
             return
         job = await repo.create_job(s, o.user.id, vid)
+        priority = await jobq.has_priority(s, settings, o.user.id)
+        rt = await runtime.load(s, settings)
         await s.commit()
     try:
         await o.ack("Делаю конспект…")
-        status = await o.reply(f"⏳ Конспект: https://youtu.be/{vid}", disable_web_page_preview=True)
+        ahead = await jobq.waiting(arq)
+        status = await o.reply(f"⏳ Конспект: https://youtu.be/{vid}" + jobq.note(ahead, priority),
+                               disable_web_page_preview=True,
+                               reply_markup=None if priority or not ahead else kb.upsell(rt))
         await arq.enqueue_job("process_youtube", job_id=job.id, user_id=o.user.id, chat_id=o.chat_id,
-                              video_id=vid, status_message_id=status.message_id, reply_to=status.message_id)
+                              video_id=vid, status_message_id=status.message_id, reply_to=status.message_id,
+                              **jobq.priority_kw(priority))
     except Exception:
         await _drop_jobs(sessionmaker, [job])
         raise
@@ -218,15 +256,17 @@ async def _enqueue_transcript(o: Origin, settings: Settings, sessionmaker, arq: 
         if d := await limits.reserve(s, settings, o.user.id, "transcript", vid):
             rt = await runtime.load(s, settings)
             await s.commit()
-            await _deny(o, settings, rt, d)
+            await _deny(o, settings, rt, d, sessionmaker)
             return
         job = await repo.create_job(s, o.user.id, vid, kind="transcript")
+        priority = await jobq.has_priority(s, settings, o.user.id)
         await s.commit()
     try:
         await o.ack("Готовлю текст видео…")
         status = await o.reply(f"⏳ Текст видео: https://youtu.be/{vid}", disable_web_page_preview=True)
         await arq.enqueue_job("make_transcript", job_id=job.id, user_id=o.user.id, chat_id=o.chat_id,
-                              video_id=vid, status_message_id=status.message_id, reply_to=status.message_id)
+                              video_id=vid, status_message_id=status.message_id, reply_to=status.message_id,
+                              **jobq.priority_kw(priority))
     except Exception:
         await _drop_jobs(sessionmaker, [job])
         raise
@@ -273,10 +313,11 @@ async def pick_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRe
     vid = c.data.split(":", 1)[1]
     async with sessionmaker() as s:
         plan = await plans.plan_for(s, settings, c.from_user.id)
+        hd = plan.max_quality is not None and bool(await limits.hd_left(s, c.from_user.id))
     await c.answer("Смотрю, какие есть варианты…")
     status = await c.message.answer("🔎 Смотрю доступные качества…")
     await arq.enqueue_job("probe_video", _queue_name=DOWNLOAD_QUEUE, chat_id=c.message.chat.id, video_id=vid,
-                          status_message_id=status.message_id, max_quality=plan.max_quality)
+                          status_message_id=status.message_id, max_quality=plan.max_quality, hd=hd)
 
 
 @router.callback_query(F.data.startswith("q:"))
@@ -285,7 +326,8 @@ async def quality_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: Ar
     async with sessionmaker() as s:
         rt = await runtime.load(s, settings)
         plan = await plans.plan_for(s, settings, c.from_user.id, rt)
-    if not plans.quality_allowed(plan, quality):
+        hd = limits.hd_allows(quality) and bool(await limits.hd_left(s, c.from_user.id))
+    if not plans.quality_allowed(plan, quality) and not hd:
         await _deny_quality(Origin.from_cb(c), plan, rt, vid)
         return
     raw = await arq.get(downloads.probe_key(vid))
@@ -561,15 +603,17 @@ async def deep_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRe
         # разборы в примере для новичков лимит не тратят: человек ещё не сделал ни одного своего конспекта
         if not is_demo and (d := await limits.reserve(s, settings, c.from_user.id, "summary", vid)):
             await s.commit()
-            await _deny(Origin.from_cb(c), settings, rt, d)
+            await _deny(Origin.from_cb(c), settings, rt, d, sessionmaker)
             return
         job = await repo.create_job(s, c.from_user.id, f"{vid}:{idx}", kind="demo_deep_dive" if is_demo else "deep_dive")
+        priority = await jobq.has_priority(s, settings, c.from_user.id)
         await s.commit()
     try:
         await c.answer("Разбираю…")
         status = await c.message.answer("⏳ Подробный разбор в очереди…")
         await arq.enqueue_job("deep_dive", job_id=job.id, user_id=c.from_user.id, chat_id=c.message.chat.id,
-                              video_id=vid, idx=int(idx), status_message_id=status.message_id)
+                              video_id=vid, idx=int(idx), status_message_id=status.message_id,
+                              **jobq.priority_kw(priority))
     except Exception:
         await _drop_jobs(sessionmaker, [job])
         raise

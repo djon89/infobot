@@ -575,6 +575,20 @@ async def _use_size_ratios(ctx) -> None:
         pass
 
 
+async def _short_is_free(ctx, job_id: int, user_id: int, duration: int | None) -> None:
+    """Скачалось короткое видео (до 5 минут), а человек в Премиуме — лимит оно не тратит (если ещё не отмечено)."""
+    if not duration or duration > limits.SHORT_SEC:
+        return
+    try:
+        async with ctx["sessionmaker"]() as db:
+            plan = await plans.plan_for(db, ctx["settings"], user_id)
+            if limits.short_free(plan, duration):
+                await limits.mark_uncounted(db, job_id, "short")
+                await db.commit()
+    except Exception:  # noqa: BLE001 — учёт не должен мешать отправке
+        log.exception("short video mark for job %s failed", job_id)
+
+
 async def _probe(ctx, video_id: str):
     await _use_size_ratios(ctx)
     if not platforms.is_ext(video_id):
@@ -586,7 +600,7 @@ async def _probe(ctx, video_id: str):
 
 
 async def probe_video(ctx, *, chat_id: int, video_id: str, status_message_id: int,
-                      max_quality: str | None = None):
+                      max_quality: str | None = None, hd: bool = False):
     bot: Bot = ctx["bot"]
     try:
         p = await _probe(ctx, video_id)
@@ -613,7 +627,7 @@ async def probe_video(ctx, *, chat_id: int, video_id: str, status_message_id: in
                       "такое бот не скачивает даже частями.")
         return
     await _status(bot, chat_id, status_message_id, text,
-                  reply_markup=kb.quality_picker(video_id, p.sizes, st.max_download_bytes, max_quality, part))
+                  reply_markup=kb.quality_picker(video_id, p.sizes, st.max_download_bytes, max_quality, part, hd))
 
 
 async def card_sizes(ctx, *, chat_id: int, message_id: int, user_id: int, video_id: str, from_library: bool = False):
@@ -971,6 +985,7 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
             f = await ctx["downloader"].download(video_id, quality, audio, on_progress, url=url)
         else:
             f = await ctx["downloader"].download(video_id, quality, audio, on_progress)
+        await _short_is_free(ctx, job_id, user_id, f.duration)
         learned = await downloads.learn_size(ctx.get("redis"), site_name(url), f)   # уточняем поправку к оценкам
         log.info("size of %s %s: estimate exact=%s approx=%s, real=%s, ratio now %s",
                  video_id, quality, getattr(f, "est_exact", 0), getattr(f, "est_approx", {}), f.size, learned)

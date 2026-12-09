@@ -87,6 +87,20 @@ class DlOption:
         return "⚡" if self.cached else "⬇️"
 
 
+async def cached_duration(redis, video_id: str) -> int | None:
+    """Длительность видео из прошлой проверки форматов (карточка проверяет их сразу после ссылки)."""
+    if redis is None:
+        return None
+    try:
+        raw = await redis.get(probe_key(video_id))
+        if isinstance(raw, (bytes, str)) and raw:
+            d = json.loads(raw).get("duration")
+            return int(d) if isinstance(d, (int, float)) and d > 0 else None
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 async def cached_sizes(redis, video_id: str) -> dict[str, int] | None:
     """Размеры по качествам из прошлой проверки форматов (если она была за последние сутки)."""
     if redis is None:
@@ -134,6 +148,13 @@ async def card_markup(s, settings: Settings, user_id: int, video_id: str, sizes:
     from app.services.summarizer import load_summary
     if platforms.is_ext(video_id):
         dl, extras = await options(s, settings, user_id, video_id, sizes)
+        if sizes:   # размеры известны — сразу все качества, премиальные помечены 💎
+            from app import limits
+            plan = await plans.plan_for(s, settings, user_id)
+            hd = plan.max_quality is not None and bool(await limits.hd_left(s, user_id))
+            cached = {o.quality for o in (dl, *extras) if o.cached}
+            return kb.ext_qualities(video_id, sizes, settings.max_download_bytes, plan.max_quality,
+                                    settings.max_upload_bytes, hd, cached), dl
         return kb.ext_card(video_id, dl, extras), dl
     marks = (await library.marks_for(s, user_id, [video_id])).get(video_id, {})
     v = await s.get(Video, video_id)

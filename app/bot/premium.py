@@ -8,7 +8,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import (BotSubscriptionUpdated, CallbackQuery, InlineKeyboardButton as B, InlineKeyboardMarkup,
                            Message, PreCheckoutQuery)
 
-from app import billing, card_pay, limits, plans, runtime, texts
+from app import billing, card_pay, limits, offers, plans, runtime, texts
 from app.config import Settings
 from app.db import repo
 from app.db.models import CardOrder, Subscription
@@ -23,13 +23,22 @@ async def premium_view(bot: Bot, s, settings: Settings, user_id: int):
     u = await limits.usage(s, settings, user_id, rt)
     sub = await plans.active_subscription(s, user_id)
     rows = []
+    active = await offers.active(s, user_id)
     if sub and sub.auto_renew and sub.charge_id:
         rows.append([B(text="Отключить автопродление", callback_data="prem:cancel")])
     else:
         try:
-            link = await billing.create_link(bot, rt)
-            label = "Продлить на 30 дней" if sub else "Оформить Премиум"
-            rows.append([B(text=f"⭐ {label} — {rt.price_stars} ⭐", url=link)])
+            if "week" in active and not sub:
+                link = await billing.create_link(bot, rt, "week")
+                rows.append([B(text=f"🔥 Неделя — {rt.week_rub} ₽ ({rt.week_stars} ⭐)", url=link)])
+            month = "sale" if "sale" in active else "month"
+            link = await billing.create_link(bot, rt, month)
+            label = "Продлить на месяц" if sub else "Премиум на месяц"
+            price = (f"{rt.sale_rub} ₽ вместо {rt.price_rub}" if month == "sale" else f"{rt.price_rub} ₽")
+            rows.append([B(text=f"⭐ {label} — {price}", url=link)])
+            link = await billing.create_link(bot, rt, "year")
+            saving = texts.year_saving(rt)
+            rows.append([B(text=f"⭐ Год — {rt.year_rub} ₽" + (f" (−{saving}%)" if saving else ""), url=link)])
         except TelegramAPIError as e:
             log.error("cannot create invoice link: %s", e)
         if card_pay.ready(settings):
@@ -39,7 +48,8 @@ async def premium_view(bot: Bot, s, settings: Settings, user_id: int):
     rows.append([B(text="📄 Условия", callback_data="prem:terms")])
     tiers = factory.tier_overrides(rt)
     stronger = factory.tier_model(settings, "premium", tiers) != factory.tier_model(settings, "free", tiers)
-    text = texts.premium_pitch(rt, u, sub, settings.default_tz, stronger_model=stronger, card=card_pay.ready(settings))
+    text = texts.premium_pitch(rt, u, sub, settings.default_tz, stronger_model=stronger, card=card_pay.ready(settings),
+                               offers={} if sub else active)
     if not sub and len(rows) == 1:
         text += "\n\n⚠️ Оплата временно недоступна — попробуйте позже."
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
@@ -110,7 +120,8 @@ async def autorenew_cb(c: CallbackQuery, settings: Settings, sessionmaker):
 @router.subscription()
 async def subscription_changed(ev: BotSubscriptionUpdated, bot: Bot, settings: Settings, sessionmaker):
     """Человек отключил или вернул продление в настройках Telegram, либо продление не прошло (не хватило звёзд)."""
-    if ev.invoice_payload != billing.PAYLOAD:
+    product = billing.product_of(ev.invoice_payload)
+    if product is None or not product.recurring:
         return
     async with sessionmaker() as s:
         sub = await s.get(Subscription, ev.user.id)
@@ -145,6 +156,12 @@ async def pre_checkout(q: PreCheckoutQuery, settings: Settings, sessionmaker):
     err = billing.check_pre_checkout(q, rt)
     if err is None and not allowed:
         err = "Бот временно закрыт — оплата сейчас не принимается. Звёзды не списаны."
+    product = billing.product_of(q.invoice_payload)
+    if err is None and product and product.offer:
+        async with sessionmaker() as s:
+            ok = await offers.usable(s, q.from_user.id, product.offer)
+        if not ok:
+            err = "Это предложение уже не действует. Откройте /premium — там актуальные цены. Звёзды не списаны."
     await q.answer(ok=err is None, error_message=err)
 
 
@@ -155,6 +172,9 @@ async def paid(m: Message, settings: Settings, sessionmaker):
         async with sessionmaker() as s:
             await repo.upsert_user(s, m.from_user)
             sub, old_charge = await billing.apply_payment(s, m.from_user.id, sp)
+            product = billing.product_of(sp.invoice_payload)
+            if sub is not None and product and product.offer:
+                await offers.mark_paid(s, m.from_user.id, product.offer)
             rt = await runtime.load(s, settings)
             await s.commit()
     except Exception:
@@ -168,8 +188,9 @@ async def paid(m: Message, settings: Settings, sessionmaker):
     who = f"@{m.from_user.username}" if m.from_user.username else str(m.from_user.id)
     for uid in settings.owner_ids:
         try:
+            what = product.title.lower() if product else "Премиум"
             await m.bot.send_message(uid, f"💰 {'Продление' if renewal else 'Новая оплата'}: {html.escape(who)} "
-                                          f"(<code>{m.from_user.id}</code>) — {sp.total_amount} ⭐",
+                                          f"(<code>{m.from_user.id}</code>) — {sp.total_amount} ⭐, {what}",
                                      disable_notification=True)
         except TelegramAPIError:
             pass

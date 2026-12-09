@@ -23,6 +23,7 @@ from arq.connections import ArqRedis
 from sqlalchemy import select
 
 from app import captions, downloads, inline_msgs, library, limits, referrals, runtime
+from app import queue as jobq
 from app.bot import keyboards as kb
 from app.config import DOWNLOAD_QUEUE, Settings
 from app.db import repo
@@ -200,14 +201,16 @@ async def _start_job(bot, settings: Settings, sessionmaker, arq, user, vid: str,
             return False
         target = vid if what == "s" else f"{vid}:{dl.quality}:{dl.audio}"
         job = await repo.create_job(s, user.id, target, kind="youtube_summary" if what == "s" else "youtube_video")
+        first = jobq.priority_kw(await jobq.has_priority(s, settings, user.id))   # Премиум — без очереди
         await s.commit()
     try:
         if what == "s":
             await arq.enqueue_job("inline_summary", job_id=job.id, user_id=user.id, video_id=vid,
-                                  inline_message_id=inline_id)
+                                  inline_message_id=inline_id, **first)
         else:
             await arq.enqueue_job("inline_download", _queue_name=DOWNLOAD_QUEUE, job_id=job.id, user_id=user.id,
-                                  video_id=vid, quality=dl.quality, audio=dl.audio, inline_message_id=inline_id)
+                                  video_id=vid, quality=dl.quality, audio=dl.audio, inline_message_id=inline_id,
+                                  **first)
     except Exception:  # noqa: BLE001
         log.exception("cannot enqueue inline job")
         async with sessionmaker() as s:

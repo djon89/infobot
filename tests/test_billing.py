@@ -114,7 +114,8 @@ async def test_premium_view_and_autorenew_toggle(sm):
     m.bot.create_invoice_link.return_value = "https://t.me/$inv"
     await premium.premium_cmd(m, ST, sm)
     text, kb = m.answer.await_args.args[0], m.answer.await_args.kwargs["reply_markup"]
-    assert "150 ⭐" in text and "Бесплатный" in text and buttons(kb) == ["https://t.me/$inv", "prem:terms"]
+    assert "150 ⭐" in text and "Бесплатный" in text
+    assert buttons(kb) == ["https://t.me/$inv", "https://t.me/$inv", "prem:terms"]          # месяц и год
 
     async with sm() as s:
         await billing.apply_payment(s, 2, payment("ch1"))
@@ -122,7 +123,7 @@ async def test_premium_view_and_autorenew_toggle(sm):
     c = cb("prem:cancel", uid=2)
     c.bot.create_invoice_link.return_value = "https://t.me/$inv"
     await premium.autorenew_cb(c, ST, sm)
-    assert buttons(c.message.edit_text.await_args.kwargs["reply_markup"]) == ["https://t.me/$inv", "prem:resume", "prem:terms"]
+    assert buttons(c.message.edit_text.await_args.kwargs["reply_markup"]) == ["https://t.me/$inv", "https://t.me/$inv", "prem:resume", "prem:terms"]
     kw = c.bot.edit_user_star_subscription.await_args.kwargs
     assert kw == {"user_id": 2, "telegram_payment_charge_id": "ch1", "is_canceled": True}
     async with sm() as s:

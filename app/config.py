@@ -28,15 +28,22 @@ class Settings(BaseSettings):
     free_transcripts: int = 10      # текстов видео за окно (скрытый лимит)
     free_quality: str = "360"       # максимум качества скачивания
     free_channels: int = 5          # каналов под наблюдением
-    premium_summaries: int = 10
-    premium_downloads: int = 30
+    premium_summaries: int = 30
+    premium_downloads: int = 100    # плюс короткие видео (до 5 минут) в Премиуме — без лимита
     premium_transcripts: int = 50
     premium_channels: int = 100
     bonus_days: int = 30            # сколько дней живут бонусы (приглашения, подарки), если не сказано иное
-    price_stars: int = 150          # цена Премиума за 30 дней в Telegram Stars
-    price_rub: int = 290            # сколько это примерно в рублях — только для показа
+    price_stars: int = 200          # цена Премиума за 30 дней в Telegram Stars (подписка)
+    price_rub: int = 390            # сколько это примерно в рублях — только для показа
+    sale_stars: int = 150           # тот же месяц со скидкой — по особому предложению (app/offers.py)
+    sale_rub: int = 290
+    week_stars: int = 50            # неделя — разово, по предложению «один раз» (app/offers.py)
+    week_rub: int = 99
+    year_stars: int = 1500          # год — разово
+    year_rub: int = 2900
     support_contact: str | None = None  # @username для вопросов по оплате
-    stars_help: str | None = None       # подсказка «как купить звёзды» в /premium
+    stars_help: str | None = ("Звёзды легко купить прямо в Telegram любым удобным способом — в том числе через СБП "
+                              "и российские карты.")  # подсказка «как купить звёзды» в /premium
 
     # «Приведи друга»: бонусы тратятся, когда кончился лимит окна
     ref_bonus_summaries: int = 3    # пригласившему — когда друг обработал первое видео

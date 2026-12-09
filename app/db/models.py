@@ -387,3 +387,19 @@ class ExtVideo(Base):
     title: Mapped[str | None] = mapped_column(Text)
     author: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class HdSpend(Base):
+    """Скачивание выше потолка бесплатного тарифа, оплаченное бонусом «скачивание в HD» (BonusPack kind=hd).
+    Как и BonusSpend: неудачная задача бонус не тратит."""
+    __tablename__ = "hd_spends"
+    job_id: Mapped[int] = mapped_column(Integer, ForeignKey("jobs.id"), primary_key=True)
+    pack_id: Mapped[int] = mapped_column(Integer, ForeignKey("bonus_packs.id"), index=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+
+
+class UncountedJob(Base):
+    """Задача, которая не тратит лимит: например, короткое видео (до 5 минут) в Премиуме."""
+    __tablename__ = "uncounted_jobs"
+    job_id: Mapped[int] = mapped_column(Integer, ForeignKey("jobs.id"), primary_key=True)
+    reason: Mapped[str] = mapped_column(String(32))

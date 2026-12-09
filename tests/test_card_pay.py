@@ -121,7 +121,8 @@ async def test_card_button_and_paid_flow(sm, api):
     m.bot.create_invoice_link.return_value = "https://t.me/$inv"
     await premium.premium_cmd(m, ST, sm)
     text, kb = m.answer.await_args.args[0], m.answer.await_args.kwargs["reply_markup"]
-    assert buttons(kb) == ["https://t.me/$inv", "prem:card", "prem:terms"] and "банковской картой — 299 ₽" in text
+    assert buttons(kb) == ["https://t.me/$inv", "https://t.me/$inv", "prem:card", "prem:terms"]
+    assert "банковской картой (299 ₽ за 30 дней" in text
 
     m = msg("/premium", uid=2)                                                        # без ключей кнопки нет
     m.bot.create_invoice_link.return_value = "https://t.me/$inv"

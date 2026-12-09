@@ -134,7 +134,7 @@ async def test_payment_is_recorded_even_when_bot_is_closed(sm):
 
 async def test_closed_bot_declines_new_purchase_before_charging(sm):
     dp, bot, session = make_dp(CLOSED, sm)
-    q = PreCheckoutQuery(id="q1", from_user=_user(3), currency="XTR", total_amount=150, invoice_payload=billing.PAYLOAD)
+    q = PreCheckoutQuery(id="q1", from_user=_user(3), currency="XTR", total_amount=ST.price_stars, invoice_payload=billing.PAYLOAD)
     await dp.feed_update(bot, Update(update_id=1, pre_checkout_query=q))
     name, method = session.calls[-1]
     assert name == "AnswerPreCheckoutQuery" and method.ok is False and "закрыт" in method.error_message

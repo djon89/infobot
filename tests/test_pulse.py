@@ -68,7 +68,7 @@ async def test_daily_numbers_funnel_sources_and_cohorts(sm):
     assert "• без метки: 1 → 1 → 1" in text
     assert "<pre>" in text and "неделя  чел" in text and text.count("</pre>") == 1
     assert "Конспекты 3 · разборы 0 · скачивания 0 · тексты 0" in text and "Ошибок: 1 из 4 (25%)" in text
-    assert "Оплат вчера: 1 на 150 ⭐ · платят сейчас: 1 (≈ 150 ⭐ в месяц)" in text
+    assert "Оплат вчера: 1 на 150 ⭐ · платят сейчас: 1 (≈ 200 ⭐ в месяц)" in text
     assert "Всё ровно" in text and len(text) < 4000
 
 

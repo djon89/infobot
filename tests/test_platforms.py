@@ -242,7 +242,7 @@ async def test_card_gets_title_and_size_in_background(wctx):
     a = wctx["bot"].edit_message_text.await_args
     assert "Настоящее название" in a.args[0] and "Канал" in a.args[0] and a.kwargs["message_id"] == 77
     texts = [b.text for row in a.kwargs["reply_markup"].inline_keyboard for b in row]
-    assert texts[0] == "⬇️ Скачать 360p · ~5 МБ"
+    assert texts == ["360p · ~5 МБ", "🎧 Только звук · ~1 МБ"]            # сразу все качества
     wctx["downloader"].probe = AsyncMock(side_effect=Blocked("Instagram не отдал это видео"))
     await tasks.card_sizes(wctx, chat_id=10, message_id=78, user_id=2, video_id=vid)
     assert "Instagram не отдал" in wctx["bot"].send_message.await_args.args[1]
@@ -303,3 +303,23 @@ def test_alert_shows_where_it_failed():
     except AttributeError:
         where = _where(sys.exc_info()[2])
     assert "tests/test_platforms.py:" in where and where.startswith("\n📍")
+
+
+
+async def test_other_site_card_marks_premium_qualities(wctx):
+    """Бесплатному в карточке сразу видны все качества; выше его потолка — 💎 и предложение Премиума."""
+    from app.services.downloader import ProbeResult
+    vid = platforms.extract_links(RT)[0].id
+    sizes = {"360": 5 * 2**20, "720": 20 * 2**20, "1080": 40 * 2**20, "audio": 2**20}
+    wctx["downloader"].probe = AsyncMock(return_value=ProbeResult(vid, "Ролик", 60, sizes))
+    await tasks.card_sizes(wctx, chat_id=10, message_id=77, user_id=2, video_id=vid)
+    kb = wctx["bot"].edit_message_text.await_args.kwargs["reply_markup"]
+    by_text = {b.text: b.callback_data for row in kb.inline_keyboard for b in row}
+    assert by_text == {"360p · ~5 МБ": f"dl:{vid}:360:orig", "💎 720p": f"dl:{vid}:720:orig",
+                       "💎 1080p": f"dl:{vid}:1080:orig", "🎧 Только звук · ~1 МБ": f"dl:{vid}:audio:orig"}
+    c = cb(f"dl:{vid}:1080:orig", uid=2)
+    arq = AsyncMock()
+    await handlers.download_cb(c, ST, wctx["sessionmaker"], arq)
+    arq.enqueue_job.assert_not_awaited()
+    text = c.message.answer.await_args.args[0]
+    assert "💎 На бесплатном тарифе видео скачивается в качестве до 360p" in text and "Премиум" in text

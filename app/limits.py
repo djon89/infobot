@@ -16,7 +16,7 @@ from sqlalchemy import exists, func, select
 
 from app import plans, runtime
 from app.config import Settings
-from app.db.models import BonusPack, BonusSpend, Job, Subscription, UsageWindow, User, utcnow
+from app.db.models import BonusPack, BonusSpend, HdSpend, Job, Subscription, UncountedJob, UsageWindow, User, utcnow
 
 BUCKETS = {
     "summary": ("youtube_summary", "deep_dive"),
@@ -24,6 +24,20 @@ BUCKETS = {
     "transcript": ("transcript",),
 }
 BONUS_BUCKETS = ("summary", "download")           # бонусы бывают на конспекты и скачивания
+HD = "hd"              # и «скачивание в HD»: бесплатному — один раз скачать выше потолка тарифа (до HD_MAX)
+HD_MAX = "1080"
+SHORT_SEC = 300        # короткие видео (Reels, Shorts, TikTok — до 5 минут) в Премиуме скачиваются без лимита
+
+
+def short_free(plan, duration: int | float | None) -> bool:
+    """Это скачивание не тратит лимит: Премиум и видео не длиннее SHORT_SEC."""
+    return plan.key == "premium" and bool(duration) and 0 < duration <= SHORT_SEC
+
+
+async def mark_uncounted(s, job_id: int, reason: str = "short") -> None:
+    if await s.get(UncountedJob, job_id) is None:
+        s.add(UncountedJob(job_id=job_id, reason=reason))
+        await s.flush()
 KIND_BUCKET = {kind: b for b, kinds in BUCKETS.items() for kind in kinds}
 # Задача «в очереди» старше этого срока уже не выполнится (перезапуск, сбой) — лимит она больше не держит.
 STALE_QUEUED = timedelta(hours=2)
@@ -45,7 +59,8 @@ def _counted(user_id: int, bucket: str):
     """Задачи пользователя в этом счётчике, которые держат лимит: выполненные и свежие в очереди."""
     fresh = utcnow() - STALE_QUEUED
     return (Job.user_id == user_id, Job.kind.in_(BUCKETS[bucket]),
-            (Job.status == "done") | ((Job.status == "queued") & (Job.created_at >= fresh)))
+            (Job.status == "done") | ((Job.status == "queued") & (Job.created_at >= fresh)),
+            ~exists().where(UncountedJob.job_id == Job.id))
 
 
 @dataclass
@@ -115,8 +130,7 @@ async def packs(s, user_id: int, bucket: str | None = None, live_only: bool = Tr
                     (Job.status == "done") | ((Job.status == "queued") & (Job.created_at >= fresh)))
              .scalar_subquery())
     q = select(BonusPack, spent).where(BonusPack.user_id == user_id)
-    if bucket:
-        q = q.where(BonusPack.kind == bucket)
+    q = q.where(BonusPack.kind == bucket) if bucket else q.where(BonusPack.kind.in_(BONUS_BUCKETS))
     if live_only:
         q = q.where((BonusPack.expires_at.is_(None)) | (BonusPack.expires_at > utcnow()))
     rows = [(p, max(0, p.amount - int(n))) for p, n in (await s.execute(q)).all()]
@@ -131,13 +145,47 @@ async def bonus_left(s, user_id: int, bucket: str) -> int:
 async def grant(s, user_id: int, bucket: str, amount: int, reason: str, days: int | None = None,
                 campaign_id: int | None = None) -> BonusPack | None:
     """Начислить бонус. days=None — бессрочно."""
-    if not amount or bucket not in BONUS_BUCKETS:
+    if not amount or bucket not in (*BONUS_BUCKETS, HD):
         return None
     p = BonusPack(user_id=user_id, kind=bucket, amount=amount, reason=reason[:48], campaign_id=campaign_id,
                   expires_at=utcnow() + timedelta(days=days) if days else None)
     s.add(p)
     await s.flush()
     return p
+
+
+async def hd_packs(s, user_id: int) -> list[tuple[BonusPack, int]]:
+    """Живые бонусы «скачивание в HD» и сколько в каждой пачке осталось, сначала те, что сгорают раньше."""
+    fresh = utcnow() - STALE_QUEUED
+    spent = (select(func.count()).select_from(HdSpend).join(Job, Job.id == HdSpend.job_id)
+             .where(HdSpend.pack_id == BonusPack.id,
+                    (Job.status == "done") | ((Job.status == "queued") & (Job.created_at >= fresh)))
+             .scalar_subquery())
+    q = select(BonusPack, spent).where(BonusPack.user_id == user_id, BonusPack.kind == HD,
+                                       (BonusPack.expires_at.is_(None)) | (BonusPack.expires_at > utcnow()))
+    rows = [(p, max(0, p.amount - int(n))) for p, n in (await s.execute(q)).all()]
+    far = datetime.max.replace(tzinfo=timezone.utc)
+    return sorted(rows, key=lambda r: (_aware(r[0].expires_at) or far, r[0].id))
+
+
+async def hd_left(s, user_id: int) -> int:
+    return sum(left for _, left in await hd_packs(s, user_id))
+
+
+def hd_allows(quality: str) -> bool:
+    """Это качество можно скачать бонусом «в HD» (выше — «Максимум», 4K — только в Премиуме)."""
+    order = plans.QUALITY_ORDER
+    return quality in order and order.index(quality) <= order.index(HD_MAX)
+
+
+async def use_hd(s, user_id: int, job_id: int) -> bool:
+    """Потратить бонус «в HD» на эту задачу. False — бонусов нет."""
+    live = [p for p, left in await hd_packs(s, user_id) if left > 0]
+    if not live:
+        return False
+    s.add(HdSpend(job_id=job_id, pack_id=live[0].id, user_id=user_id))
+    await s.flush()
+    return True
 
 
 async def _lock_user(s, user_id: int) -> None:
@@ -157,6 +205,11 @@ async def usage(s, settings: Settings, user_id: int, rt: runtime.Runtime | None 
             live = [(p, left) for p, left in await packs(s, user_id, b) if left > 0]
             u.bonus[b] = sum(left for _, left in live)
             u.bonus_expires[b] = _aware(live[0][0].expires_at) if live else None
+        if plan.max_quality is not None:
+            hd = [(p, left) for p, left in await hd_packs(s, user_id) if left > 0]
+            if hd:
+                u.bonus[HD] = sum(left for _, left in hd)
+                u.bonus_expires[HD] = _aware(hd[0][0].expires_at)
     return u
 
 
