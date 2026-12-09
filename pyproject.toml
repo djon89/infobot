@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-asyncio", "aiosqlite"]
+dev = ["pytest", "pytest-asyncio", "aiosqlite", "pyflakes"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

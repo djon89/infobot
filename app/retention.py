@@ -29,7 +29,7 @@ from sqlalchemy import exists, func, select
 from app import limits, offers, plans, runtime, texts
 from app.config import Settings
 from app.db.models import (BonusPack, BotMeta, Job, Payment, RetentionSend, Subscription, User, UserChannel,
-                           UserProfile, UsageWindow, utcnow)
+                           UserProfile, utcnow)
 
 log = logging.getLogger(__name__)
 

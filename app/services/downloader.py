@@ -435,6 +435,10 @@ SITES = (("rutube.ru", "RuTube"), ("vk.com", "VK"), ("vk.ru", "VK"), ("vkvideo.r
 STRICT_SITES = ("Instagram", "TikTok", "Facebook", "X")   # часто не отдают видео серверам без входа
 
 
+def _url(video_id: str) -> str:
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
 def site_name(url: str | None) -> str:
     from urllib.parse import urlsplit
     host = (urlsplit(url or "").hostname or "").lower()
