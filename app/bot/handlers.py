@@ -21,7 +21,7 @@ from app.services.summarizer import load_summary
 from app.services.youtube import VideoMeta, fetch_meta, pick_thumbnail
 from app.stats import build_stats
 from app.telegram_send import send_article, send_or_edit_rich
-from app.services.downloader import AUDIO_DEFAULTS, QUALITY_LABELS
+from app.services.downloader import AUDIO_DEFAULTS, QUALITY_LABELS, human_size
 from app.services.feeds import extract_channel_ref
 from app.services.youtube import extract_video_ids
 
@@ -288,12 +288,12 @@ async def quality_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: Ar
     if not plans.quality_allowed(plan, quality):
         await _deny_quality(Origin.from_cb(c), plan, rt, vid)
         return
-    raw = await arq.get(f"probe:{vid}")
+    raw = await arq.get(downloads.probe_key(vid))
     probe = json.loads(raw) if raw else {}
     size = probe.get("sizes", {}).get(quality, 0)
     if size > settings.max_download_bytes:
-        await c.answer("Такое большое видео не отправить в Telegram даже по частям — выберите качество пониже.",
-                       show_alert=True)
+        await c.answer(f"Видео больше {human_size(settings.max_download_bytes)} бот не скачивает даже частями — "
+                       "выберите качество пониже.", show_alert=True)
         return
     tracks = probe.get("audio_tracks", [])
     if len(tracks) > 1:

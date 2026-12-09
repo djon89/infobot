@@ -122,6 +122,7 @@ async def inline_download(ctx, *, job_id: int, user_id: int, video_id: str, qual
                 asyncio.run_coroutine_threadsafe(inline_msgs.edit_text(bot, iid, text, wait), loop)
 
             await inline_msgs.edit_text(bot, iid, f"⬇️ Скачиваю с YouTube · {label}…", wait)
+            await tasks._use_size_ratios(ctx)
             f = await ctx["downloader"].download(video_id, quality, audio, on_progress)
             ext = f.path.rsplit(".", 1)[-1]
             job_dir = os.path.join(os.path.dirname(f.path), f"inline{job_id}")

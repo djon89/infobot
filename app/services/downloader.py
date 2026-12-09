@@ -61,6 +61,8 @@ class DownloadedFile:
     author: str | None = None
     description: str | None = None
     chapters: list | None = None  # [[начало в секундах, название], …] — главы, которые автор разметил на YouTube
+    est_exact: int = 0            # из оценки до скачивания: точно известная часть размера…
+    est_approx: dict = field(default_factory=dict)   # …и примерная по видам форматов {"hls": байт} — для поправки
 
 
 def chapter_list(info: dict) -> list:
@@ -98,6 +100,33 @@ def _fmt_size(f: dict, duration: float) -> int:
     if not size and f.get("tbr") and duration:
         size = f["tbr"] * 1000 / 8 * duration
     return int(size or 0)
+
+
+# Точный размер площадка сообщает не всегда. У HLS-потоков (YouTube всё чаще отдаёт именно их) есть только пиковая
+# скорость потока, и размер по ней выходит в 2–3 раза больше настоящего. Поэтому примерную часть оценки умножаем
+# на поправку: она уточняется после каждого скачивания (app/downloads.learn_size), а пока данных нет — берём эту.
+DEFAULT_RATIOS = {"hls": 0.5, "approx": 1.0}
+
+
+def approx_kind(f: dict) -> str | None:
+    """None — размер точный; иначе вид примерной оценки: 'hls' (по пиковой скорости) или 'approx'."""
+    if f.get("filesize"):
+        return None
+    return "hls" if str(f.get("protocol") or "").startswith("m3u8") else "approx"
+
+
+def estimate(fmts: list[dict], duration: float, ratios: dict | None = None) -> tuple[int, int, dict[str, int]]:
+    """(размер с поправкой, точная часть, примерная часть по видам) для набора форматов, которые будут скачаны."""
+    exact, approx = 0, {}
+    for f in fmts:
+        size = _fmt_size(f, duration)
+        kind = approx_kind(f)
+        if kind is None:
+            exact += size
+        else:
+            approx[kind] = approx.get(kind, 0) + size
+    r = {**DEFAULT_RATIOS, **(ratios or {})}
+    return int(exact + sum(v * r.get(k, 1.0) for k, v in approx.items())), exact, approx
 
 
 def summarize_formats(info: dict) -> ProbeResult:
@@ -159,7 +188,7 @@ def selected_formats(ydl, info: dict, quality: str, audio: str = "orig", any_sit
     return chosen.get("requested_formats") or [chosen]
 
 
-def selector_sizes(ydl, info: dict, any_site: bool = False) -> dict[str, int]:
+def selector_sizes(ydl, info: dict, any_site: bool = False, ratios: dict | None = None) -> dict[str, int]:
     """Размер каждого варианта ровно по тем форматам, которые будут скачаны.
     Качество, которое даёт тот же файл, что и вариант пониже (видео не бывает в таком разрешении), не показываем."""
     duration = info.get("duration") or 0
@@ -173,10 +202,10 @@ def selector_sizes(ydl, info: dict, any_site: bool = False) -> dict[str, int]:
         if key in seen:
             continue
         seen.add(key)
-        sizes[q] = sum(_fmt_size(f, duration) for f in fmts)
+        sizes[q] = estimate(fmts, duration, ratios)[0]
     audio = selected_formats(ydl, info, "audio", any_site=any_site)
     if audio:
-        sizes["audio"] = sum(_fmt_size(f, duration) for f in audio)
+        sizes["audio"] = estimate(audio, duration, ratios)[0]
     return sizes
 
 
@@ -207,7 +236,13 @@ class Downloader:
         self.max_bytes = max_bytes
         self.bgutil_url = bgutil_url
         self.proxy = proxy
+        # поправки к примерным размерам: {"YouTube": {"hls": 0.4}, …} — воркер обновляет перед каждой задачей
+        self.size_ratios: dict[str, dict] = {}
         os.makedirs(self.dir, exist_ok=True)
+
+    def _ratios(self, url: str | None) -> dict:
+        r = self.size_ratios.get(site_name(url)) if isinstance(self.size_ratios, dict) else None
+        return r if isinstance(r, dict) else {}
 
     def _opts(self, use_proxy: bool) -> dict:
         o: dict = {
@@ -245,7 +280,7 @@ class Downloader:
         def run(use_proxy):
             with yt_dlp.YoutubeDL(self._opts(use_proxy)) as ydl:
                 info = ydl.extract_info(url or _url(video_id), download=False)
-                return info, selector_sizes(ydl, info, any_site=bool(url))
+                return info, selector_sizes(ydl, info, any_site=bool(url), ratios=self._ratios(url))
         (info, sizes), *_ = self._with_fallback(run, url)
         result = summarize_formats(info)  # аудиодорожки и запасная оценка
         result.video_id = video_id
@@ -290,10 +325,12 @@ class Downloader:
             o["progress_hooks"] = [progress]
             with yt_dlp.YoutubeDL(o) as ydl:
                 info = ydl.extract_info(url or _url(video_id), download=False)
-                est = sum(_fmt_size(f, info.get("duration") or 0) for f in (info.get("requested_formats") or [info]))
+                est, est_exact, est_approx = estimate(info.get("requested_formats") or [info], info.get("duration") or 0,
+                                                      self._ratios(url))
                 progress.expected = est
                 if est > self.max_bytes:
-                    raise TooBig(est)
+                    raise TooBig(est, self.max_bytes)
+                check_space(self.dir, est * 2.2)   # видео и звук по отдельности, склейка, потом ещё и нарезка
                 info = ydl.process_ie_result(info, download=True)
             req = (info.get("requested_downloads") or [{}])[0]
             path = req.get("filepath") or req.get("_filename")
@@ -302,11 +339,12 @@ class Downloader:
             size = os.path.getsize(path)
             if size > self.max_bytes:
                 os.remove(path)
-                raise TooBig(size)
+                raise TooBig(size, self.max_bytes)
             return DownloadedFile(path, quality == "audio", info.get("title") or video_id,
                                   int(info.get("duration") or 0), info.get("width"), info.get("height"), size,
                                   author=info.get("channel") or info.get("uploader"),
-                                  description=info.get("description"), chapters=chapter_list(info))
+                                  description=info.get("description"), chapters=chapter_list(info),
+                                  est_exact=est_exact, est_approx=est_approx)
         f, via_proxy, blocked = self._with_fallback(run, url)
         f.via_proxy, f.direct_blocked = via_proxy, blocked
         return f
@@ -327,10 +365,28 @@ class Downloader:
 
 
 class TooBig(DownloadError):
-    def __init__(self, size: int):
+    def __init__(self, size: int, limit: int = 0):
         self.size = size
-        super().__init__(f"Файл получается {human_size(size)} — это слишком много для отправки в Telegram. "
-                         "Выберите качество ниже.")
+        limit_text = f" — больше {human_size(limit)}" if limit else ""
+        super().__init__(f"Файл получается {human_size(size)}{limit_text}: такое большое видео бот не скачивает "
+                         "даже частями. Выберите качество пониже.")
+
+
+NO_SPACE = ("На сервере сейчас не хватает места для такого большого видео. Выберите качество пониже "
+            "или попробуйте позже.")
+
+
+def check_space(path: str, need: float) -> None:
+    """Хватит ли места на диске; нет — понятная ошибка человеку, а владельцу — запись в журнал (придёт в Telegram)."""
+    if need <= 0:
+        return
+    try:
+        free = shutil.disk_usage(path).free
+    except OSError:
+        return
+    if free < need:
+        log.error("Мало места на диске для скачивания: нужно ~%s, свободно %s", human_size(int(need)), human_size(free))
+        raise DownloadError(NO_SPACE)
 
 
 def _url(video_id: str) -> str:

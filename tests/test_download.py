@@ -129,8 +129,43 @@ async def test_probe_stores_and_shows_picker(ctx):
     ctx["downloader"].probe = AsyncMock(return_value=summarize_formats(INFO))
     await tasks.probe_video(ctx, chat_id=10, video_id="dQw4w9WgXcQ", status_message_id=5)
     key, raw = ctx["redis"].set.await_args.args
-    assert key == "probe:dQw4w9WgXcQ" and len(json.loads(raw)["audio_tracks"]) == 2
+    assert key == "probe2:dQw4w9WgXcQ" and len(json.loads(raw)["audio_tracks"]) == 2
     assert ctx["bot"].edit_message_text.await_args.kwargs["reply_markup"] is not None
+
+
+# ---------- больше 2 ГБ: Telegram не пускает — присылаем частями ----------
+
+def test_limits_with_own_bot_api_server():
+    local = Settings(bot_token="1:x", telegram_api_url="http://telegram-bot-api:8081")
+    assert local.max_upload_bytes == 2000 * 2**20 and local.part_bytes == 1900 * 2**20
+    assert local.max_download_bytes == 6 * 2**30 and local.file_limit_label == "2 ГБ"
+    assert Settings(bot_token="1:x", telegram_api_url="http://x", max_video_gb=1).max_download_bytes == 2000 * 2**20
+    plain = Settings(bot_token="1:x")
+    assert plain.part_bytes == 45 * 2**20 and plain.file_limit_label == "50 МБ"
+
+
+async def test_picker_explains_telegram_limit_and_offers_parts(ctx):
+    from app.services.downloader import ProbeResult
+    ctx["settings"] = Settings(bot_token="1:x", telegram_api_url="http://telegram-bot-api:8081")
+    sizes = {"360": 1100 * 2**20, "480": 1700 * 2**20, "720": int(3.2 * 2**30), "1080": 7 * 2**30,
+             "audio": 260 * 2**20}
+    ctx["downloader"].probe = AsyncMock(return_value=ProbeResult("dQw4w9WgXcQ", "Фильм", 8000, sizes))
+    await tasks.probe_video(ctx, chat_id=10, video_id="dQw4w9WgXcQ", status_message_id=5)
+    a = ctx["bot"].edit_message_text.await_args
+    assert "Telegram не принимает от ботов файлы больше 2 ГБ" in a.args[0] and "частями" in a.args[0]
+    assert "Варианты больше 6.0 ГБ не показаны" in a.args[0]
+    labels = [b.text for row in a.kwargs["reply_markup"].inline_keyboard for b in row]
+    assert "✂️ 720p · ~3.2 ГБ" in labels and "480p · ~1.7 ГБ" in labels and not any("1080p" in x for x in labels)
+
+
+def test_too_big_and_no_space_messages(tmp_path, monkeypatch):
+    import shutil
+    from app.services import downloader
+    assert "больше 6.0 ГБ: такое большое видео бот не скачивает даже частями" in str(downloader.TooBig(7 * 2**30, 6 * 2**30))
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: MagicMock(free=10 * 2**20))
+    with pytest.raises(DownloadError, match="не хватает места"):
+        downloader.check_space(str(tmp_path), 100 * 2**20)
+    downloader.check_space(str(tmp_path), 5 * 2**20)                       # места хватает — молчим
 
 
 # ---------- большие видео: нарезка на части ----------
@@ -387,3 +422,97 @@ async def test_upload_progress_real_and_estimated(ctx, monkeypatch, tmp_path):
 def test_progress_bar():
     assert tasks.progress_bar(0) == "▱" * 10 and tasks.progress_bar(0.5) == "▰" * 5 + "▱" * 5
     assert tasks.progress_bar(1.3) == "▰" * 10 and tasks._eta(75) == "1 мин 15 с" and tasks._eta(30) == "30 с"
+
+
+async def test_parts_go_by_path_with_own_bot_api_server(ctx, tmp_path, monkeypatch):
+    """Со своим сервером Bot API части (до 2 ГБ каждая) отдаются по пути на диске, как и целое видео."""
+    import shutil
+    import subprocess
+    if not shutil.which("ffmpeg"):
+        pytest.skip("нет ffmpeg")
+    src = tmp_path / "src.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+                    "-f", "lavfi", "-i", "sine=frequency=440", "-t", "20", "-c:v", "libx264", "-g", "25",
+                    "-b:v", "300k", "-c:a", "aac", "-b:a", "64k", str(src)], check=True)
+    size = src.stat().st_size
+    ctx["settings"] = Settings(bot_token="1:x", telegram_api_url="http://telegram-bot-api:8081")
+    monkeypatch.setattr(Settings, "max_upload_bytes", property(lambda self: size // 2))
+    monkeypatch.setattr(Settings, "part_bytes", property(lambda self: size // 2 - 1000))
+    work = tmp_path / "work"
+    work.mkdir()
+    shutil.copy(src, work / "src.mp4")
+    ctx["downloader"] = RealFileDownloader(str(work / "src.mp4"))
+    seen = []
+
+    async def send_video(chat_id, media, **kw):
+        seen.append(media)
+        return MagicMock(video=MagicMock(file_id=f"P{len(seen)}"))
+    ctx["bot"].send_video.side_effect = send_video
+    await tasks.download_video(ctx, job_id=1, user_id=1, chat_id=10, video_id="bigvideo002", quality="720",
+                               audio="orig", status_message_id=5)
+    assert len(seen) >= 2 and all(isinstance(m, str) and m.startswith("file:///") for m in seen)
+    statuses = [c.args[0] for c in ctx["bot"].edit_message_text.await_args_list]
+    assert any("Telegram принимает от ботов файлы до 2 ГБ — это его ограничение" in s for s in statuses)
+
+
+# ---------- оценка размера: у HLS только пиковая скорость — поправляем и учимся на настоящих файлах ----------
+
+HLS = {"id": "hlsvideo001", "title": "HLS", "duration": 8000, "formats": [
+    {"format_id": "140", "vcodec": "none", "acodec": "mp4a", "ext": "m4a", "filesize": 130_000_000, "protocol": "https"},
+    {"format_id": "230", "vcodec": "avc1.4d401e", "acodec": "none", "height": 360, "tbr": 900, "ext": "mp4",
+     "protocol": "m3u8_native"},
+    {"format_id": "231", "vcodec": "avc1.4d401e", "acodec": "none", "height": 480, "tbr": 1600, "ext": "mp4",
+     "protocol": "m3u8_native"},
+]}   # как у yt-dlp после разбора: от худшего к лучшему
+
+
+def test_hls_estimate_is_corrected():
+    import yt_dlp
+    from app.services.downloader import approx_kind, estimate, selector_sizes
+    fmts = HLS["formats"]
+    assert [approx_kind(f) for f in fmts] == [None, "hls", "hls"]
+    peak = 1600 * 1000 / 8 * 8000                                              # 1.6 ГБ «по пиковой скорости»
+    fmts = [fmts[0], fmts[2]]
+    assert estimate(fmts[:2], 8000) == (int(130_000_000 + peak * 0.5), 130_000_000, {"hls": int(peak)})
+    assert estimate(fmts[:2], 8000, {"hls": 0.3})[0] == int(130_000_000 + peak * 0.3)
+    with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+        sizes = selector_sizes(ydl, HLS, ratios={"hls": 0.3})
+    assert sizes["480"] == int(130_000_000 + peak * 0.3) and sizes["audio"] == 130_000_000
+
+
+async def test_size_ratio_is_learned_from_real_files(tmp_path):
+    from app import downloads
+    from app.services.downloader import Downloader
+    redis = FakeRedis()
+    f = DownloadedFile("x", False, "t", 8000, 854, 480, 600_000_000, est_exact=100_000_000,
+                       est_approx={"hls": 1_600_000_000})
+    assert await downloads.learn_size(redis, "YouTube", f) == 0.312          # (600 − 100) / 1600
+    f.size = 900_000_000
+    assert await downloads.learn_size(redis, "YouTube", f) == round(0.312 * 0.6 + 0.5 * 0.4, 3)
+    assert await downloads.size_ratios(redis) == {"YouTube": {"hls": 0.387}}
+    f.is_audio = True                                                            # звук перекодируется — не учимся
+    assert await downloads.learn_size(redis, "YouTube", f) is None
+    f.is_audio, f.est_approx = False, {"hls": 1, "approx": 1}                    # не понять, что поправлять
+    assert await downloads.learn_size(redis, "YouTube", f) is None
+    assert await downloads.size_ratios(None) == {} and await downloads.size_ratios(AsyncMock()) == {}
+    d = Downloader(str(tmp_path), 10**9)
+    d.size_ratios = await downloads.size_ratios(redis)
+    assert d._ratios(None) == {"hls": 0.387} and d._ratios("https://rutube.ru/video/x/") == {}
+
+
+async def test_download_teaches_estimate(ctx):
+    ctx["redis"] = FakeRedis()
+
+    class Est(FakeDownloader):
+        async def download(self, video_id, quality, audio, on_progress=None):
+            f = await super().download(video_id, quality, audio, on_progress)
+            f.size, f.est_exact, f.est_approx = 500, 100, {"hls": 1000}
+            return f
+    ctx["downloader"] = Est(str(ctx["tmp"]))
+    await tasks.download_video(ctx, job_id=1, user_id=1, chat_id=10, video_id="dQw4w9WgXcQ", quality="480",
+                               audio="orig", status_message_id=5)
+    assert json.loads(ctx["redis"].d["stat:size_ratios"]) == {"YouTube": {"hls": 0.4}}
+    assert ctx["downloader"].size_ratios == {}                                  # загружено до скачивания
+    await tasks.download_video(ctx, job_id=2, user_id=1, chat_id=10, video_id="other000001", quality="480",
+                               audio="orig", status_message_id=5)
+    assert ctx["downloader"].size_ratios == {"YouTube": {"hls": 0.4}}           # следующая оценка — уже с поправкой

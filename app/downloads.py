@@ -21,7 +21,47 @@ EXTRA_CACHED = 2          # сколько готовых вариантов в 
 
 
 def probe_key(video_id: str) -> str:
-    return f"probe:{video_id}"
+    return f"probe2:{video_id}"   # 2 — размеры с поправкой на HLS (старые оценки в кэше были завышены)
+
+
+# ---------- поправка к примерным размерам (см. downloader.DEFAULT_RATIOS) ----------
+
+RATIOS_KEY = "stat:size_ratios"     # {"YouTube": {"hls": 0.38}, "RuTube": {"hls": 0.6}}
+
+
+async def size_ratios(redis) -> dict:
+    """Выученные поправки: насколько настоящий файл меньше (или больше) примерной оценки — по площадкам."""
+    if redis is None:
+        return {}
+    try:
+        raw = await redis.get(RATIOS_KEY)
+        data = json.loads(raw) if isinstance(raw, (bytes, str)) and raw else {}
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001 — без поправки размеры просто будут по умолчанию
+        return {}
+
+
+async def learn_size(redis, site: str, f) -> float | None:
+    """После скачивания: сравнить настоящий размер с оценкой и уточнить поправку для этой площадки.
+    Учимся только когда примерной была одна часть оценки (иначе не понять, какую поправлять)."""
+    approx = getattr(f, "est_approx", None) or {}
+    if redis is None or getattr(f, "is_audio", False) or len(approx) != 1:
+        return None
+    (kind, raw), = approx.items()
+    real = f.size - (getattr(f, "est_exact", 0) or 0)
+    if raw <= 0 or real <= 0:
+        return None
+    sample = min(1.5, max(0.1, real / raw))
+    ratios = await size_ratios(redis)
+    site_r = ratios.get(site) if isinstance(ratios.get(site), dict) else {}
+    old = site_r.get(kind)
+    new = round(sample if not isinstance(old, (int, float)) else old * 0.6 + sample * 0.4, 3)
+    ratios[site] = {**site_r, kind: new}
+    try:
+        await redis.set(RATIOS_KEY, json.dumps(ratios))
+    except Exception:  # noqa: BLE001
+        return None
+    return new
 
 
 @dataclass

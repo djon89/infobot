@@ -63,6 +63,9 @@ class Settings(BaseSettings):
     default_audio: str = "orig"
 
     split_max_parts: int = 30  # на сколько частей бот готов резать большое видео, когда лимит файла — 50 МБ
+    # Со своим сервером Bot API: самое большое видео, которое бот скачает и пришлёт частями по ~2 ГБ.
+    # Больше — больше места на диске (на время отправки нужно примерно вдвое больше размера видео) и дольше ждать.
+    max_video_gb: int = 6
 
     @property
     def max_upload_bytes(self) -> int:
@@ -70,15 +73,20 @@ class Settings(BaseSettings):
         return 2000 * 1024 * 1024 if self.telegram_api_url else 49_000_000
 
     @property
+    def file_limit_label(self) -> str:
+        """Ограничение Telegram на один файл от бота — для текстов."""
+        return "2 ГБ" if self.telegram_api_url else "50 МБ"
+
+    @property
     def part_bytes(self) -> int:
         """Размер части при нарезке — с запасом до лимита Telegram."""
-        return 45 * 1024 * 1024
+        return 1900 * 1024 * 1024 if self.telegram_api_url else 45 * 1024 * 1024
 
     @property
     def max_download_bytes(self) -> int:
         """Сколько бот готов скачать и отправить: одним файлом или частями."""
         if self.telegram_api_url:
-            return self.max_upload_bytes
+            return max(self.max_upload_bytes, self.max_video_gb * 1024 ** 3)
         return int(self.part_bytes * 0.85) * self.split_max_parts
 
     # Сводка новых видео с каналов

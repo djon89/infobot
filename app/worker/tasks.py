@@ -18,7 +18,7 @@ from app.db import repo
 from app.db.models import (CompareRun, DownloadLog, ExtVideo, Job, SectionDeepDive, UserProfile, Video, VideoExtra,
                             VideoFile, utcnow)
 from app.services import platforms
-from app.services.downloader import QUALITY_LABELS, DownloadError, human_size
+from app.services.downloader import QUALITY_LABELS, DownloadError, check_space, human_size, site_name
 from app.services.llm.base import LLMError
 from app.services.splitter import split_media
 from app.services.llm import catalog
@@ -566,7 +566,16 @@ class StaleLink(DownloadError):
         super().__init__("Ссылка устарела — пришлите её ещё раз.")
 
 
+async def _use_size_ratios(ctx) -> None:
+    """Поправки к примерным размерам (выучены на прошлых скачиваниях) — загрузчику перед проверкой или скачиванием."""
+    try:
+        ctx["downloader"].size_ratios = await downloads.size_ratios(ctx.get("redis"))
+    except Exception:  # noqa: BLE001 — у подставного загрузчика в тестах может не быть такого поля
+        pass
+
+
 async def _probe(ctx, video_id: str):
+    await _use_size_ratios(ctx)
     if not platforms.is_ext(video_id):
         return await ctx["downloader"].probe(video_id)
     url = await _source_url(ctx, video_id)
@@ -589,15 +598,18 @@ async def probe_video(ctx, *, chat_id: int, video_id: str, status_message_id: in
         return
     await ctx["redis"].set(downloads.probe_key(video_id), json.dumps(dataclasses.asdict(p)), ex=downloads.PROBE_TTL)
     st = ctx["settings"]
-    part = None if st.telegram_api_url else st.max_upload_bytes  # сколько помещается в один файл
+    part = st.max_upload_bytes  # сколько Telegram принимает от бота одним файлом
     text = f"🎚 <b>{_esc(p.title)}</b>\nВыберите качество:"
-    if part and any(part < size <= st.max_download_bytes for size in p.sizes.values()):
-        text += "\n✂️ — больше 50 МБ: пришлю несколькими частями подряд, качество то же."
+    if any(part < size <= st.max_download_bytes for size in p.sizes.values()):
+        text += (f"\n✂️ — больше {st.file_limit_label}: Telegram не принимает от ботов файлы больше "
+                 f"{st.file_limit_label}, поэтому пришлю видео несколькими частями подряд. Качество то же.")
     if any(size > st.max_download_bytes for size in p.sizes.values()):
-        text += f"\nВарианты больше {human_size(st.max_download_bytes)} не показаны — Telegram их не принимает."
+        text += (f"\nВарианты больше {human_size(st.max_download_bytes)} не показаны — такие большие видео "
+                 "бот не скачивает даже частями.")
     if not any(size <= st.max_download_bytes for size in p.sizes.values()):
         await _status(bot, chat_id, status_message_id, f"🎚 <b>{_esc(p.title)}</b>\n"
-                      "Это видео слишком большое для Telegram даже в самом низком качестве.")
+                      f"Это видео больше {human_size(st.max_download_bytes)} даже в самом низком качестве — "
+                      "такое бот не скачивает даже частями.")
         return
     await _status(bot, chat_id, status_message_id, text,
                   reply_markup=kb.quality_picker(video_id, p.sizes, st.max_download_bytes, max_quality, part))
@@ -947,7 +959,9 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
 
     await _status(bot, chat_id, status_message_id, f"⬇️ Скачиваю ({label})…")
     path = None
+    url = None
     try:
+        await _use_size_ratios(ctx)
         if other_site:
             url = await _source_url(ctx, video_id)
             if not url:
@@ -955,6 +969,9 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
             f = await ctx["downloader"].download(video_id, quality, audio, on_progress, url=url)
         else:
             f = await ctx["downloader"].download(video_id, quality, audio, on_progress)
+        learned = await downloads.learn_size(ctx.get("redis"), site_name(url), f)   # уточняем поправку к оценкам
+        log.info("size of %s %s: estimate exact=%s approx=%s, real=%s, ratio now %s",
+                 video_id, quality, getattr(f, "est_exact", 0), getattr(f, "est_approx", {}), f.size, learned)
         # человеческое имя файла: «Название видео.mp4»
         ext = f.path.rsplit(".", 1)[-1]
         job_dir = os.path.join(os.path.dirname(f.path), f"job{job_id}")
@@ -971,18 +988,23 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
                                            duration=f.duration, width=f.width, height=f.height, fallback_caption=short,
                                            reply_markup=after)
         else:
-            # Telegram принимает от бота файл до 50 МБ — большое видео режем на части без потери качества
+            # Telegram принимает от бота файл до 50 МБ (со своим сервером Bot API — до 2 ГБ):
+            # большое видео режем на части без перекодирования и без потери качества
             await _status(bot, chat_id, status_message_id,
-                          f"✂️ Файл {human_size(f.size)} — больше, чем Telegram принимает одним куском. Делю на части…")
+                          f"✂️ Видео весит {human_size(f.size)}, а Telegram принимает от ботов файлы до "
+                          f"{settings.file_limit_label} — это его ограничение. Делю видео на части, качество то же…")
+            check_space(job_dir, f.size * 1.1)
             parts = await split_media(path, os.path.join(job_dir, "parts"), settings.part_bytes, f.duration, f.is_audio)
             sent, n, start = [], len(parts), 0
-            async with UploadProgress(ctx, chat_id, status_message_id, sum(p.size for p in parts), estimate=False) as up:
+            local = bool(settings.telegram_api_url)
+            async with UploadProgress(ctx, chat_id, status_message_id, sum(p.size for p in parts), estimate=local) as up:
                 for i, part in enumerate(parts, 1):
                     up.part = f"часть {i} из {n}"
                     named = os.path.join(job_dir, f"{nice_name(f.title)} — часть {i} из {n}.{ext}")
                     os.replace(part.path, named)
                     fid = await _send_media(
-                        bot, chat_id, up.file(named), is_audio=f.is_audio, caption=make(i, n, start, part.duration),
+                        bot, chat_id, f"file://{named}" if local else up.file(named), is_audio=f.is_audio,
+                        caption=make(i, n, start, part.duration),
                         title=f"{f.title} — часть {i} из {n}", duration=part.duration, width=f.width, height=f.height,
                         silent=i > 1, fallback_caption=f"{short}\nЧасть {i} из {n}",
                         reply_markup=after if i == n else None)
