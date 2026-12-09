@@ -391,3 +391,28 @@ async def test_tier_models_chosen_in_bot_are_used_and_shown(fake_catalog):
         assert "/set model_free" in text
     finally:
         await engine.dispose()
+
+
+
+def test_pick_skips_models_unfit_for_summaries():
+    """Новинки «не для текста» (картинки, :batch, :tee, юристы, код, слишком дорогие) не занимают места компании —
+    иначе её обычные модели (например, GPT) в список не попадали."""
+    def m(id_, name, prompt, completion, days_old, outputs=("text",)):
+        return {**_m(id_, name, prompt, completion, days_old=days_old), "architecture": {"output_modalities": list(outputs)}}
+    raw = [
+        m("openai/gpt-6", "OpenAI: GPT-6", 0.00000125, 0.00001, 60),
+        m("openai/gpt-6-mini", "OpenAI: GPT-6 mini", 0.00000025, 0.000002, 60),
+        m("openai/gpt-6-pro", "OpenAI: GPT-6 Pro", 0.000015, 0.00012, 10),              # ≈ 85 ₽ за конспект
+        m("openai/gpt-image-2", "OpenAI: GPT Image 2", 0.000005, 0.00004, 5, ("image", "text")),
+        m("openai/gpt-6-codex", "OpenAI: GPT-6 Codex", 0.00000125, 0.00001, 3),
+        m("openai/gpt-6:batch", "OpenAI: GPT-6 (batch)", 0.0000006, 0.000005, 2),
+        m("google/gemini-nano-banana-3", "Google: Nano Banana 3", 0.000002, 0.00003, 1, ("image", "text")),
+        m("google/gemini-4-flash", "Google: Gemini 4 Flash", 0.0000003, 0.0000025, 30),
+        m("deepseek/deepseek-v5:tee", "DeepSeek: V5 (TEE)", 0.000002, 0.000008, 1),
+        m("z-ai/glm-6-legal", "Z.ai: GLM 6 Legal", 0.000001, 0.000004, 1),
+        m("mistralai/devstral-3", "Mistral: Devstral 3", 0.0000004, 0.000002, 1),
+        m("z-ai/glm-6", "Z.ai: GLM 6", 0.000001, 0.000004, 20),
+    ]
+    picked = [x.id for x in catalog.pick([y for y in map(catalog._parse, raw) if y], NOW)]
+    assert sorted(picked) == sorted(["openai/gpt-6", "openai/gpt-6-mini", "google/gemini-4-flash", "z-ai/glm-6"])
+    assert catalog._parse(raw[3]).outputs == frozenset({"image", "text"}) and catalog._parse(raw[0]).text_only

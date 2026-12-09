@@ -24,7 +24,12 @@ CACHE_SEC = 900
 # Компании, чьи модели показываем в /models (у OpenRouter их сотни — берём тех, кто делает сильные модели)
 VENDORS = ("deepseek", "google", "openai", "qwen", "moonshotai", "z-ai", "x-ai", "mistralai", "meta-llama", "minimax")
 PER_VENDOR = 3                       # самые новые модели каждой компании
-LIST_MAX = 20
+LIST_MAX = 30
+MAX_COST = 0.25                      # $ за обычный конспект: дороже (≈ 22 ₽) — для бота бессмысленно, не показываем
+# Не для конспектов: отложенная обработка (:batch — ответ не сразу), защищённая среда (:tee — то же, но дороже),
+# узкие специализации (юристы, код, картинки, голос, поиск), служебные модели.
+_JUNK = re.compile(r":(batch|tee|free)\b|legal|coder|codex|codestral|devstral|\bcode\b|image|nano-banana|vision|\bvl\b|-vl-|audio|tts|"
+                   r"realtime|speech|transcribe|embed|guard|moderation|search|deep-research|ocr|prover|math", re.I)
 FRESH_DAYS = 365
 MIN_CONTEXT = 100_000                # длинные видео — длинный текст: модель должна его вместить
 FEE = "5,5%"                         # комиссия OpenRouter при пополнении счёта (криптовалютой — 5%)
@@ -90,6 +95,7 @@ class ORModel:
     prompt: float            # $ за токен на входе
     completion: float        # $ за токен на выходе
     params: frozenset
+    outputs: frozenset = frozenset({"text"})   # что модель выдаёт: text, image, audio…
 
     @property
     def vendor(self) -> str:
@@ -104,6 +110,14 @@ class ORModel:
         return "structured_outputs" in self.params or "response_format" in self.params
 
     @property
+    def text_only(self) -> bool:
+        return self.outputs <= {"text"}
+
+    @property
+    def junk(self) -> bool:
+        return bool(_JUNK.search(self.id) or _JUNK.search(self.name)) or not self.text_only
+
+    @property
     def short(self) -> str:
         return self.name.split(": ", 1)[1] if ": " in self.name else self.id.split("/", 1)[-1]
 
@@ -114,9 +128,11 @@ class ORModel:
 def _parse(d) -> ORModel | None:
     try:
         p = d.get("pricing") or {}
+        outputs = (d.get("architecture") or {}).get("output_modalities") or ["text"]
         return ORModel(str(d["id"]), str(d.get("name") or d["id"]), int(d.get("created") or 0),
                        int(d.get("context_length") or 0), float(p.get("prompt") or 0),
-                       float(p.get("completion") or 0), frozenset(d.get("supported_parameters") or ()))
+                       float(p.get("completion") or 0), frozenset(d.get("supported_parameters") or ()),
+                       frozenset(str(x).lower() for x in outputs))
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
 
@@ -144,10 +160,13 @@ async def fetch(client: httpx.AsyncClient | None = None) -> list[ORModel]:
 
 
 def pick(models: list[ORModel], now: float | None = None) -> list[ORModel]:
-    """Что предложить: по 3 самых новых модели от каждой сильной компании, умеющие отвечать JSON, — по цене."""
+    """Что предложить: по 3 самых новых модели от каждой сильной компании, умеющие отвечать JSON, — по цене.
+    Сначала отсеиваем то, что для конспектов не годится (картинки, голос, код, юристы, :batch, :tee, слишком дорогое),
+    иначе такие новинки занимают места компании и её обычные текстовые модели в список не попадают."""
     now = now or time.time()
     fresh = [m for m in models if m.vendor in VENDORS and not m.free and m.prompt >= 0 and m.completion >= 0
-             and m.json_ok and m.context >= MIN_CONTEXT and now - m.created <= FRESH_DAYS * 86400]
+             and m.json_ok and m.context >= MIN_CONTEXT and now - m.created <= FRESH_DAYS * 86400
+             and not m.junk and m.cost(TYPICAL) <= MAX_COST]
     per: dict[str, list[ORModel]] = {}
     for m in sorted(fresh, key=lambda m: -m.created):
         if len(per.setdefault(m.vendor, [])) < PER_VENDOR:
