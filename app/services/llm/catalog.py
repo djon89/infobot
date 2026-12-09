@@ -14,8 +14,11 @@ from sqlalchemy import func, select
 
 from app import llm_usage
 
-CLAUDE = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
-DEFAULT = ", ".join(CLAUDE)
+# Модели Claude для выбора (идут через вашего провайдера — обычно подписку Claude Code), от сильных к лёгким
+CLAUDE = ("claude-fable-5-2", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-sonnet-5-5",
+          "claude-sonnet-5", "claude-sonnet-4-6", "claude-haiku-5-5", "claude-haiku-4-5")
+DEFAULT_MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
+DEFAULT = ", ".join(DEFAULT_MODELS)
 JUDGE = "claude-opus-5-5"            # оценивает всегда сильнейшая модель Claude
 MAX_MODELS = 6
 TYPICAL = (15_000, 6_000)            # токенов на входе и выходе у обычного конспекта, пока своих замеров мало
@@ -23,8 +26,12 @@ MODELS_URL = "https://openrouter.ai/api/v1/models"
 CACHE_SEC = 900
 # Компании, чьи модели показываем в /models (у OpenRouter их сотни — берём тех, кто делает сильные модели)
 VENDORS = ("deepseek", "google", "openai", "qwen", "moonshotai", "z-ai", "x-ai", "mistralai", "meta-llama", "minimax")
-PER_VENDOR = 3                       # самые новые модели каждой компании
-LIST_MAX = 30
+PER_VENDOR = 3                       # самые новые модели каждой компании…
+PER_VENDOR_CHEAP = 2                 # …и самые дешёвые (облегчённые «mini», «flash» — их часто нет среди новейших)
+LIST_MAX = 60
+VENDOR_TITLES = {"openai": "OpenAI", "google": "Google", "deepseek": "DeepSeek", "qwen": "Qwen",
+                 "moonshotai": "Kimi (Moonshot)", "z-ai": "GLM (Z.ai)", "x-ai": "Grok (xAI)", "mistralai": "Mistral",
+                 "meta-llama": "Llama (Meta)", "minimax": "MiniMax"}
 MAX_COST = 0.25                      # $ за обычный конспект: дороже (≈ 22 ₽) — для бота бессмысленно, не показываем
 # Не для конспектов: отложенная обработка (:batch — ответ не сразу), защищённая среда (:tee — то же, но дороже),
 # узкие специализации (юристы, код, картинки, голос, поиск), служебные модели.
@@ -67,7 +74,7 @@ def models_of(rt) -> list[str]:
     try:
         return parse_models(rt.compare_models)
     except (ValueError, AttributeError):
-        return list(CLAUDE)
+        return list(DEFAULT_MODELS)
 
 
 def toggle(current: list[str], model: str) -> list[str]:
@@ -167,11 +174,16 @@ def pick(models: list[ORModel], now: float | None = None) -> list[ORModel]:
     fresh = [m for m in models if m.vendor in VENDORS and not m.free and m.prompt >= 0 and m.completion >= 0
              and m.json_ok and m.context >= MIN_CONTEXT and now - m.created <= FRESH_DAYS * 86400
              and not m.junk and m.cost(TYPICAL) <= MAX_COST]
-    per: dict[str, list[ORModel]] = {}
-    for m in sorted(fresh, key=lambda m: -m.created):
-        if len(per.setdefault(m.vendor, [])) < PER_VENDOR:
-            per[m.vendor].append(m)
-    return sorted((m for ms in per.values() for m in ms), key=lambda m: m.cost(TYPICAL))[:LIST_MAX]
+    by_vendor: dict[str, list[ORModel]] = {}
+    for m in fresh:
+        by_vendor.setdefault(m.vendor, []).append(m)
+    out: list[ORModel] = []
+    for vendor in VENDORS:                 # компании — в постоянном порядке, внутри — по цене
+        ms = by_vendor.get(vendor) or []
+        chosen = {m.id: m for m in sorted(ms, key=lambda m: -m.created)[:PER_VENDOR]}
+        chosen.update({m.id: m for m in sorted(ms, key=lambda m: m.cost(TYPICAL))[:PER_VENDOR_CHEAP]})
+        out += sorted(chosen.values(), key=lambda m: m.cost(TYPICAL))
+    return out[:LIST_MAX]
 
 
 async def typical_tokens(s, days: int = 30) -> tuple[int, int]:
@@ -235,6 +247,7 @@ def tiers_view(tiers: list[tuple[str, str, bool]], models: list[ORModel] | None,
 def view(models: list[ORModel] | None, current: list[str], tokens: tuple[int, int], has_key: bool,
          rate: float, tiers: list[tuple[str, str, bool]] | None = None) -> str:
     names = ", ".join(label(m, models) for m in current)
+    costs: dict[int, float] = {}       # номер строки модели OpenRouter → цена (чтобы урезать самые дорогие)
     lines = [*(tiers_view(tiers, models, tokens, rate) if tiers else []),
              "🤖 <b>Модели для «🧪 Сравнить модели»</b>",
              f"Сейчас: <b>{names}</b> · оценивает вслепую {title(JUDGE)}",
@@ -248,8 +261,13 @@ def view(models: list[ORModel] | None, current: list[str], tokens: tuple[int, in
     else:
         lines += ["", f"<i>Через OpenRouter</i> — цены компаний без наценки, плюс {FEE} при пополнении счёта "
                       "(сам Claude там стоит столько же, сколько напрямую):"]
+        vendor = None
         for m in pick(models):
+            if m.vendor != vendor:
+                vendor = m.vendor
+                lines.append(f"<b>{VENDOR_TITLES.get(vendor, vendor)}</b>")
             mark = "✅ " if m.id in current else ""
+            costs[len(lines)] = m.cost(tokens)
             lines.append(f"• {mark}{m.short} — ≈ {rub(m.cost(tokens), rate)} · <code>{m.id}</code>")
         free = sum(1 for m in models if m.free and m.json_ok and m.context >= MIN_CONTEXT)
         if free:
@@ -267,10 +285,17 @@ def view(models: list[ORModel] | None, current: list[str], tokens: tuple[int, in
                   "<code>cd /opt/infobot && bash deploy/setenv.sh OPENROUTER_API_KEY</code>",
                   "4. Скрипт спросит «Значение для OPENROUTER_API_KEY» — вставьте ключ (на экране он не появится) "
                   "и нажмите Enter. Бот перезапустится сам."]
-    while len("\n".join(lines)) > 4000:          # предел сообщения Telegram — убираем самые дорогие строки
-        last = max(i for i, x in enumerate(lines) if x.startswith("• ") and "<code>" in x)
-        del lines[last]
-    return "\n".join(lines)
+    while len("\n".join(lines)) > 4000 and costs:   # предел сообщения Telegram — убираем самые дорогие строки
+        worst = max(costs, key=costs.get)
+        lines[worst] = None
+        del costs[worst]
+        if len("\n".join(x for x in lines if x is not None)) <= 4000:
+            break
+    kept = [x for x in lines if x is not None]
+    kept = [x for i, x in enumerate(kept)           # заголовок компании без единой оставшейся модели — убираем
+            if not (x.startswith("<b>") and x.endswith("</b>") and x[3:-4] in VENDOR_TITLES.values()
+                    and (i + 1 >= len(kept) or not kept[i + 1].startswith("• ")))]
+    return "\n".join(kept)
 
 
 def buttons(models: list[ORModel] | None, current: list[str]) -> list[tuple[str, str]]:

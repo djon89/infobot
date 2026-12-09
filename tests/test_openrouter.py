@@ -187,7 +187,7 @@ def fake_catalog(monkeypatch):
 
 def test_pick_and_view(fake_catalog, monkeypatch):
     picked = [m.id for m in catalog.pick(fake_catalog, NOW)]
-    assert picked == ["openai/gpt-oss-20b", "deepseek/deepseek-v4-flash", "google/gemini-3.5-flash"]  # по цене
+    assert picked == ["deepseek/deepseek-v4-flash", "google/gemini-3.5-flash", "openai/gpt-oss-20b"]  # по компаниям
     text = catalog.view(fake_catalog, ["claude-opus-5-5", "deepseek/deepseek-v4-flash"], (15_000, 6_000),
                         has_key=False, rate=90)
     assert "Сейчас: <b>Opus 5.5, DeepSeek V4 Flash</b>" in text
@@ -214,10 +214,11 @@ async def test_models_command_and_toggle_buttons(fake_catalog):
         m = msg("/models")
         await admin.models_cmd(m, st, sm)
         markup = m.answer.await_args.kwargs["reply_markup"]
-        assert buttons(markup)[:4] == ["cm:claude-opus-5-5", "cm:claude-sonnet-5-5", "cm:claude-haiku-5-5",
-                                       "cm:openai/gpt-oss-20b"]
+        assert buttons(markup)[:len(catalog.CLAUDE) + 1] == [f"cm:{m}" for m in catalog.CLAUDE] + [
+            "cm:deepseek/deepseek-v4-flash"]
         labels = [b.text for row in markup.inline_keyboard for b in row]
-        assert labels[0] == "✅ Opus 5.5" and "➕ DeepSeek V4 Flash" in labels
+        assert labels[:2] == ["➕ Fable 5.2", "✅ Opus 5.5"] and "➕ DeepSeek V4 Flash" in labels
+        assert "➕ Haiku 4.5" in labels and "➕ Sonnet 4.6" in labels
 
         c = cb("cm:deepseek/deepseek-v4-flash")
         await admin.models_cb(c, st, sm)
@@ -416,3 +417,23 @@ def test_pick_skips_models_unfit_for_summaries():
     picked = [x.id for x in catalog.pick([y for y in map(catalog._parse, raw) if y], NOW)]
     assert sorted(picked) == sorted(["openai/gpt-6", "openai/gpt-6-mini", "google/gemini-4-flash", "z-ai/glm-6"])
     assert catalog._parse(raw[3]).outputs == frozenset({"image", "text"}) and catalog._parse(raw[0]).text_only
+
+
+
+def test_mini_models_are_listed_next_to_newest():
+    """У компании выходит много новинок — облегчённые модели (mini) старше, но в список всё равно попадают."""
+    raw = [_m(f"openai/sol-{i}", f"OpenAI: Sol {i}", 0.000002, 0.00001, days_old=10 + i) for i in range(4)] + [
+        _m("openai/gpt-6-mini", "OpenAI: GPT-6 mini", 0.0000002, 0.000001, days_old=200),
+        _m("openai/gpt-6-nano", "OpenAI: GPT-6 nano", 0.00000005, 0.0000004, days_old=210),
+        _m("openai/gpt-5-mini", "OpenAI: GPT-5 mini", 0.0000003, 0.000002, days_old=300)]
+    picked = [m.id for m in catalog.pick([x for x in map(catalog._parse, raw) if x], NOW)]
+    assert picked == ["openai/gpt-6-nano", "openai/gpt-6-mini", "openai/sol-0", "openai/sol-1", "openai/sol-2"]
+    text = catalog.view([x for x in map(catalog._parse, raw) if x], ["claude-opus-5-5"], (15_000, 6_000), True, 90)
+    assert "<b>OpenAI</b>" in text and "GPT-6 mini" in text and "• Fable 5.2 — ≈ 32 ₽" in text
+
+
+def test_claude_model_names_do_not_mix():
+    assert [llm_usage.model_id(x) for x in ("claude-opus-5", "claude-opus-5-5", "claude-haiku-4-5-20251001")] == [
+        "claude-opus-5", "claude-opus-5-5", "claude-haiku-4-5"]
+    assert llm_usage.title("claude-sonnet-4-6") == "Sonnet 4.6" and catalog.parse_models("claude-fable-5-2") == [
+        "claude-fable-5-2"]

@@ -7,17 +7,28 @@ summary — конспект, deep — подробный разбор част�
 Цена — по прейскуранту Claude API (за 1 млн токенов). Claude Code сам присылает свою оценку цены
 (total_cost_usd) — её сохраняем как есть; для официального API считаем по таблице ниже.
 """
+import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-# $ за 1 млн токенов: (вход, выход, чтение кэша). Источник — прейскурант Claude API на ноябрь 2026.
+# $ за 1 млн токенов: (вход, выход, чтение кэша). Источник — прейскурант Claude API (декабрь 2026).
 PRICES = {
+    "claude-fable-5-2": (8.0, 40.0, 0.20),
     "claude-opus-5-5": (4.0, 20.0, 0.20),
+    "claude-opus-5": (5.0, 25.0, 0.50),
+    "claude-opus-4-8": (5.0, 25.0, 0.50),
     "claude-sonnet-5-5": (2.0, 10.0, 0.10),
+    "claude-sonnet-5": (2.0, 10.0, 0.20),
+    "claude-sonnet-4-6": (3.0, 15.0, 0.30),
     "claude-haiku-5-5": (0.10, 0.50, 0.01),
+    "claude-haiku-4-5": (1.0, 5.0, 0.10),
 }
-ALIASES = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5"}
-TITLES = {"claude-opus-5-5": "Opus 5.5", "claude-sonnet-5-5": "Sonnet 5.5", "claude-haiku-5-5": "Haiku 5.5"}
+ALIASES = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5",
+           "fable": "claude-fable-5-2"}
+TITLES = {"claude-fable-5-2": "Fable 5.2", "claude-opus-5-5": "Opus 5.5", "claude-opus-5": "Opus 5",
+          "claude-opus-4-8": "Opus 4.8", "claude-sonnet-5-5": "Sonnet 5.5", "claude-sonnet-5": "Sonnet 5",
+          "claude-sonnet-4-6": "Sonnet 4.6", "claude-haiku-5-5": "Haiku 5.5", "claude-haiku-4-5": "Haiku 4.5"}
+_DATED = re.compile(r"-\d{8}$")   # версия с датой: claude-haiku-4-5-20251001
 
 
 def title(model: str | None) -> str:
@@ -38,9 +49,9 @@ def model_id(name: str | None) -> str:
     name = raw.split(":")[-1].split("[")[0].strip()
     if name in ALIASES:
         return ALIASES[name]
-    for known in PRICES:
-        if name.startswith(known):
-            return known
+    base = _DATED.sub("", name)
+    if base in PRICES:            # точное совпадение: «claude-opus-5» и «claude-opus-5-5» — разные модели
+        return base
     for alias, known in ALIASES.items():
         if alias in name:
             return known
