@@ -29,7 +29,7 @@ class TelegramAlertHandler(logging.Handler):
         self._last[key] = now
         exc = ""
         if record.exc_info and record.exc_info[1] is not None:
-            exc = f"\n<code>{html.escape(repr(record.exc_info[1])[:600])}</code>"
+            exc = f"\n<code>{html.escape(repr(record.exc_info[1])[:600])}</code>{_where(record.exc_info[2])}"
         text = f"🚨 <b>Ошибка</b> ({self.source})\n{html.escape(record.getMessage()[:500])}{exc}"
         for uid in self.owner_ids:
             loop.create_task(self._send(uid, text))
@@ -43,3 +43,16 @@ class TelegramAlertHandler(logging.Handler):
 
 def install(bot: Bot, owner_ids: list[int], source: str) -> None:
     logging.getLogger().addHandler(TelegramAlertHandler(bot, owner_ids, source))
+
+
+def _where(tb) -> str:
+    """Где именно случилась ошибка: «yt_dlp/extractor/vk.py:560» (последнее место в трассировке)."""
+    import traceback
+    try:
+        frame = traceback.extract_tb(tb)[-1]
+    except Exception:  # noqa: BLE001
+        return ""
+    path = frame.filename.replace("\\", "/")
+    path = path.split("site-packages/", 1)[1] if "site-packages/" in path else "/".join(path.split("/")[-3:])
+    return f"\n📍 <code>{html.escape(path)}:{frame.lineno}</code>"
+

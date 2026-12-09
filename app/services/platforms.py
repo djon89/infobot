@@ -37,8 +37,9 @@ _RULES: list[tuple[str, re.Pattern, Callable[[re.Match], tuple[str, str]]]] = [
      lambda m: (m.group(1).lower(), f"https://rutube.ru/video/{'private/' if m.group(2) else ''}{m.group(1).lower()}/"
                 + (m.group(2) or ""))),
     ("vk", _rx(r"(?:www\.|m\.|new\.)?(?:vk\.com|vk\.ru|vkvideo\.ru)/(?:[^\s?#]*\?(?:[^\s#]*&)?z=)?(?:video|clip)"
-               r"(-?\d+_\d+)"),
-     lambda m: (m.group(1), f"https://vk.com/video{m.group(1)}")),
+               r"(-?\d+_\d+)(?:[^\s#]*?[?&/%]list=(ln-[\da-zA-Z]+|[\da-f]+))?"),
+     # list= — ключ доступа: некоторые видео VK отдаёт только с ним
+     lambda m: (m.group(1), f"https://vk.com/video{m.group(1)}" + (f"?list={m.group(2)}" if m.group(2) else ""))),
     ("instagram", _rx(r"(?:www\.|m\.)?(?:instagram\.com|instagr\.am)/(?:[\w.]+/)?(?:p|reels?|tv)/([\w-]{5,64})"),
      lambda m: (m.group(1), f"https://www.instagram.com/p/{m.group(1)}/")),
     ("tiktok", _rx(r"(?:www\.|m\.)?tiktok\.com/@[\w.-]*/video/(\d{8,25})"),
@@ -134,6 +135,9 @@ async def remember(s, link: Link) -> ExtVideo:
     if row is None:
         row = ExtVideo(id=link.id, platform=link.platform, url=link.url)
         s.add(row)
+        await s.flush()
+    elif row.url != link.url and "list=" in link.url:
+        row.url = link.url        # прислали ту же ссылку с ключом доступа — дальше качаем с ним
         await s.flush()
     return row
 

@@ -247,3 +247,59 @@ async def test_card_gets_title_and_size_in_background(wctx):
     await tasks.card_sizes(wctx, chat_id=10, message_id=78, user_id=2, video_id=vid)
     assert "Instagram не отдал" in wctx["bot"].send_message.await_args.args[1]
     wctx["bot"].edit_message_reply_markup.assert_awaited()             # кнопки скачивания убраны
+
+
+VK_PAYLOAD = ["0", "<div></div>", {
+    "mvData": {"title": "Тест VK", "duration": 10},
+    "player": {"params": [{"url240": "https://vk.test/v240.mp4", "url480": "https://vk.test/v480.mp4", "duration": 10,
+                           "subs": [{"lang": "ru", "title": None, "url": "https://vk.test/auto.vtt"},
+                                    {"lang": "en", "title": "en.srt", "url": "https://vk.test/en.srt"}]}]}}]
+
+
+def test_vk_video_with_untitled_subtitles_is_extracted(monkeypatch):
+    """VK присылает автосубтитры без названия — yt-dlp падал «'NoneType' object has no attribute 'split'»."""
+    import copy
+
+    import yt_dlp
+    from yt_dlp.extractor import vk
+
+    import app.services.downloader  # noqa: F401 — заплатки применяются при загрузке модуля
+    from app.services import ytdlp_fixes
+    assert ytdlp_fixes.apply() == {"vk_subs": True}                          # повторно — без двойной обёртки
+    assert getattr(vk.VKBaseIE._download_payload, "_infobot_fixed", False)
+    monkeypatch.setattr(vk.VKBaseIE, "_infobot_orig_download_payload", lambda self, *a, **k: copy.deepcopy(VK_PAYLOAD))
+    with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+        info = ydl.extract_info("https://vk.com/video-1_2", download=False, process=False)
+    assert info["title"] == "Тест VK" and len(info["formats"]) == 2
+    assert info["subtitles"]["ru"][0]["ext"] == "vtt" and info["subtitles"]["en"][0]["ext"] == "srt"
+    data = copy.deepcopy(VK_PAYLOAD)
+    assert ytdlp_fixes.fix_vk_subs(data) == 1 and ytdlp_fixes.fix_vk_subs(data) == 0
+
+
+def test_vk_access_key_is_kept():
+    links = platforms.extract_links("https://vkvideo.ru/video-220754053_456242564?list=ln-AbC123xyz&t=1")
+    assert links[0].url == "https://vk.com/video-220754053_456242564?list=ln-AbC123xyz"
+    assert links[0].id == platforms.extract_links("https://vk.com/video-220754053_456242564")[0].id   # то же видео
+    from yt_dlp.extractor import gen_extractor_classes
+    assert any(ie.IE_NAME == "vk" and ie.suitable(links[0].url) for ie in gen_extractor_classes())
+
+
+async def test_link_with_access_key_updates_known_video(sm):
+    plain, keyed = (platforms.extract_links(u)[0] for u in (
+        "https://vk.com/video-1_2", "https://vk.com/video-1_2?list=ln-Key1"))
+    async with sm() as s:
+        await platforms.remember(s, plain)
+        row = await platforms.remember(s, keyed)
+        assert row.url == "https://vk.com/video-1_2?list=ln-Key1"
+        assert (await platforms.remember(s, plain)).url == "https://vk.com/video-1_2?list=ln-Key1"   # ключ не теряем
+
+
+def test_alert_shows_where_it_failed():
+    import sys
+
+    from app.alerts import _where
+    try:
+        None.split()  # type: ignore[union-attr]
+    except AttributeError:
+        where = _where(sys.exc_info()[2])
+    assert "tests/test_platforms.py:" in where and where.startswith("\n📍")

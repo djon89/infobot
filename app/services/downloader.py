@@ -13,7 +13,10 @@ from typing import Callable
 
 import yt_dlp
 
+from app.services import ytdlp_fixes
+
 log = logging.getLogger(__name__)
+ytdlp_fixes.apply()   # заплатки к ошибкам yt-dlp, которые ещё не исправлены в нём самом
 
 QUALITIES = ["360", "480", "720", "1080", "best", "audio"]
 QUALITY_LABELS = {"360": "360p", "480": "480p", "720": "720p", "1080": "1080p",
