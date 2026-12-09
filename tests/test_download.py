@@ -137,7 +137,7 @@ async def test_probe_stores_and_shows_picker(ctx):
 
 def test_limits_with_own_bot_api_server():
     local = Settings(bot_token="1:x", telegram_api_url="http://telegram-bot-api:8081")
-    assert local.max_upload_bytes == 2000 * 2**20 and local.part_bytes == 1900 * 2**20
+    assert local.max_upload_bytes == 2000 * 2**20 and local.part_bytes == 1950 * 2**20
     assert local.max_download_bytes == 6 * 2**30 and local.file_limit_label == "2 ГБ"
     assert Settings(bot_token="1:x", telegram_api_url="http://x", max_video_gb=1).max_download_bytes == 2000 * 2**20
     plain = Settings(bot_token="1:x")
@@ -516,3 +516,36 @@ async def test_download_teaches_estimate(ctx):
     await tasks.download_video(ctx, job_id=2, user_id=1, chat_id=10, video_id="other000001", quality="480",
                                audio="orig", status_message_id=5)
     assert ctx["downloader"].size_ratios == {"YouTube": {"hls": 0.4}}           # следующая оценка — уже с поправкой
+
+
+# ---------- нарезка по весу, а не по времени: наименьшее число частей ----------
+
+def test_plan_cuts_fewest_and_even_parts():
+    from app.services.splitter import plan_cuts
+    keys = [float(s) for s in range(0, 20)]                                   # ключевой кадр каждую секунду
+    heavy = [(s + 0.5, 100) for s in range(10)] + [(s + 0.5, 5) for s in range(10, 20)]   # тяжёлая первая половина
+    total = sum(x for _, x in heavy)                                          # 1050
+    cuts = plan_cuts(keys, heavy, int(total * 0.55))
+    assert len(cuts) == 1 and 4 <= cuts[0] <= 6                              # 2 части, поровну по весу
+    assert len(plan_cuts(keys, heavy, int(total * 0.4))) == 2                 # 3 части
+    assert plan_cuts([0.0, 10.0], [(1, 600), (11, 600)], 500) is None         # между ключевыми кадрами больше лимита
+
+
+async def test_uneven_video_is_cut_into_fewest_parts(tmp_path):
+    import shutil
+    import subprocess
+    if not shutil.which("ffmpeg"):
+        pytest.skip("нет ffmpeg")
+    from app.services.splitter import split_media
+    src = tmp_path / "uneven.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "nullsrc=s=320x180:r=25:d=10,geq=random(1)*255:128:128",
+                    "-f", "lavfi", "-i", "color=c=gray:s=320x180:r=25:d=10", "-f", "lavfi", "-i", "sine=frequency=440:duration=20",
+                    "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]", "-map", "2:a", "-c:v", "libx264",
+                    "-g", "25", "-b:v", "2M", "-maxrate", "4M", "-bufsize", "4M", "-c:a", "aac", "-b:a", "64k", str(src)],
+                   check=True)
+    size = src.stat().st_size
+    parts = await split_media(str(src), str(tmp_path / "parts"), int(size * 0.55))
+    assert len(parts) == 2 and all(p.size <= size * 0.55 for p in parts)      # раньше по времени выходило 5
+    assert abs(parts[0].size - parts[1].size) < size * 0.15                   # примерно поровну
+    assert abs(sum(p.duration for p in parts) - 20) <= 1                      # ничего не потеряно
+

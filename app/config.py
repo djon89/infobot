@@ -80,7 +80,7 @@ class Settings(BaseSettings):
     @property
     def part_bytes(self) -> int:
         """Размер части при нарезке — с запасом до лимита Telegram."""
-        return 1900 * 1024 * 1024 if self.telegram_api_url else 45 * 1024 * 1024
+        return 1950 * 1024 * 1024 if self.telegram_api_url else 45 * 1024 * 1024
 
     @property
     def max_download_bytes(self) -> int:
