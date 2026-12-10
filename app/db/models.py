@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -403,3 +403,38 @@ class UncountedJob(Base):
     __tablename__ = "uncounted_jobs"
     job_id: Mapped[int] = mapped_column(Integer, ForeignKey("jobs.id"), primary_key=True)
     reason: Mapped[str] = mapped_column(String(32))
+
+
+class WatchedPlaylist(Base):
+    """Плейлист YouTube, за которым следит пользователь (app/playlists.py): новые видео в нём бот сам скачивает
+    и/или конспектирует. mode: download | summary | both. Проверка — по next_check_at (чаще в Премиуме)."""
+    __tablename__ = "watched_playlists"
+    __table_args__ = (UniqueConstraint("user_id", "playlist_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), index=True)
+    playlist_id: Mapped[str] = mapped_column(String(64))
+    title: Mapped[str | None] = mapped_column(Text)
+    mode: Mapped[str] = mapped_column(String(16), default="both")
+    active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    video_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    scanned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))       # первая проверка прошла
+    next_check_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    fail_count: Mapped[int] = mapped_column(Integer, default=0)
+    limit_notice_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # «лимит кончился» — когда писали
+
+
+class PlaylistItem(Base):
+    """Видео плейлиста, которое бот уже видел. state: seen — было до начала слежения (не трогаем),
+    pending — новое, ждёт обработки (или лимита), done — обработано, skipped — слишком долго ждало.
+    need_* — что ещё осталось сделать с видео по режиму плейлиста."""
+    __tablename__ = "playlist_items"
+    __table_args__ = (UniqueConstraint("watched_id", "video_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    watched_id: Mapped[int] = mapped_column(Integer, ForeignKey("watched_playlists.id"), index=True)
+    video_id: Mapped[str] = mapped_column(String(16))
+    state: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    need_summary: Mapped[bool] = mapped_column(Boolean, default=False)
+    need_download: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    done_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

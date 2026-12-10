@@ -56,6 +56,7 @@ async def main():
     await bot.set_my_commands([BotCommand(command="digest", description="Что нового на каналах"),
                                BotCommand(command="library", description="Мои конспекты"),
                                BotCommand(command="channels", description="За кем я слежу"),
+                               BotCommand(command="playlists", description="Плейлисты для автозагрузки"),
                                BotCommand(command="premium", description="Тариф и лимиты"),
                                BotCommand(command="invite", description="Пригласить друга — бонусы"),
                                BotCommand(command="settings", description="Настройки"),

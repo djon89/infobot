@@ -14,6 +14,7 @@ from app.services.transcript.yta import YTATranscriptProvider
 from app.telegram_client import make_bot
 
 from app.card_pay import tick as card_tick
+from app.playlists import tick as playlists_tick
 from app.pulse import tick as pulse_tick
 from app.retention import tick as retention_tick
 
@@ -70,6 +71,7 @@ class WorkerSettings:
         cron(retention_tick, minute={17}, timeout=1500),       # автосообщения для удержания и отчёт по понедельникам
         cron(pulse_tick, minute={7}, timeout=600),             # утренний «Пульс» владельцу
         cron(card_tick, minute=set(range(1, 60, 2)), timeout=110),  # пришла ли оплата картой (CloudPayments)
+        cron(playlists_tick, minute=set(range(60)), timeout=300),  # плейлисты для автозагрузки (app/playlists.py)
     ]
     on_startup = startup
     on_shutdown = shutdown

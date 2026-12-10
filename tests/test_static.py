@@ -64,3 +64,22 @@ async def test_real_downloader_probe_and_download(tmp_path, fake_ytdlp):
     f = await d.download(".rabcdefghi", "360", "orig", url=url)
     assert fake_ytdlp[-1] == url and os.path.basename(f.path).startswith("rabcdefghi-360")
     release_space(f.reserved)
+
+
+async def test_real_playlist_listing(tmp_path, monkeypatch):
+    from app.services import downloader
+    seen = []
+
+    class FakeYDL(yt_dlp.YoutubeDL):
+        def extract_info(self, url, download=False, **kw):
+            seen.append((url, self.params.get("extract_flat"), self.params.get("playlistend")))
+            if "gone" in url:
+                raise yt_dlp.utils.DownloadError("ERROR: [youtube:tab] gone: The playlist does not exist.")
+            return {"title": "Мой плейлист", "entries": [{"id": "aaaaaaaaaaa"}, {"id": "aaaaaaaaaaa"}, None,
+                                                         {"id": "bbbbbbbbbbb"}, {"id": "short"}]}
+    monkeypatch.setattr(downloader.yt_dlp, "YoutubeDL", FakeYDL)
+    d = downloader.Downloader(str(tmp_path), 10**9)
+    assert await d.playlist("PLabcdefghij") == ("Мой плейлист", ["aaaaaaaaaaa", "bbbbbbbbbbb"])
+    assert seen[0] == ("https://www.youtube.com/playlist?list=PLabcdefghij", "in_playlist", 500)
+    with pytest.raises(downloader.PlaylistGone):
+        await d.playlist("gone")

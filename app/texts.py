@@ -342,6 +342,8 @@ def premium_pitch(rt, u: Usage, sub, tz: str, stronger_model: bool = False, card
         (f"скачивания на {per}", f"{rt.free_downloads}", f"{rt.premium_downloads}"),
         ("качество видео", f"до {quality_label(rt.free_quality)}", "полное"),
         ("каналы в сводке", f"{rt.free_channels}", f"{rt.premium_channels}"),
+        ("плейлисты для автозагрузки", f"{rt.playlists_free}", f"{rt.playlists_premium}"),
+        ("проверка плейлистов", f"раз в {rt.playlist_minutes_free} мин", f"раз в {rt.playlist_minutes_premium} мин"),
     ]
     table = "\n".join(f"• {name}: {free} → <b>{prem}</b>" for name, free, prem in rows)
     table += "\n• короткие видео (до 5 минут: Reels, Shorts, TikTok) — скачивание без лимита"

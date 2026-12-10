@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     premium_transcripts: int = 50
     premium_channels: int = 100
     bonus_days: int = 30            # сколько дней живут бонусы (приглашения, подарки), если не сказано иное
+    playlists_free: int = 1         # за сколькими плейлистами следит бесплатный (app/playlists.py)
+    playlists_premium: int = 10
+    playlist_minutes_free: int = 15   # как часто проверять плейлист, минут
+    playlist_minutes_premium: int = 5
     price_stars: int = 200          # цена Премиума за 30 дней в Telegram Stars (подписка)
     price_rub: int = 390            # сколько это примерно в рублях — только для показа
     sale_stars: int = 150           # тот же месяц со скидкой — по особому предложению (app/offers.py)

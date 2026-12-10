@@ -16,6 +16,7 @@ from app.db import repo
 from app.db import subs_repo as sr
 from app import billing, downloads, library, limits, offers, plans, referrals, render, runtime, texts
 from app import queue as jobq
+from app import playlists as pl
 from app import posts as pst
 from app.db.models import Digest, ExtVideo, Post, Video, VideoExtra
 from app.services import platforms
@@ -45,6 +46,7 @@ HELP = (
     "/digest — что нового на каналах прямо сейчас\n"
     "/library — история ваших видео; /library слово — поиск по названию\n"
     "/channels — за кем я слежу\n"
+    "/playlists — плейлисты для автозагрузки: добавили видео в свой плейлист YouTube — пришлю его сюда\n"
     "/import — подключить свой YouTube: буду следить за всеми вашими подписками\n"
     "/settings — качество, аудиодорожка, время сводки\n"
     "/premium — тариф, лимиты и Премиум\n"
@@ -776,6 +778,71 @@ async def read_toggle_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq
         pass
 
 
+# ---------- плейлисты для автозагрузки (app/playlists.py) ----------
+
+@router.message(Command("playlists"))
+async def playlists_cmd(m: Message, settings: Settings, sessionmaker):
+    async with sessionmaker() as s:
+        await repo.upsert_user(s, m.from_user)
+        text, markup = await pl.view(s, settings, m.from_user.id)
+        await s.commit()
+    await m.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@router.callback_query(F.data.startswith("plw:"))
+async def playlist_watch_cb(c: CallbackQuery, settings: Settings, sessionmaker):
+    """Выбрал режим для присланного плейлиста — начинаем следить; первую проверку сделает воркер."""
+    _, code, pid = c.data.split(":", 2)
+    if code not in pl.MODES or pl.problem(pid):
+        await c.answer()
+        return
+    async with sessionmaker() as s:
+        await repo.upsert_user(s, c.from_user)
+        row, status = await pl.watch(s, settings, c.from_user.id, pid, pl.MODES[code])
+        rt = await runtime.load(s, settings)
+        key = await plans.plan_key_for(s, settings, c.from_user.id)
+        await s.commit()
+    if status == "limit":
+        await c.answer()
+        await c.message.answer(pl.limit_text(rt, key), reply_markup=kb.upsell(rt) if key == "free" else None)
+        return
+    await c.answer("Готово")
+    try:
+        await c.message.edit_text(f"📋 Режим: {pl.MODE_TITLES[row.mode]}. Проверяю плейлист — через минуту напишу, "
+                                  "что в нём вижу.")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@router.callback_query(F.data.startswith("plm:") | F.data.startswith("plx:"))
+async def playlist_manage_cb(c: CallbackQuery, settings: Settings, sessionmaker):
+    """В /playlists: сменить режим или перестать следить."""
+    from app.db.models import WatchedPlaylist
+    parts = c.data.split(":")
+    async with sessionmaker() as s:
+        wp = await s.get(WatchedPlaylist, int(parts[1])) if parts[1].isdigit() else None
+        if wp is None or wp.user_id != c.from_user.id or not wp.active:
+            await c.answer("Плейлист не найден.", show_alert=True)
+            return
+        if parts[0] == "plx":
+            wp.active = False
+            note = "Больше не слежу"
+        elif len(parts) > 2 and parts[2] in pl.MODES:
+            wp.mode = pl.MODES[parts[2]]
+            note = "Режим: " + pl.MODE_TITLES[wp.mode]
+        else:
+            await c.answer()
+            return
+        await s.flush()
+        text, markup = await pl.view(s, settings, c.from_user.id)
+        await s.commit()
+    await c.answer(note)
+    try:
+        await c.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 # ---------- ссылки (последним: ловит любой текст) ----------
 
 async def _send_ext_card(send, chat_id: int, user_id: int, settings: Settings, sessionmaker, arq, vid: str):
@@ -799,6 +866,9 @@ async def on_text(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
     text = m.text or m.caption or ""
     ids = extract_video_ids(text)
     links = platforms.extract_links(text)       # RuTube, VK, Instagram — только скачивание
+    if not ids and not links and (pid := pl.extract_playlist(text)):
+        await m.answer(pl.problem(pid) or pl.OFFER, reply_markup=None if pl.problem(pid) else pl.offer_markup(pid))
+        return
     if not ids and not links:
         ref = extract_channel_ref(text)
         if ref:

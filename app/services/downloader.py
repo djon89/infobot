@@ -34,6 +34,10 @@ class Blocked(DownloadError):
     pass
 
 
+class PlaylistGone(DownloadError):
+    """Плейлиста нет или он закрыт (личный)."""
+
+
 @dataclass
 class AudioTrack:
     lang: str
@@ -314,6 +318,39 @@ class Downloader:
 
     async def uploads(self, channel_id: str, start: int, count: int) -> list[dict]:
         return await asyncio.to_thread(self._uploads_sync, channel_id, start, count)
+
+    # --- плейлист, за которым следит пользователь (app/playlists.py) ---
+    def _playlist_sync(self, playlist_id: str, limit: int) -> tuple[str, list[str]]:
+        url = f"https://www.youtube.com/playlist?list={playlist_id}"
+
+        def run(use_proxy):
+            o = {**self._opts(use_proxy), "extract_flat": "in_playlist", "playlistend": limit, "noplaylist": False}
+            with yt_dlp.YoutubeDL(o) as ydl:
+                return ydl.extract_info(url, download=False)
+        try:
+            info = run(False)
+        except yt_dlp.utils.DownloadError as e:
+            low = str(e).lower()
+            if any(w in low for w in ("does not exist", "private", "unavailable", "not found", "404")):
+                raise PlaylistGone("Плейлист не найден или закрыт.") from e
+            if not self.proxy:
+                raise _user_error(e) from e
+            log.warning("playlist %s direct failed (%s), retrying via proxy", playlist_id, e)
+            try:
+                info = run(True)
+            except yt_dlp.utils.DownloadError as e2:
+                raise _user_error(e2) from e2
+        ids, seen = [], set()
+        for e in info.get("entries") or []:
+            vid = e.get("id") if isinstance(e, dict) else None
+            if vid and len(vid) == 11 and vid not in seen:
+                seen.add(vid)
+                ids.append(vid)
+        return str(info.get("title") or playlist_id), ids
+
+    async def playlist(self, playlist_id: str, limit: int = 500) -> tuple[str, list[str]]:
+        """(название, номера видео по порядку плейлиста) — без скачивания самих видео."""
+        return await asyncio.to_thread(self._playlist_sync, playlist_id, limit)
 
     # --- download ---
     def _download_sync(self, video_id: str, quality: str, audio: str,
