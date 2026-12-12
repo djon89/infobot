@@ -25,6 +25,7 @@ from app.services.splitter import split_media
 from app.services.llm import catalog
 from app.services.llm.factory import RANK_OWNER, use_tiers
 from app import byo_prompt, captions, downloads, library, limits, llm_usage, plans, referrals, render, runtime, texts
+from app import tips
 from app.services.summarizer import deep_dive as llm_deep_dive
 from app.services import judge
 from app.services.summarizer import load_summary, summarize
@@ -591,6 +592,7 @@ async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video
         await _first_summary_tip(ctx, user_id, chat_id, video_id)
         await _referral_activated(ctx, user_id)
         await _share_nudge(ctx, user_id, chat_id, video_id, meta.title)
+        await tips.maybe_tip(ctx, user_id, chat_id, video_id, "summary")
     except asyncio.CancelledError:
         await asyncio.shield(_cancelled(ctx, job_id, chat_id, status_message_id))
         raise
@@ -1025,6 +1027,7 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
             await _log_download(ctx, user_id=user_id, video_id=video_id, quality=quality,
                                 bytes=cached.size or 0, cached=True)
             await _referral_activated(ctx, user_id)
+            await tips.maybe_tip(ctx, user_id, chat_id, video_id, "download")
             return
 
     # 2. Скачиваем с прогрессом
@@ -1108,6 +1111,7 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
         await _log_download(ctx, user_id=user_id, video_id=video_id, quality=quality, bytes=f.size,
                             via_proxy=f.via_proxy, direct_blocked=f.direct_blocked)
         await _referral_activated(ctx, user_id)
+        await tips.maybe_tip(ctx, user_id, chat_id, video_id, "download")
     except asyncio.CancelledError:
         await asyncio.shield(_cancelled(ctx, job_id, chat_id, status_message_id))
         raise

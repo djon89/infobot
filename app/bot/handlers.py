@@ -2,6 +2,7 @@ import asyncio
 import html
 import json
 import logging
+import re
 
 from aiogram import F, Router
 from aiogram.filters import Command, CommandObject
@@ -789,6 +790,15 @@ async def playlists_cmd(m: Message, settings: Settings, sessionmaker):
     await m.answer(text, reply_markup=markup, disable_web_page_preview=True)
 
 
+@router.callback_query(F.data == "plv")
+async def playlists_cb(c: CallbackQuery, settings: Settings, sessionmaker):
+    """Кнопка «📋 Как это работает» из подсказки — экран плейлистов."""
+    async with sessionmaker() as s:
+        text, markup = await pl.view(s, settings, c.from_user.id)
+    await c.answer()
+    await c.message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
 @router.callback_query(F.data.startswith("plw:"))
 async def playlist_watch_cb(c: CallbackQuery, settings: Settings, sessionmaker):
     """Выбрал режим для присланного плейлиста — начинаем следить; первую проверку сделает воркер."""
@@ -861,9 +871,25 @@ async def _send_ext_card(send, chat_id: int, user_id: int, settings: Settings, s
             pass
 
 
+def message_text(m: Message) -> str:
+    """Текст сообщения вместе со ссылками, спрятанными в слова («смотрите на YouTube» — кликабельная ссылка),
+    и ссылкой из превью. Так находятся ссылки и в пересланных постах из каналов и блогов."""
+    parts = [m.text or m.caption or ""]
+    for e in (m.entities or []) + (m.caption_entities or []):
+        if getattr(e, "url", None):
+            parts.append(e.url)
+    preview = getattr(m, "link_preview_options", None)
+    if preview is not None and isinstance(getattr(preview, "url", None), str):
+        parts.append(preview.url)
+    return "\n".join(p for p in parts if p)
+
+
+_ANY_URL = re.compile(r"https?://\S+|\b(?:www\.)?[a-z0-9-]+\.(?:com|ru|be|tv|me|net|org|io|video)/\S*", re.I)
+
+
 @router.message(F.text | F.caption)
 async def on_text(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
-    text = m.text or m.caption or ""
+    text = message_text(m)
     ids = extract_video_ids(text)
     links = platforms.extract_links(text)       # RuTube, VK, Instagram — только скачивание
     if not ids and not links and (pid := pl.extract_playlist(text)):
@@ -878,8 +904,10 @@ async def on_text(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
             rt = await runtime.load(s, settings)
             v = await s.get(Video, rt.demo_video_id) if rt.demo_video_id else None
         demo = bool(v and load_summary(v.summary))
-        await m.answer(texts.NEED_LINK, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="👀 Показать пример", callback_data="demo")]]) if demo else None)
+        username, _ = await referrals.bot_identity(m.bot)
+        await m.answer(texts.need_link(bool(_ANY_URL.search(text)), username), disable_web_page_preview=True,
+                       reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                           InlineKeyboardButton(text="👀 Показать пример", callback_data="demo")]]) if demo else None)
         return
     skipped_over_max = max(0, len(ids) + len(links) - MAX_LINKS)
     ids = ids[:MAX_LINKS]

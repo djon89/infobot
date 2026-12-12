@@ -145,7 +145,7 @@ async def test_routes_reach_the_right_handlers(sm):
     dp, bot, session = make_dp(ST, sm)
     for i, (text, expect) in enumerate([("/start ad1", "Здравствуйте"), ("/premium", "Премиум"), ("/terms", "Условия"),
                                         ("/paysupport", "Помощь с оплатой"), ("/help", "Версия бота"),
-                                        ("/settings", "Настройки"), ("привет", "Мне нужна ссылка")], start=1):
+                                        ("/settings", "Настройки"), ("привет", "Не нашёл в сообщении ссылку")], start=1):
         session.calls.clear()
         await dp.feed_update(bot, text_update(2, text, i))
         assert any(expect in t for t in session.texts()), text
