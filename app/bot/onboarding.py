@@ -13,6 +13,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton as B, InlineKeyboa
 from arq.connections import ArqRedis
 
 from app import campaigns, library, limits, plans, referrals, runtime, texts
+from app.bot import keyboards as kb
 from app.changelog import VERSION
 from app.config import Settings
 from app.db import repo
@@ -76,10 +77,13 @@ async def start(m: Message, command: CommandObject, settings: Settings, sessionm
     if is_new:
         row = ([B(text="👀 Показать пример", callback_data="demo")] if demo and not shared else []) + \
               [B(text="⭐ Тарифы и лимиты", callback_data="prem")]
+        await m.answer("👇 Основные разделы — в меню под полем ввода. Скрыть его или открыть снова — кнопкой "
+                       "справа от строки ввода.", reply_markup=kb.main_menu())
         await m.answer(texts.welcome(rt, demo and not shared, gift),
                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[row]))
     elif not shared:
-        await m.answer(texts.WELCOME_BACK.format(status=texts.plan_status(u, sub, settings.default_tz)))
+        await m.answer(texts.WELCOME_BACK.format(status=texts.plan_status(u, sub, settings.default_tz)),
+                       reply_markup=kb.main_menu())
     if shared and arq is not None:  # конспекта этого видео ещё нет — делаем (по обычному лимиту)
         await _enqueue_summary(Origin.from_msg(m), settings, sessionmaker, arq, shared)
 
@@ -101,4 +105,5 @@ async def demo_cb(c: CallbackQuery, settings: Settings, sessionmaker):
 async def help_(m: Message, settings: Settings):
     extra = "\n/admin — панель владельца" if m.from_user.id in settings.owner_ids else ""
     username, _ = await referrals.bot_identity(m.bot)
-    await m.answer(HELP.format(bot=username or "имя_бота") + extra + f"\n\nВерсия бота: {VERSION}")
+    await m.answer(HELP.format(bot=username or "имя_бота") + extra + f"\n\nВерсия бота: {VERSION}",
+                   reply_markup=kb.main_menu())

@@ -49,7 +49,7 @@ HELP = (
     "/channels — за кем я слежу\n"
     "/playlists — плейлисты для автозагрузки: добавили видео в свой плейлист YouTube — пришлю его сюда\n"
     "/import — подключить свой YouTube: буду следить за всеми вашими подписками\n"
-    "/settings — качество, аудиодорожка, время сводки\n"
+    "/settings — качество, аудиодорожка, время сводки\n"    "/menu — меню кнопок под полем ввода\n"
     "/premium — тариф, лимиты и Премиум\n"
     "/invite — пригласить друга и получить бонусы\n\n"
     "В любом чате с друзьями: напишите @{bot} и ссылку — и выберите конспект или видео. "
@@ -779,6 +779,36 @@ async def read_toggle_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq
         pass
 
 
+# ---------- меню под полем ввода ----------
+
+@router.message(Command("menu"))
+async def menu_cmd(m: Message):
+    await m.answer("👇 Меню — под полем ввода. Скрыть или открыть его можно кнопкой справа от строки ввода.",
+                   reply_markup=kb.main_menu())
+
+
+@router.message(F.text.in_(kb.MENU_TEXTS))
+async def menu_button(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
+    """Нажата кнопка меню — тот же экран, что и у команды."""
+    section = kb.MENU[m.text]
+    if section == "library":
+        await library_cmd(m, sessionmaker)
+    elif section == "digest":
+        await digest_cmd(m, sessionmaker, arq)
+    elif section == "channels":
+        await channels_cmd(m, settings, sessionmaker)
+    elif section == "playlists":
+        await playlists_cmd(m, settings, sessionmaker)
+    elif section == "premium":
+        from app.bot.premium import premium_cmd
+        await premium_cmd(m, settings, sessionmaker)
+    elif section == "settings":
+        await settings_cmd(m, settings, sessionmaker)
+    else:
+        from app.bot.onboarding import help_
+        await help_(m, settings)
+
+
 # ---------- плейлисты для автозагрузки (app/playlists.py) ----------
 
 @router.message(Command("playlists"))
@@ -907,7 +937,8 @@ async def on_text(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
         username, _ = await referrals.bot_identity(m.bot)
         await m.answer(texts.need_link(bool(_ANY_URL.search(text)), username), disable_web_page_preview=True,
                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                           InlineKeyboardButton(text="👀 Показать пример", callback_data="demo")]]) if demo else None)
+                           InlineKeyboardButton(text="👀 Показать пример", callback_data="demo")]]) if demo
+                       else kb.main_menu())
         return
     skipped_over_max = max(0, len(ids) + len(links) - MAX_LINKS)
     ids = ids[:MAX_LINKS]

@@ -68,6 +68,7 @@ async def main():
                                BotCommand(command="invite", description="Пригласить друга — бонусы"),
                                BotCommand(command="settings", description="Настройки"),
                                BotCommand(command="help", description="Что умеет бот"),
+                               BotCommand(command="menu", description="Показать меню кнопок"),
                                BotCommand(command="terms", description="Условия"),
                                BotCommand(command="paysupport", description="Помощь с оплатой")])
     try:  # экран, который человек видит до нажатия «Старт»: заполняем, если владелец не задал своё описание

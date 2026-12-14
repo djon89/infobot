@@ -243,3 +243,31 @@ def sections_picker(video_id: str, sections: list[dict]) -> InlineKeyboardMarkup
     rows = [[B(text=f"🔍 {i + 1}. {s['title'][:40]} · {ts(s['start'])}", callback_data=f"dd:{video_id}:{i}")]
             for i, s in enumerate(sections[:20])]
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+
+# ---------- меню под полем ввода (кнопка справа от строки ввода) ----------
+
+MENU = {   # надпись на кнопке → раздел
+    "📚 Библиотека": "library",
+    "📰 Что нового": "digest",
+    "📺 Каналы": "channels",
+    "📋 Плейлисты": "playlists",
+    "⭐ Премиум": "premium",
+    "⚙️ Настройки": "settings",
+    "❓ Помощь": "help",
+}
+MENU_TEXTS = tuple(MENU)
+
+
+def main_menu(app_url: str | None = None):
+    """Основные разделы — постоянное меню под полем ввода; скрывается и открывается кнопкой справа от строки ввода.
+    app_url — ссылка на приложение (Mini App): тогда первой строкой — «📱 Открыть приложение»."""
+    from aiogram.types import KeyboardButton as K, ReplyKeyboardMarkup, WebAppInfo
+    rows = [[K(text="📚 Библиотека"), K(text="📰 Что нового")],
+            [K(text="📺 Каналы"), K(text="📋 Плейлисты")],
+            [K(text="⭐ Премиум"), K(text="⚙️ Настройки"), K(text="❓ Помощь")]]
+    if app_url:
+        rows.insert(0, [K(text="📱 Открыть приложение", web_app=WebAppInfo(url=app_url))])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=False,
+                               input_field_placeholder="Ссылка на видео, канал или плейлист")
