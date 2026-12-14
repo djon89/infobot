@@ -6,7 +6,7 @@ from aiogram.types import BotCommand
 from arq import create_pool
 from arq.connections import RedisSettings
 
-from app import alerts, library, limits, texts
+from app import alerts, library, limits, texts, runtime
 from app.config import get_settings
 from app.db.session import init_db, make_engine, make_sessionmaker
 from app.telegram_client import make_bot
@@ -35,6 +35,13 @@ async def _migrate(sessionmaker):
             logging.info("limits: moved old bonuses of %s users", n)
     except Exception:  # noqa: BLE001
         logging.exception("limits migration failed")
+    try:
+        async with sessionmaker() as db:
+            if await runtime.open_once(db, "open_public_1_35"):
+                logging.info("access: the bot is open for everyone again (one-time, v1.35.0)")
+            await db.commit()
+    except Exception:  # noqa: BLE001
+        logging.exception("open-once migration failed")
 
 
 async def main():

@@ -1,7 +1,7 @@
 from typing import Any, Awaitable, Callable
 
 from aiogram import BaseMiddleware
-from aiogram.types import (ChosenInlineResult, InlineQuery, InlineQueryResultArticle,
+from aiogram.types import (CallbackQuery, ChosenInlineResult, InlineQuery, InlineQueryResultArticle,
                            InlineQueryResultsButton, InputTextMessageContent, Message)
 
 from app import plans, runtime
@@ -51,11 +51,53 @@ class AccessMiddleware(BaseMiddleware):
         if mode == "allowlist" and not allowed:
             if not active and not (sub and _about_payment(event)):
                 await _closed(event, u.id)
+                if sessionmaker is not None and not isinstance(event, (InlineQuery, ChosenInlineResult, CallbackQuery)) \
+                        and not getattr(event, "guest_query_id", None):
+                    await _tell_owners(event, sessionmaker, self.s.owner_ids)
                 return None
         return await handler(event, data)
 
 
 CLOSED = "Бот пока работает в закрытом режиме. Загляните позже."
+NOTICE_KEY = "closed_notice"           # BotMeta: когда последний раз писали владельцу, что закрытый бот кому-то отказал
+NOTICE_EVERY = 6 * 3600
+
+
+async def _tell_owners(event: Message, sessionmaker, owner_ids) -> None:
+    """Бот закрыт, а новый человек пытается начать — сказать владельцу (не чаще раза в 6 часов), с кнопками
+    «открыть для всех» и «пустить его». Иначе можно долго не замечать, что новые люди уходят ни с чем."""
+    import html
+    import time
+
+    from aiogram.types import InlineKeyboardButton as B, InlineKeyboardMarkup
+
+    from app.db.models import BotMeta
+    try:
+        async with sessionmaker() as s:
+            row = await s.get(BotMeta, NOTICE_KEY)
+            now = int(time.time())
+            if row and row.value.isdigit() and now - int(row.value) < NOTICE_EVERY:
+                return
+            if row:
+                row.value = str(now)
+            else:
+                s.add(BotMeta(key=NOTICE_KEY, value=str(now)))
+            await s.commit()
+        u = event.from_user
+        who = f"@{u.username}" if u.username else html.escape(u.first_name or "")
+        text = (f"🔒 <b>Бот закрыт — новый человек не смог начать:</b> {who} (<code>{u.id}</code>).\n\n"
+                "Сейчас все новые люди видят «Бот пока работает в закрытом режиме». Открыть бот для всех — кнопкой ниже "
+                "или в /admin.")
+        kb = InlineKeyboardMarkup(inline_keyboard=[[B(text="🔓 Открыть для всех", callback_data="adm:open"),
+                                                    B(text="➕ Пустить только его", callback_data=f"adm:allow:{u.id}")]])
+        for oid in owner_ids:
+            try:
+                await event.bot.send_message(oid, text, reply_markup=kb)
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001 — уведомление не должно мешать
+        import logging
+        logging.getLogger(__name__).warning("closed-bot notice failed", exc_info=True)
 
 
 async def _closed(event, user_id: int) -> None:

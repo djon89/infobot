@@ -158,7 +158,8 @@ async def admin_view(s, settings: Settings, owner_id: int, bot=None):
     if sim != "owner":
         lines.insert(2, f"🎭 Сейчас вы видите бота как тариф «{sim}». Вернуться: /as me")
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [B(text="🔒 Закрыть бота" if public else "🔓 Открыть для всех", callback_data="adm:access")],
+        [B(text="🔒 Закрыть бота" if public else "🔓 Открыть для всех",
+           callback_data="adm:closeask" if public else "adm:open")],
         [B(text="🧪 Проверить модели", callback_data="adm:test"),
          B(text="🔄 Обновить", callback_data="adm:refresh")],
     ])
@@ -189,13 +190,42 @@ async def admin_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqR
         return
     note = None
     async with sessionmaker() as s:
-        if action == "access":
-            rt = await runtime.load(s, settings)
-            new = "allowlist" if rt.access_mode == "public" else "public"
+        rt = await runtime.load(s, settings)
+        if action in ("closeask", "access") and rt.access_mode == "public":
+            # закрыть бота — только после подтверждения: случайное нажатие не должно отрезать новых людей
+            await c.answer()
+            await c.message.answer(
+                "🔒 <b>Закрыть бота?</b>\n\nНовые люди увидят «Бот пока работает в закрытом режиме» и не смогут "
+                "пользоваться ботом. Останутся вы, список /allow и подписчики Премиума.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    B(text="🔒 Да, закрыть", callback_data="adm:close"), B(text="Отмена", callback_data="adm:keep")]]))
+            return
+        if action == "keep":
+            await c.answer("Бот остаётся открытым")
+            try:
+                await c.message.delete()
+            except TelegramAPIError:
+                pass
+            return
+        if action in ("open", "access", "close"):
+            new = "allowlist" if action == "close" else "public"
             await runtime.set_value(s, "access_mode", new)
             note = "Бот открыт для всех" if new == "public" else "Бот закрыт (подписчики Премиума сохраняют доступ)"
             if new == "public" and not factory.public_ready(settings, factory.tier_overrides(rt)):
                 note = "Бот открыт, но ключа API нет: люди получат только текст видео, без конспекта. Ключ — /models."
+        if action.startswith("allow:") and action[6:].isdigit():
+            uid = int(action[6:])
+            added = await runtime.allow(s, uid, "кнопка из уведомления")
+            note = "Пустил — напишу ему" if added else "Он уже в списке"
+            await s.commit()
+            if added:
+                try:
+                    await c.bot.send_message(uid, "✅ Вам открыт доступ к боту. Пришлите ссылку на видео — "
+                                                  "сделаю конспект или скачаю.")
+                except TelegramAPIError:
+                    pass
+            await c.answer(note)
+            return
         text, kb = await admin_view(s, settings, c.from_user.id, c.bot)
         await s.commit()
     await c.answer(note, show_alert=bool(note and "ключа API нет" in note))

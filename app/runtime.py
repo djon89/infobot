@@ -159,6 +159,18 @@ async def set_value(s, key: str, raw: str):
     return value
 
 
+async def open_once(s, marker: str) -> bool:
+    """Разово открыть бот для всех (при обновлении). Дальше режим снова меняется только в /admin.
+    True — открыли сейчас; False — этот перенос уже был."""
+    key = f"migr:{marker}"
+    if await s.get(BotMeta, key):
+        return False
+    await set_value(s, "access_mode", "public")
+    s.add(BotMeta(key=key, value="done"))
+    await s.flush()
+    return True
+
+
 # ---------- кто может пользоваться ботом в закрытом режиме ----------
 
 async def allowed_ids(s) -> set[int]:
