@@ -1,5 +1,6 @@
 """Сервер приложения внутри Telegram: страница (static/) и API (api.py). Снаружи — через Caddy с https
 (deploy/Caddyfile, включается командой deploy/enable-app.sh)."""
+import importlib
 import logging
 import os
 
@@ -42,6 +43,7 @@ def build(api: Api) -> web.Application:
 
 async def make_app() -> web.Application:
     s = get_settings()
+    importlib.import_module("app.worker.tasks")   # заранее: «Видео в чат» отвечает сразу, а не через секунду
     engine = make_engine(s.database_url)
     await init_db(engine)
     arq = await create_pool(RedisSettings.from_dsn(s.redis_url))

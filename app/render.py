@@ -274,6 +274,76 @@ def deep_html(meta: VideoMeta, sec: dict, idx: int, deep: dict) -> str:
     return "\n".join(out)
 
 
+# ---------------- HTML для приложения (тот же порядок и вид, что в чате) ----------------
+
+def _wt(vid: str, sec: int | None) -> str:
+    return f' <a class="t" href="{ts_url(vid, sec)}">▶ {ts(sec)}</a>' if sec is not None else ""
+
+
+def _wlist(items: list[str]) -> str:
+    return "<ul>" + "".join(f"<li>{x}</li>" for x in items) + "</ul>"
+
+
+def _wdetails(summary: str, body: str, is_open: bool = False) -> str:
+    return f"<details{' open' if is_open else ''}><summary>{summary}</summary>{body}</details>"
+
+
+def _wtype(d: dict, with_note: bool = True) -> str:
+    label, people, note = video_types.badge(d)
+    out = ""
+    if label or people:
+        out += f'<p class="kind"><b>{_e(label or "👥")}</b>' + (f" · {_e(people)}" if people else "") + "</p>"
+    if note and with_note:
+        out += f'<p class="note">{_e(note)}</p>'
+    return out
+
+
+def summary_web(vid: str, d: dict) -> str:
+    """Конспект для приложения: как rich-сообщение в чате — суть, идеи раскрываются по нажатию, ▶ — момент в видео."""
+    out = [f"<h2>{_e(d['headline'])}</h2>", _wtype(d), f"<blockquote>{_e(d['tldr'])}</blockquote>",
+           "<h3>💡 Ключевые идеи</h3>"]
+    for i, idea in enumerate(d["ideas"], 1):
+        items = [_e(idea["details"]) + _wt(vid, idea.get("t"))]
+        items += [_e(p["text"]) + _wt(vid, p.get("t")) for p in idea.get("evidence") or []]
+        out.append(_wdetails(f"<b>{i}. {_e(idea_title(idea['title']))}</b> {_e(idea['essence'])}", _wlist(items)))
+    if d.get("table"):
+        t = d["table"]
+        head = "".join(f"<th>{_e(str(c))}</th>" for c in t["columns"])
+        rows = "".join("<tr>" + "".join(f"<td>{_e(str(c))}</td>" for c in r) + "</tr>" for r in t["rows"])
+        out.append(f"<h3>📊 {_e(t.get('caption') or 'Сводная таблица')}</h3>"
+                   f'<div class="tbl"><table><tr>{head}</tr>{rows}</table></div>')
+    if d.get("takeaways"):
+        out.append("<h3>✅ Что применить</h3>" + _wlist([_e(x) for x in d["takeaways"]]))
+    if d.get("quotes"):
+        qs = "".join(f'<blockquote class="pull">«{_e(q["text"])}»{_wt(vid, q.get("t"))}</blockquote>'
+                     for q in d["quotes"])
+        out.append(_wdetails(f"<b>💬 Цитаты ({len(d['quotes'])})</b>", qs))
+    if d.get("critique"):
+        out.append(_wdetails("<b>⚠️ Критический взгляд</b>", _wlist([_e(x) for x in d["critique"]])))
+    if d.get("sections"):
+        out.append(_wdetails("<b>🧭 Содержание видео по порядку</b>", _wlist([
+            f"<b>{_e(x['title'])}</b> — {_e(x['summary'])}{_wt(vid, x.get('start'))}" for x in d["sections"]])))
+    out.append(f"<h3>🎯 Вывод</h3><p>{_e(d['conclusion'])}</p>")
+    if d.get("watch_advice"):
+        out.append(f"<p><b>Смотреть ли целиком:</b> {_e(d['watch_advice'])}</p>")
+    out.append('<p class="foot">Нажмите на идею, чтобы раскрыть подробности; ▶ — открыть видео на этом месте.</p>')
+    return "".join(out)
+
+
+def short_web(vid: str, d: dict) -> str | None:
+    """Короткая версия (кнопка «⚡ Коротко» в чате)."""
+    sh = d.get("short")
+    if not sh or not sh.get("points"):
+        return None
+    out = [f"<h2>⚡ {_e(d['headline'])}</h2>", _wtype(d, with_note=False),
+           f"<blockquote>{_e(sh['lead'])}</blockquote>",
+           _wlist([f"<b>{_e(p['title'])}</b> — {_e(p['text'])}" for p in sh["points"]]),
+           f"<h3>🎯 Итог</h3><p>{_e(sh['bottom_line'])}</p>"]
+    if d.get("watch_advice"):
+        out.append(f"<p><i>Смотреть ли:</i> {_e(d['watch_advice'])}</p>")
+    return "".join(out)
+
+
 # ---------------- Markdown (файл) ----------------
 
 def summary_markdown(meta: VideoMeta, d: dict) -> str:

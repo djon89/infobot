@@ -9,7 +9,7 @@ from aiogram.utils.web_app import safe_parse_webapp_init_data
 from aiohttp import web
 from sqlalchemy import func, select
 
-from app import billing, downloads, library, limits, offers, plans, referrals, runtime, texts
+from app import billing, downloads, library, limits, offers, plans, referrals, render, runtime, texts
 from app import playlists as pl
 from app.config import Settings
 from app.db import repo
@@ -178,13 +178,101 @@ class Api:
             marks = (await library.marks_for(s, tg.id, [vid])).get(vid, {})
             plan = await plans.plan_for(s, self.s, tg.id)
             hd = plan.max_quality is not None and bool(await limits.hd_left(s, tg.id))
-        sizes = await downloads.cached_sizes(self.arq, vid) or {}
-        info.update({"marks": _marks(marks), "qualities": [
-            {"key": q, "label": QUALITY_LABELS[q], "size": sizes.get(q),
-             "locked": not plans.quality_allowed(plan, q) and not (hd and limits.hd_allows(q)),
-             "gift": not plans.quality_allowed(plan, q) and hd and limits.hd_allows(q)}
-            for q in QUALITIES if not sizes or q in sizes]})
+            ready = await downloads.ready_files(s, vid)
+            got = await downloads.last_download(s, tg.id, vid, marks.get("download"))
+            tag = None if platforms.is_ext(vid) else await library.tag_for(s, tg.id, vid, create=False)
+            quals, pending = await self._qualities(s, tg.id, vid, plan, hd, ready)
+        if info["summary"]:   # конспект — в том же виде, что в чате
+            info["summary_html"] = render.summary_web(vid, info["summary"])
+            info["short_html"] = render.short_web(vid, info["summary"])
+        f = ready.get(got) if got else None
+        info.update({"marks": _marks(marks), "tag": tag, "qualities": quals, "sizes_pending": pending,
+                     "downloaded": {"quality": got, "label": QUALITY_LABELS.get(got, got), "ready": f is not None,
+                                    "size": f.size if f else None, "audio": got == "audio"} if got else None})
         return web.json_response(info)
+
+    async def _qualities(self, s, user_id: int, vid: str, plan, hd: bool, ready: dict) -> tuple[list, bool]:
+        """Качества для кнопки «Скачать», как в чате: размер (точный у готового файла, примерный «~» по проверке
+        форматов), ⚡ — файл уже в Telegram и придёт мгновенно, 💎 — в Премиуме, 🎁 — бонус HD, ✂️ — придёт частями.
+        Второе значение — размеры ещё считаются (проверка форматов поставлена в очередь)."""
+        sizes = await downloads.cached_sizes(self.arq, vid)
+        pending = False
+        if sizes is None:
+            pending = not await self._probe_failed(vid)
+            if pending:
+                await self._ask_sizes(vid)
+        us = await repo.get_user_settings(s, user_id, self.s.default_quality, self.s.default_audio)
+        default = plans.cap_quality(plan, us.quality)
+        out = []
+        for q in QUALITIES:
+            f = ready.get(q)
+            size = (f.size if f and f.size else None) or (sizes or {}).get(q)
+            if sizes and q not in sizes and not f:
+                continue                                   # такого качества у видео нет
+            if size and size > self.s.max_download_bytes and not f:
+                continue                                   # такое большое бот не скачивает даже частями
+            allowed = plans.quality_allowed(plan, q)
+            out.append({"key": q, "label": QUALITY_LABELS[q], "size": size, "exact": bool(f and f.size),
+                        "cached": f is not None, "parts": bool(size and size > self.s.max_upload_bytes),
+                        "default": q == default,
+                        "locked": not allowed and not (hd and limits.hd_allows(q)),
+                        "gift": not allowed and hd and limits.hd_allows(q)})
+        return out, pending
+
+    async def _probe_failed(self, vid: str) -> bool:
+        try:
+            return bool(await self.arq.get(downloads.probe_fail_key(vid)))
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _ask_sizes(self, vid: str) -> None:
+        try:
+            await self.arq.enqueue_job("probe_sizes", video_id=vid, _job_id=f"app_sizes:{vid}")
+        except Exception:  # noqa: BLE001 — без размеров кнопки всё равно работают
+            log.exception("probe_sizes enqueue failed")
+
+    async def sizes(self, request):
+        """Размеры качеств, когда фоновая проверка форматов закончилась (приложение спрашивает раз в пару секунд)."""
+        tg = await self.user(request)
+        vid = request.match_info["vid"]
+        async with self.sm() as s:
+            plan = await plans.plan_for(s, self.s, tg.id)
+            hd = plan.max_quality is not None and bool(await limits.hd_left(s, tg.id))
+            quals, pending = await self._qualities(s, tg.id, vid, plan, hd, await downloads.ready_files(s, vid))
+        return web.json_response({"qualities": quals, "pending": pending})
+
+    async def resend(self, request):
+        """«Видео в чат»: уже скачанное видео приходит в чат заново — мгновенно и без лимита.
+        (На старое сообщение в личке с ботом Telegram ссылку дать не позволяет.)"""
+        from app.worker import tasks
+        tg = await self.user(request)
+        vid = request.match_info["vid"]
+        async with self.sm() as s:
+            marks = (await library.marks_for(s, tg.id, [vid])).get(vid, {})
+            got = await downloads.last_download(s, tg.id, vid, marks.get("download"))
+        quality = got or ""            # только то качество, в котором человек сам скачивал (не обход тарифа)
+        if quality not in QUALITIES:
+            return web.json_response({"ok": False, "reason": "not_downloaded",
+                                      "message": "Это видео вы ещё не скачивали."})
+        ctx = {"bot": self.bot, "settings": self.s, "sessionmaker": self.sm, "redis": self.arq}
+        if not await tasks.resend_ready(ctx, user_id=tg.id, chat_id=tg.id, video_id=vid, quality=quality):
+            return web.json_response({"ok": False, "reason": "no_file",
+                                      "message": "Готового файла уже нет — выберите качество, скачаю заново."})
+        return web.json_response({"ok": True, "message": "Видео уже в чате"})
+
+    async def tag_to_chat(self, request):
+        """Хештег видео — сообщением в чат: нажатие на него покажет всё по этому видео (конспект, файл, текст)."""
+        tg = await self.user(request)
+        vid = request.match_info["vid"]
+        async with self.sm() as s:
+            tag = None if platforms.is_ext(vid) else await library.tag_for(s, tg.id, vid, create=False)
+            v = await s.get(Video, vid) if tag else None
+        if not tag:
+            raise web.HTTPNotFound()
+        title = html.escape(v.title) if v and v.title and v.title != vid else "это видео"
+        await self.bot.send_message(tg.id, f"🔖 {tag} — нажмите на хештег, и Telegram покажет в этом чате всё "
+                                           f"по видео «{title}»: конспект, файл и текст.")
+        return web.json_response({"ok": True, "message": "Хештег в чате — нажмите на него", "tag": tag})
 
     async def action(self, request):
         """«Конспект», «Скачать», «Текст видео» — как кнопки в чате; результат придёт в чат с ботом."""
@@ -339,6 +427,9 @@ def routes(api: Api) -> list:
         web.get("/api/library", api.library),
         web.get("/api/video/{vid}", api.video),
         web.post("/api/video/{vid}/action", api.action),
+        web.get("/api/video/{vid}/sizes", api.sizes),
+        web.post("/api/video/{vid}/resend", api.resend),
+        web.post("/api/video/{vid}/tag", api.tag_to_chat),
         web.post("/api/link", api.link),
         web.get("/api/channels", api.channels),
         web.delete("/api/channels/{cid}", api.unfollow),

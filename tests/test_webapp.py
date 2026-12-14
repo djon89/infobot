@@ -159,3 +159,107 @@ async def test_closed_bot_hides_app(env):
         await s.commit()
     assert (await client.get("/api/me", headers=H())).status == 403
     assert (await client.get("/api/me", headers=H(1))).status == 200          # владельцу — можно
+
+
+async def _downloaded(sm, uid=2, vid="dQw4w9WgXcQ", quality="720", file_id="FILE720", size=85 * 1024 ** 2):
+    from app.db.models import DownloadLog, VideoFile
+    async with sm() as s:
+        s.add(DownloadLog(user_id=uid, video_id=vid, quality=quality, bytes=size, ok=True))
+        s.add(VideoFile(video_id=vid, quality=quality, audio="orig", file_id=file_id, size=size))
+        await s.commit()
+
+
+async def test_downloaded_video_goes_to_chat_instantly(env):
+    client, sm, arq, bot = env
+    await _downloaded(sm)
+    v = await (await client.get("/api/video/dQw4w9WgXcQ", headers=H())).json()
+    assert v["downloaded"] == {"quality": "720", "label": "720p", "ready": True, "size": 85 * 1024 ** 2, "audio": False}
+    assert v["tag"] == "#v001"
+    q720 = next(q for q in v["qualities"] if q["key"] == "720")
+    assert q720["cached"] and q720["exact"] and q720["size"] == 85 * 1024 ** 2
+    assert "<details>" in v["summary_html"] and "▶ 01:15" in v["summary_html"] and v["short_html"].startswith("<h2>⚡")
+
+    jobs_before = arq.enqueue_job.await_count
+    r = await (await client.post("/api/video/dQw4w9WgXcQ/resend", headers=H())).json()
+    assert r["ok"]
+    assert bot.send_video.await_args.args[:2] == (2, "FILE720")              # тот же файл, без скачивания
+    assert "#v001" in bot.send_video.await_args.kwargs["caption"]             # с хештегом — всё по видео в чате
+    assert arq.enqueue_job.await_count == jobs_before                         # без очереди и без лимита
+
+    r = await (await client.post("/api/video/dQw4w9WgXcQ/resend", headers=H(1))).json()
+    assert r == {"ok": False, "reason": "not_downloaded", "message": "Это видео вы ещё не скачивали."}
+
+    from aiogram.exceptions import TelegramBadRequest
+    bot.send_video.side_effect = TelegramBadRequest(method=MagicMock(), message="wrong file identifier")
+    r = await (await client.post("/api/video/dQw4w9WgXcQ/resend", headers=H())).json()
+    assert r["ok"] is False and r["reason"] == "no_file"
+
+
+async def test_resend_only_own_quality(env):
+    """Кто-то скачал 1080p, а этот человек — 360p: «Видео в чат» присылает его 360p, а не чужое HD бесплатно."""
+    client, sm, arq, bot = env
+    await _downloaded(sm, uid=1, quality="1080", file_id="FILE1080")
+    await _downloaded(sm, uid=2, quality="360", file_id="FILE360")
+    assert (await (await client.post("/api/video/dQw4w9WgXcQ/resend", headers=H())).json())["ok"]
+    assert bot.send_video.await_args.args[1] == "FILE360"
+
+
+async def test_sizes_are_checked_in_background(env):
+    client, sm, arq, bot = env
+    v = await (await client.get("/api/video/otherVideo1", headers=H())).json()
+    assert v["sizes_pending"] is True and v["downloaded"] is None and v["tag"] is None
+    call = arq.enqueue_job.await_args
+    assert call.args == ("probe_sizes",) and call.kwargs == {"video_id": "otherVideo1", "_job_id": "app_sizes:otherVideo1"}
+    assert (await (await client.get("/api/video/otherVideo1/sizes", headers=H())).json())["pending"] is True
+
+    from app import downloads
+    probe = json.dumps({"sizes": {"360": 30 * 1024 ** 2, "720": 90 * 1024 ** 2, "1080": 9 * 1024 ** 3}})
+    arq.get = AsyncMock(side_effect=lambda k: probe if k == downloads.probe_key("otherVideo1") else None)
+    r = await (await client.get("/api/video/otherVideo1/sizes", headers=H())).json()
+    assert r["pending"] is False
+    by = {q["key"]: q for q in r["qualities"]}
+    assert set(by) == {"360", "720"}                       # 1080p больше предела — бот такое не скачивает
+    assert by["360"]["size"] == 30 * 1024 ** 2 and not by["360"]["exact"] and by["360"]["default"]
+    assert by["720"]["locked"]
+
+    arq.get = AsyncMock(side_effect=lambda k: "1" if k == downloads.probe_fail_key("otherVideo1") else None)
+    assert (await (await client.get("/api/video/otherVideo1/sizes", headers=H())).json())["pending"] is False
+
+
+async def test_hashtag_to_chat(env):
+    client, sm, arq, bot = env
+    r = await (await client.post("/api/video/dQw4w9WgXcQ/tag", headers=H())).json()
+    assert r["ok"] and r["tag"] == "#v001"
+    text = bot.send_message.await_args.args[1]
+    assert text.startswith("🔖 #v001") and "Сон и спорт" in text
+    assert (await client.post("/api/video/otherVideo1/tag", headers=H())).status == 404   # не в библиотеке
+
+
+def test_summary_web_is_escaped_and_like_chat():
+    from app import render
+    from tests.fixtures_summary import SUMMARY
+    d = {**SUMMARY, "headline": "<script>alert(1)</script>"}
+    h = render.summary_web("dQw4w9WgXcQ", d)
+    assert "<script>" not in h and "&lt;script&gt;" in h
+    order = [h.index(x) for x in ("<blockquote>", "💡 Ключевые идеи", "<details>", "🎯 Вывод")]
+    assert order == sorted(order)
+    assert 'href="https://youtu.be/dQw4w9WgXcQ?t=75"' in h
+
+
+async def test_probe_sizes_task():
+    from app import downloads
+    from app.services.downloader import DownloadError
+    from app.worker import tasks
+    redis = AsyncMock()
+    redis.get = AsyncMock(return_value=None)
+    p = MagicMock(sizes={"360": 1}, title="t", author="a", duration=60)
+    dl = MagicMock(probe=AsyncMock(return_value=p))
+    ctx = {"redis": redis, "downloader": dl}
+    import dataclasses
+    from unittest.mock import patch
+    with patch.object(dataclasses, "asdict", lambda x: {"sizes": x.sizes}):
+        await tasks.probe_sizes(ctx, video_id="dQw4w9WgXcQ")
+    assert redis.set.await_args.args[0] == downloads.probe_key("dQw4w9WgXcQ")
+    dl.probe = AsyncMock(side_effect=DownloadError("недоступно"))
+    await tasks.probe_sizes(ctx, video_id="dQw4w9WgXcQ")
+    assert redis.set.await_args.args[0] == downloads.probe_fail_key("dQw4w9WgXcQ")

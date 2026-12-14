@@ -746,6 +746,49 @@ async def card_sizes(ctx, *, chat_id: int, message_id: int, user_id: int, video_
         pass  # карточку удалили или кнопки уже те же
 
 
+async def probe_sizes(ctx, *, video_id: str):
+    """Размеры качеств для приложения: проверка форматов в фоне, результат — в Redis (как у карточки в чате).
+    Не вышло — отметка probe_fail, чтобы приложение не ждало зря."""
+    redis = ctx.get("redis")
+    if await downloads.cached_sizes(redis, video_id) is not None:
+        return
+    try:
+        p = await _probe(ctx, video_id)
+    except Exception as e:  # noqa: BLE001 — видео недоступно, площадка не ответила и т.п.
+        log.info("app sizes for %s: %s", video_id, e)
+        await redis.set(downloads.probe_fail_key(video_id), "1", ex=600)
+        return
+    if platforms.is_ext(video_id):
+        await _remember_title(ctx, video_id, p.title, p.author)
+    await redis.set(downloads.probe_key(video_id), json.dumps(dataclasses.asdict(p)), ex=downloads.PROBE_TTL)
+
+
+async def resend_ready(ctx, *, user_id: int, chat_id: int, video_id: str, quality: str) -> bool:
+    """Прислать заново уже скачанное видео — по file_id: мгновенно, без очереди и без лимита. Это кнопка
+    «Видео в чат» в приложении: на старое сообщение в личке с ботом Telegram ссылку дать не позволяет.
+    False — готового файла в Telegram нет (или он больше не принимается) — тогда нужно обычное скачивание."""
+    other_site = platforms.is_ext(video_id)
+    async with ctx["sessionmaker"]() as db:
+        f = (await downloads.ready_files(db, video_id)).get(quality)
+        tag = None if other_site else await library.tag_for(db, user_id, video_id, create=False)
+    if f is None:
+        return False
+    make, short = await _captions_or_plain(ctx, user_id, video_id, tag=tag)
+    items = _cached_parts(f.file_id)
+    after = None if other_site else kb.after_video(video_id)
+    n = len(items)
+    try:
+        for i, (fid, start, dur) in enumerate(items, 1):
+            await _send_media(ctx["bot"], chat_id, fid, is_audio=f.is_audio, silent=i > 1,
+                              caption=make(i, n, start, dur) if n > 1 else make(),
+                              fallback_caption=short + (f"\nЧасть {i} из {n}" if n > 1 else ""),
+                              reply_markup=after if i == n else None)
+    except TelegramBadRequest:
+        log.warning("resend %s: cached file_id is invalid", video_id)
+        return False
+    return True
+
+
 async def _remember_title(ctx, video_id: str, title: str | None, author: str | None) -> None:
     try:
         async with ctx["sessionmaker"]() as db:

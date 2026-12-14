@@ -13,7 +13,7 @@ from sqlalchemy import select
 from app import plans
 from app.config import Settings
 from app.db import repo
-from app.db.models import VideoFile
+from app.db.models import DownloadLog, VideoFile
 from app.services.downloader import AUDIO_DEFAULTS, QUALITY_LABELS, human_size
 
 PROBE_TTL = 24 * 3600     # размеры форматов видео не меняются — храним сутки
@@ -22,6 +22,11 @@ EXTRA_CACHED = 2          # сколько готовых вариантов в 
 
 def probe_key(video_id: str) -> str:
     return f"probe2:{video_id}"   # 2 — размеры с поправкой на HLS (старые оценки в кэше были завышены)
+
+
+def probe_fail_key(video_id: str) -> str:
+    """Проверка форматов не удалась (видео недоступно и т.п.) — приложение перестаёт ждать размеры."""
+    return f"probe_fail:{video_id}"
 
 
 # ---------- поправка к примерным размерам (см. downloader.DEFAULT_RATIOS) ----------
@@ -162,3 +167,27 @@ async def card_markup(s, settings: Settings, user_id: int, video_id: str, sizes:
     dl, extras = await options(s, settings, user_id, video_id, sizes)
     return kb.video_card(video_id, dl, extras, has_summary, from_library,
                          compare=user_id in settings.owner_ids), dl
+
+
+# ---------- уже скачанное ----------
+
+_BY_LABEL = {**{v: k for k, v in QUALITY_LABELS.items()}, "звук": "audio"}
+
+
+async def ready_files(s, video_id: str) -> dict[str, VideoFile]:
+    """Файлы этого видео, которые уже есть в Telegram: качество → самый свежий файл."""
+    rows = (await s.execute(select(VideoFile).where(VideoFile.video_id == video_id)
+                            .order_by(VideoFile.id.desc()))).scalars().all()
+    out: dict[str, VideoFile] = {}
+    for f in rows:
+        out.setdefault(f.quality, f)
+    return out
+
+
+async def last_download(s, user_id: int, video_id: str, mark: str | None = None) -> str | None:
+    """В каком качестве человек последний раз получил это видео; None — не скачивал.
+    mark — отметка библиотеки («720p», «звук»): для скачиваний, которых нет в журнале."""
+    q = (select(DownloadLog.quality).where(DownloadLog.user_id == user_id, DownloadLog.video_id == video_id,
+                                           DownloadLog.ok.is_(True)).order_by(DownloadLog.id.desc()).limit(1))
+    found = (await s.execute(q)).scalar_one_or_none()
+    return found or (_BY_LABEL.get(mark) if mark else None)

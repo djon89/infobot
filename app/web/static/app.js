@@ -34,12 +34,13 @@ function toast(text, withChat) {
 
 function sheet(html, bind) {
   const el = $("#sheet");
+  delete el.dataset.vid;
   $(".sheet-body", el).innerHTML = html;
   el.hidden = false;
   el.onclick = (e) => { if (e.target === el) closeSheet(); };
   if (bind) bind($(".sheet-body", el));
 }
-function closeSheet() { $("#sheet").hidden = true; }
+function closeSheet() { $("#sheet").hidden = true; delete $("#sheet").dataset.vid; }
 
 function when(iso) {
   if (!iso) return "";
@@ -207,73 +208,160 @@ function confirmThen(text, fn) {
 }
 
 // ---------- страница видео ----------
+function hsize(n, exact) {
+  if (!n) return "";
+  const v = n >= 1024 ** 3 ? (n / 1024 ** 3).toFixed(1) + " ГБ" : Math.max(1, Math.round(n / 1024 ** 2)) + " МБ";
+  return (exact ? "" : "~") + v;
+}
+function tile(id, icon, label, sub, primary) {
+  return `<button class="tile${primary ? " primary" : ""}" id="${id}"><span class="ic">${icon}</span>
+    <span class="tx"><b>${esc(label)}</b>${sub ? `<small>${esc(sub)}</small>` : ""}</span></button>`;
+}
+function dlSub(v) {
+  const q = (v.qualities || []).find((x) => x.default) || null;
+  if (v.sizes_pending && !(q && q.size)) return (q ? q.label + " · " : "") + "считаю размер…";
+  if (!q) return "Выбрать качество";
+  return q.label + (q.size ? " · " + hsize(q.size, q.exact) : "") + (q.cached ? " · сразу" : "");
+}
+
+let current = null;   // открытое видео (для обновления размеров)
+
 async function openVideo(vid) {
   const page = $("#page");
   page.hidden = false;
+  page.scrollTop = 0;
   page.innerHTML = `<div class="empty">Загрузка…</div>`;
   if (tg) { tg.BackButton.show(); }
   try {
     const v = await api(`/api/video/${encodeURIComponent(vid)}`);
-    const acts = [];
-    if (v.can_summary && !v.summary) acts.push(`<button class="btn" data-act="summary">📝 ${v.summary_ready ? "Получить конспект" : "Сделать конспект"}</button>`);
-    acts.push(`<button class="btn ${v.summary ? "" : "ghost"}" data-act="download">⬇️ Скачать</button>`);
-    if (v.can_summary) acts.push(`<button class="btn ghost" data-act="transcript">📄 Текст видео</button>`);
-    acts.push(`<button class="btn ghost" id="orig">▶️ ${esc(v.site)}</button>`);
-    page.innerHTML = (v.thumb ? `<div class="hero" style="background-image:url('${esc(v.thumb.replace("mqdefault", "hqdefault"))}')"></div>` : "")
-      + `<div class="head"><h1>${esc(v.title)}</h1><div class="hint">${esc(v.author || "")}${v.author ? " · " : ""}${esc(v.site)}
-         ${Object.keys(v.marks || {}).length ? " · " + Object.keys(v.marks).map((k) => ICON[k]).join(" ") : ""}</div></div>
-         <div class="actions">${acts.join("")}</div>
-         <div class="summary">${v.summary ? renderSummary(v.summary, vid) : (v.can_summary ? "" : `<div class="section hint">Для видео с ${esc(v.site)} делаю только скачивание — конспекты пока для YouTube.</div>`)}</div>`;
-    page.querySelectorAll("[data-act]").forEach((b) => {
-      b.onclick = () => b.dataset.act === "download" ? chooseQuality(v) : doAction(vid, b.dataset.act, "d");
-    });
-    $("#orig", page).onclick = () => openLink(v.url);
-    page.querySelectorAll("[data-t]").forEach((a) => { a.onclick = (e) => { e.preventDefault(); openLink(`https://youtu.be/${vid}?t=${a.dataset.t}`); }; });
+    current = v;
+    renderVideo(page, v);
+    if (v.sizes_pending) pollSizes(v);
   } catch (err) {
     page.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
   }
 }
 
+function renderVideo(page, v) {
+  const vid = v.video_id, d = v.downloaded;
+  const status = [];
+  if (d) status.push(`<span class="chip ok">✅ ${d.audio ? "Звук скачан" : "Скачано · " + esc(d.label)}${d.size ? " · " + hsize(d.size, true) : ""}</span>`);
+  if (v.summary_html) status.push(`<span class="chip">📝 Конспект есть</span>`);
+  if (v.marks && "transcript" in v.marks) status.push(`<span class="chip">📄 Текст есть</span>`);
+  const tiles = [];
+  if (d && d.ready) tiles.push(tile("tResend", "📨", d.audio ? "Звук в чат" : "Видео в чат", "Уже скачано · придёт сразу", true));
+  if (v.can_summary) {
+    if (v.summary_html) tiles.push(tile("tRead", "📝", "Конспект", "Читать ниже ↓"));
+    else tiles.push(tile("tSummary", "📝", v.summary_ready ? "Получить конспект" : "Сделать конспект",
+      v.summary_ready ? "Готов · придёт сразу" : "Придёт в чат", !(d && d.ready)));
+  }
+  tiles.push(tile("tDownload", "⬇️", d ? "Скачать ещё" : "Скачать", dlSub(v), !v.can_summary && !(d && d.ready)));
+  if (v.can_summary) tiles.push(tile("tText", "📄", "Текст видео", "Файлом в чат"));
+  tiles.push(tile("tOrig", "▶️", v.site, "Смотреть видео"));
+  if (v.tag) tiles.push(tile("tTag", "🔖", v.tag, "Всё по видео в чате"));
+  let summary = "";
+  if (v.summary_html) {
+    summary = `<div class="sumwrap" id="sum">`
+      + (v.short_html ? `<div class="seg"><button class="on" data-sv="full">Полный конспект</button><button data-sv="short">⚡ Коротко</button></div>` : "")
+      + `<article class="sum" id="sumBody">${v.summary_html}</article></div>`;
+  } else if (!v.can_summary) {
+    summary = `<div class="section hint">Для видео с ${esc(v.site)} делаю только скачивание — конспекты пока для YouTube.</div>`;
+  }
+  page.innerHTML = (v.thumb ? `<div class="hero" style="background-image:url('${esc(v.thumb.replace("mqdefault", "hqdefault"))}')"></div>` : "")
+    + `<div class="head"><h1>${esc(v.title)}</h1><div class="hint">${esc(v.author || "")}${v.author ? " · " : ""}${esc(v.site)}</div>
+       ${status.length ? `<div class="status">${status.join("")}</div>` : ""}</div>
+       <div class="tiles">${tiles.join("")}</div>${summary}`;
+  const on = (id, fn) => { const el = $("#" + id, page); if (el) el.onclick = fn; };
+  on("tResend", () => resend(v));
+  on("tRead", () => { const s = $("#sum", page); if (s) page.scrollTo({ top: s.offsetTop - 8, behavior: "smooth" }); });
+  on("tSummary", () => doAction(vid, "summary", "d"));
+  on("tDownload", () => chooseQuality(v));
+  on("tText", () => doAction(vid, "transcript", "d"));
+  on("tOrig", () => openLink(v.url));
+  on("tTag", () => sendTag(v));
+  page.querySelectorAll("[data-sv]").forEach((b) => {
+    b.onclick = () => {
+      page.querySelectorAll("[data-sv]").forEach((x) => x.classList.toggle("on", x === b));
+      $("#sumBody", page).innerHTML = b.dataset.sv === "short" ? v.short_html : v.summary_html;
+    };
+  });
+  const body = $("#sumBody", page);
+  if (body) body.onclick = (e) => {
+    const a = e.target.closest("a[href]");
+    if (a) { e.preventDefault(); openLink(a.href); }
+  };
+}
+
+async function pollSizes(v) {
+  for (let i = 0; i < 15 && current === v; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    if (current !== v || $("#page").hidden) return;
+    try {
+      const r = await api(`/api/video/${encodeURIComponent(v.video_id)}/sizes`);
+      if (r.pending) continue;
+      v.qualities = r.qualities;
+      v.sizes_pending = false;
+      const t = $("#tDownload small");
+      if (t) t.textContent = dlSub(v);
+      if (!$("#sheet").hidden && $("#sheet").dataset.vid === v.video_id) chooseQuality(v);
+      return;
+    } catch (e) { return; }
+  }
+  v.sizes_pending = false;
+  const t = $("#tDownload small");
+  if (t) t.textContent = dlSub(v);
+}
+
+async function resend(v) {
+  toast("Отправляю в чат…");
+  try {
+    const r = await api(`/api/video/${encodeURIComponent(v.video_id)}/resend`, { method: "POST" });
+    if (r.ok) { haptic("success"); toChat(r.message); return; }
+    haptic("warning");
+    toast(r.message);
+    if (r.reason === "no_file") chooseQuality(v);
+  } catch (err) { toast(err.message); }
+}
+
+async function sendTag(v) {
+  toast("Отправляю в чат…");
+  try {
+    const r = await api(`/api/video/${encodeURIComponent(v.video_id)}/tag`, { method: "POST" });
+    haptic("success");
+    toChat(r.message);
+  } catch (err) { toast(err.message); }
+}
+
+// Сообщение уже в чате — сворачиваем приложение, чтобы человек сразу его увидел.
+function toChat(text) {
+  toast(text, true);
+  if (tg) setTimeout(() => tg.close(), 700);
+}
+
 function closePage() {
+  current = null;
   $("#page").hidden = true;
   if (tg) tg.BackButton.hide();
 }
 
-function tlink(t) { return (t || t === 0) ? `<a href="#" class="t" data-t="${Math.round(t)}">${ts(t)}</a>` : ""; }
-
-function renderSummary(s, vid) {
-  const out = [];
-  out.push(`<div class="section"><h3>${esc(s.headline || "Конспект")}</h3><p>${esc(s.tldr || "")}</p></div>`);
-  if (s.short && (s.short.points || []).length) {
-    out.push(`<div class="section"><h3>⚡ Коротко</h3>${s.short.lead ? `<p>${esc(s.short.lead)}</p>` : ""}<ul>`
-      + s.short.points.map((p) => `<li><b>${esc(p.title)}.</b> ${esc(p.text)}</li>`).join("") + "</ul>"
-      + (s.short.bottom_line ? `<p><b>${esc(s.short.bottom_line)}</b></p>` : "") + "</div>");
-  }
-  if ((s.ideas || []).length) {
-    out.push(`<div class="section"><h3>Главные мысли</h3>` + s.ideas.map((i) => `<div class="idea"><b>${tlink(i.t)}${esc(i.title)}</b>
-      <p>${esc(i.essence || "")}</p>${i.details ? `<p class="hint">${esc(i.details)}</p>` : ""}</div>`).join("") + "</div>");
-  }
-  if (s.table && (s.table.rows || []).length) {
-    out.push(`<div class="section"><h3>${esc(s.table.caption || "Таблица")}</h3><table><tr>${(s.table.columns || []).map((c) => `<th>${esc(c)}</th>`).join("")}</tr>`
-      + s.table.rows.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("") + "</table></div>");
-  }
-  if ((s.takeaways || []).length) out.push(`<div class="section"><h3>Что применить</h3><ul>${s.takeaways.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`);
-  if ((s.quotes || []).length) out.push(`<div class="section"><h3>Цитаты</h3>${s.quotes.map((q) => `<p>${tlink(q.t)}«${esc(q.text)}»</p>`).join("")}</div>`);
-  if ((s.sections || []).length) {
-    out.push(`<div class="section"><h3>Таймкоды</h3>${s.sections.map((x) => `<p>${tlink(x.start)}<b>${esc(x.title)}</b>${x.summary ? ` — <span class="hint">${esc(x.summary)}</span>` : ""}</p>`).join("")}</div>`);
-  }
-  if ((s.critique || []).length) out.push(`<div class="section"><h3>Стоит учесть</h3><ul>${s.critique.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`);
-  if (s.conclusion) out.push(`<div class="section"><h3>Вывод</h3><p>${esc(s.conclusion)}</p>${s.watch_advice ? `<p class="hint">${esc(s.watch_advice)}</p>` : ""}</div>`);
-  return out.join("");
-}
-
 function chooseQuality(v) {
-  const rows = (v.qualities || []).map((q) => {
-    const size = q.size ? ` · ~${q.size > 1024 ** 3 ? (q.size / 1024 ** 3).toFixed(1) + " ГБ" : Math.max(1, Math.round(q.size / 1024 ** 2)) + " МБ"}` : "";
-    const mark = q.locked ? "💎 " : q.gift ? "🎁 " : "";
-    return `<button class="btn ${q.locked ? "ghost" : ""}" data-q="${q.key}" data-locked="${q.locked ? 1 : ""}">${mark}${esc(q.label)}${size}</button>`;
+  const qs = v.qualities || [];
+  const mk = (q) => q.locked ? "💎" : q.gift ? "🎁" : q.cached ? "⚡" : q.key === "audio" ? "🎵" : "⬇️";
+  const legend = [];
+  if (qs.some((q) => mk(q) === "⚡")) legend.push("⚡ — уже готово, придёт сразу");
+  if (qs.some((q) => q.size && !q.exact)) legend.push("~ — примерный размер");
+  if (qs.some((q) => q.locked)) legend.push("💎 — в Премиуме");
+  if (qs.some((q) => q.gift)) legend.push("🎁 — бонусное скачивание в HD");
+  if (qs.some((q) => q.parts)) legend.push("✂️ — придёт несколькими частями");
+  const rows = qs.map((q) => {
+    const mark = mk(q);
+    const size = q.size ? hsize(q.size, q.exact) : (v.sizes_pending ? "…" : "");
+    return `<button class="qrow${q.default && !q.locked ? " def" : ""}${q.locked ? " locked" : ""}" data-q="${q.key}" data-locked="${q.locked ? 1 : ""}">
+      <span class="qm">${mark}</span><span class="ql">${esc(q.label)}${q.default ? ` <small>по умолчанию</small>` : ""}</span>
+      <span class="qs">${q.parts ? "✂️ " : ""}${size}</span></button>`;
   }).join("");
-  sheet(`<h3>⬇️ Скачать</h3><div class="hint">Файл придёт в чат с ботом. 💎 — в Премиуме${(v.qualities || []).some((q) => q.gift) ? ", 🎁 — бонусное скачивание в HD" : ""}.</div>${rows}`,
+  sheet(`<h3>⬇️ Скачать</h3><div class="hint">Файл придёт в чат с ботом.${v.sizes_pending ? " ⏳ Считаю размеры…" : ""}</div>
+    <div class="qlist">${rows}</div>${legend.length ? `<div class="hint legend">${legend.join(" · ")}</div>` : ""}`,
     (el) => el.querySelectorAll("[data-q]").forEach((b) => {
       b.onclick = () => {
         closeSheet();
@@ -281,6 +369,7 @@ function chooseQuality(v) {
         doAction(v.video_id, "download", b.dataset.q);
       };
     }));
+  $("#sheet").dataset.vid = v.video_id;
 }
 
 function premiumHint(text) {
