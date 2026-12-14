@@ -6,7 +6,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 const ICON = { summary: "📝", transcript: "📄", download: "⬇️" };
 const MODES = { summary: "📝 Конспекты", download: "⬇️ Скачивать", both: "📝 + ⬇️" };
 const state = { tab: "library", filter: "a", page: 0, q: "", me: null, items: [], pages: 1, sel: null, dirty: false };
-const VIEWS = [["a", "Все"], ["n", "🆕 Новые"], ["s", "📝 Конспекты"], ["d", "⬇️ Скачанные"], ["t", "📄 Тексты"], ["z", "🗄 Архив"]];
+const VIEWS = [["a", "Все"], ["s", "📝 Конспекты"], ["d", "⬇️ Скачанные"], ["t", "📄 Тексты"], ["z", "🗄 Архив"]];
 
 // ---------- связь с сервером ----------
 async function api(path, opts = {}) {
@@ -25,14 +25,14 @@ function haptic(kind) { try { tg && tg.HapticFeedback.notificationOccurred(kind)
 
 let toastTimer = null;
 function toast(text, action) {
-  // action: true — кнопка «В чат»; {label, fn} — своя кнопка (например, «Отменить»)
+  // action: {label, fn} — кнопка в сообщении (например, «Отменить»)
   const el = $("#toast");
-  const act = action === true ? { label: "В чат", fn: () => tg && tg.close() } : action;
+  const act = action || null;
   el.innerHTML = `<span style="flex:1">${esc(text)}</span>` + (act ? `<button id="toastAct">${esc(act.label)}</button>` : "");
   el.hidden = false;
   if (act) $("#toastAct").onclick = () => { el.hidden = true; act.fn(); };
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, act && act !== true ? 6000 : 4500);
+  toastTimer = setTimeout(() => { el.hidden = true; }, act ? 6000 : 4500);
 }
 
 function sheet(html, bind) {
@@ -58,26 +58,22 @@ function ts(t) {
 function openLink(url) { if (tg) tg.openLink(url); else window.open(url, "_blank"); }
 
 // ---------- карточки видео ----------
-function statusLine(marks, st) {
+function statusLine(marks) {
   marks = marks || {};
   const out = [];
   if ("summary" in marks) out.push(`<span>📝 конспект</span>`);
   if ("download" in marks) out.push(`<span>⬇️ ${esc(marks.download || "скачано")}</span>`);
   if ("transcript" in marks) out.push(`<span>📄 текст</span>`);
-  if (st && st.read) out.push(`<span class="done">📖 прочитано</span>`);
-  if (st && st.watched) out.push(`<span class="done">👁 просмотрено</span>`);
   return out.length ? `<div class="st">${out.join("")}</div>` : "";
 }
 function card(v, quick) {
   const bg = v.thumb ? `style="background-image:url('${esc(v.thumb)}')"` : "";
-  const st = v.state || {};
-  const seen = st.read || st.watched;
   const picked = state.sel && state.sel.has(v.video_id);
-  return `<div class="card${seen ? " seen" : ""}${picked ? " picked" : ""}" data-vid="${esc(v.video_id)}">
-    <div class="thumb" ${bg}>${seen ? `<span class="seenmark">✓</span>` : ""}${state.sel ? `<span class="check">${picked ? "✓" : ""}</span>` : ""}</div>
+  return `<div class="card${picked ? " picked" : ""}" data-vid="${esc(v.video_id)}">
+    <div class="thumb" ${bg}>${state.sel ? `<span class="check">${picked ? "✓" : ""}</span>` : ""}</div>
     <div class="meta"><div class="title">${esc(v.title)}</div>
       <div class="sub">${esc(v.author || v.channel || "")}${v.published_at ? " · " + when(v.published_at) : ""}</div>
-      ${quick ? "" : statusLine(v.marks, v.state)}</div>
+      ${quick ? "" : statusLine(v.marks)}</div>
     ${quick ? `<div class="quick"><button data-act="summary">📝 Конспект</button><button data-act="download">⬇️ Скачать</button></div>` : ""}
   </div>`;
 }
@@ -133,14 +129,14 @@ async function renderLibrary(view, append) {
   }
   const chips = VIEWS.filter(([k]) => k !== "z" || c.z || state.filter === "z")
     .map(([k, label]) => `<button class="chip ${state.filter === k ? "on" : ""}" data-f="${k}">${label} ${c[k] || 0}</button>`).join("");
-  const emptyText = { n: "Все видео прочитаны или просмотрены 👍", z: "В архиве пусто. Ненужное из библиотеки можно убрать сюда — «Выбрать»." }[state.filter] || "Здесь пока пусто.";
+  const emptyText = { z: "В архиве пусто. Прочитанное и ненужное можно убрать сюда — кнопкой «Выбрать» или со страницы видео." }[state.filter] || "Здесь пока пусто.";
   view.innerHTML = `<div class="chips">${chips}</div>`
-    + `<div class="libbar"><span class="hint">${state.filter === "z" ? "🗄 Архив — скрыто из библиотеки" : state.filter === "n" ? "Не прочитано и не просмотрено" : ""}</span>
+    + `<div class="libbar"><span class="hint">${state.filter === "z" ? "🗄 Архив — скрыто из библиотеки" : ""}</span>
         ${state.items.length ? `<button class="selbtn" id="selBtn">${state.sel ? "Отмена" : "☑️ Выбрать"}</button>` : ""}</div>`
     + (state.q ? `<div class="hint" style="margin-bottom:8px">Поиск: «${esc(state.q)}» · <a href="#" id="clearQ">сбросить</a></div>` : "")
     + (state.items.length ? `<div class="grid">${state.items.map((v) => card(v)).join("")}</div>` : `<div class="empty">${state.q ? "Ничего не нашлось." : emptyText}</div>`)
     + (state.page + 1 < state.pages ? `<button class="more" id="more">Показать ещё</button>` : "");
-  view.querySelectorAll("[data-f]").forEach((b) => { b.onclick = () => { state.filter = b.dataset.f; endSelect(true); renderLibrary(view); }; });
+  view.querySelectorAll("[data-f]").forEach((b) => { b.onclick = () => { state.filter = b.dataset.f; endSelect(true); remember({}); renderLibrary(view); }; });
   const clear = $("#clearQ", view);
   if (clear) clear.onclick = (e) => { e.preventDefault(); state.q = ""; $("#linkInput").value = ""; renderLibrary(view); };
   const more = $("#more", view);
@@ -182,10 +178,8 @@ function selectBar() {
   bar.innerHTML = `<div class="selhead"><b>${n ? "Выбрано: " + n : "Выберите видео"}</b>
       <button id="selAll">${n === state.items.length ? "Снять все" : "Все"}</button></div>
     <div class="selacts">${inArchive
-      ? `<button data-st="archived:0" ${n ? "" : "disabled"}>↩️ Вернуть в библиотеку</button>`
-      : `<button data-st="read:1" ${n ? "" : "disabled"}>📖 Прочитано</button>
-         <button data-st="watched:1" ${n ? "" : "disabled"}>👁 Просмотрено</button>
-         <button data-st="archived:1" class="arch" ${n ? "" : "disabled"}>🗄 В архив</button>`}</div>`;
+      ? `<button data-st="archived:0" class="arch" ${n ? "" : "disabled"}>↩️ Вернуть в библиотеку${n ? " · " + n : ""}</button>`
+      : `<button data-st="archived:1" class="arch" ${n ? "" : "disabled"}>🗄 Убрать в архив${n ? " · " + n : ""}</button>`}</div>`;
   bar.hidden = false;
   $("#selAll", bar).onclick = () => {
     if (state.sel.size === state.items.length) state.sel.clear(); else state.items.forEach((v) => state.sel.add(v.video_id));
@@ -209,7 +203,10 @@ async function markVideos(ids, key, value, quiet) {
     await api("/api/library/state", { method: "POST", body: { video_ids: ids, [key]: value } });
     haptic("success");
     state.dirty = true;
-    if (current && current.state && ids.includes(current.video_id)) { current.state[key] = value; drawMarks(current); }
+    if (current && current.state && ids.includes(current.video_id)) {
+      current.state[key] = value;
+      renderVideo($("#page"), current, true);
+    }
     if (!quiet) {
       const n = ids.length > 1 ? ` · ${ids.length}` : "";
       const undo = key === "archived" ? { label: "Отменить", fn: () => markVideos(ids, key, !value) } : null;
@@ -331,9 +328,12 @@ let current = null;   // открытое видео (для обновлени�
 
 async function openVideo(vid) {
   const page = $("#page");
+  if (page.hidden) state.listY = window.scrollY;      // вернуться к тому же месту списка
   page.hidden = false;
-  page.scrollTop = 0;
+  document.body.classList.add("paged");
+  window.scrollTo(0, 0);
   page.innerHTML = `<div class="empty">Загрузка…</div>`;
+  remember({ vid });
   if (tg) { tg.BackButton.show(); }
   try {
     const v = await api(`/api/video/${encodeURIComponent(vid)}`);
@@ -345,12 +345,14 @@ async function openVideo(vid) {
   }
 }
 
-function renderVideo(page, v) {
+function renderVideo(page, v, keepScroll) {
+  const y = window.scrollY;
   const vid = v.video_id, d = v.downloaded;
   const status = [];
   if (d) status.push(`<span class="chip ok">✅ ${d.audio ? "Звук скачан" : "Скачано · " + esc(d.label)}${d.size ? " · " + hsize(d.size, true) : ""}</span>`);
   if (v.summary_html) status.push(`<span class="chip">📝 Конспект есть</span>`);
   if (v.marks && "transcript" in v.marks) status.push(`<span class="chip">📄 Текст есть</span>`);
+  if (v.state && v.state.archived) status.push(`<span class="chip">🗄 В архиве</span>`);
   const tiles = [];
   const si = v.summary_info;
   if (v.can_summary && v.summary_html) {
@@ -364,8 +366,9 @@ function renderVideo(page, v) {
   }
   tiles.push(tile("tDownload", "⬇️", d ? "Скачать ещё" : "Скачать", dlSub(v), !v.can_summary && !(d && d.ready)));
   if (v.can_summary) tiles.push(tile("tText", "📄", "Текст видео", "Файлом в чат"));
-  tiles.push(tile("tOrig", "▶️", v.site, "Смотреть видео"));
-  if (v.tag) tiles.push(tile("tTag", "🔖", v.tag, "Всё по видео в чате"));
+  // второстепенное — мелкими ссылками, не плитками
+  const minor = [`<button class="lnk" id="tOrig">▶️ Открыть на ${esc(v.site)}</button>`];
+  if (v.tag) minor.push(`<button class="lnk" id="tTag">🔖 ${esc(v.tag)} — всё по видео в чате</button>`);
   let summary = "";
   if (v.summary_html) {
     const facts = ["сделан ботом по тексту видео"];
@@ -375,7 +378,7 @@ function renderVideo(page, v) {
       <div class="sumhead"><div class="kicker">📝 Конспект видео</div><div class="facts">${facts.join(" · ")}</div>
         ${v.short_html ? `<div class="seg"><button class="on" data-sv="full">Полный</button><button data-sv="short">⚡ Коротко</button></div>` : ""}</div>
       <article class="sum" id="sumBody">${v.summary_html}</article>
-      ${v.state ? `<div class="sumend" id="sumEnd"></div>` : ""}</section>`;
+      ${v.state ? `<div class="sumend"><div class="archbox" data-arch></div></div>` : ""}</section>`;
   } else if (!v.can_summary) {
     summary = `<div class="section hint">Для видео с ${esc(v.site)} делаю только скачивание — конспекты пока для YouTube.</div>`;
   }
@@ -383,16 +386,17 @@ function renderVideo(page, v) {
     + `<div class="head"><h1>${esc(v.title)}</h1><div class="hint">${esc(v.author || "")}${v.author ? " · " : ""}${esc(v.site)}</div>
        ${status.length ? `<div class="status">${status.join("")}</div>` : ""}</div>
        <div class="tiles">${tiles.join("")}</div>
-       ${v.state ? `<div class="mymarks" id="myMarks"></div>` : ""}${summary}`;
+       ${v.state ? `<div class="archbox upper" data-arch></div>` : ""}
+       <div class="minor">${minor.join("")}</div>${summary}`;
   const on = (id, fn) => { const el = $("#" + id, page); if (el) el.onclick = fn; };
   on("tResend", () => resend(v));
-  on("tRead", () => { const s = $("#sum", page); if (s) page.scrollTo({ top: s.offsetTop - 8, behavior: "smooth" }); });
+  on("tRead", () => { const s = $("#sum", page); if (s) window.scrollTo({ top: s.getBoundingClientRect().top + window.scrollY - 8, behavior: "smooth" }); });
   on("tSummary", () => doAction(vid, "summary", "d"));
   on("tDownload", () => chooseQuality(v));
   on("tText", () => doAction(vid, "transcript", "d"));
   on("tOrig", () => openLink(v.url));
   on("tTag", () => sendTag(v));
-  drawMarks(v);
+  drawArchive(v);
   page.querySelectorAll("[data-sv]").forEach((b) => {
     b.onclick = () => {
       page.querySelectorAll("[data-sv]").forEach((x) => x.classList.toggle("on", x === b));
@@ -404,6 +408,7 @@ function renderVideo(page, v) {
     const a = e.target.closest("a[href]");
     if (a) { e.preventDefault(); openLink(a.href); }
   };
+  if (keepScroll) window.scrollTo(0, y);
 }
 
 function plural(n, one, few, many) {
@@ -411,38 +416,16 @@ function plural(n, one, few, many) {
   return m10 === 1 && m100 !== 11 ? one : m10 >= 2 && m10 <= 4 && (m100 < 10 || m100 >= 20) ? few : many;
 }
 
-// «Мои отметки» под кнопками и в конце конспекта: прочитано, просмотрено, архив
-function drawMarks(v) {
+// Кнопка «Убрать в архив» (под плитками и в конце конспекта); в архиве — «Вернуть»
+function drawArchive(v) {
   const st = v.state;
   if (!st) return;
-  const pill = (key, on, offText, onText) =>
-    `<button class="pill${on ? " on" : ""}" data-mk="${key}">${on ? onText : offText}</button>`;
-  const box = $("#myMarks");
-  if (box) {
-    box.innerHTML = `<span class="hint">Мои отметки:</span>`
-      + (v.summary_html ? pill("read", st.read, "📖 Прочитано", "✓ Прочитано") : "")
-      + pill("watched", st.watched, "👁 Просмотрено", "✓ Просмотрено")
-      + pill("archived", st.archived, "🗄 В архив", "🗄 В архиве · вернуть");
-  }
-  const end = $("#sumEnd");
-  if (end) {
-    end.innerHTML = st.read
-      ? `<div class="hint">✓ Конспект прочитан</div>${st.archived ? "" : `<button class="btn ghost" data-mk="archived">🗄 Убрать в архив</button>`}`
-      : `<button class="btn" data-mk="read">📖 Отметить прочитанным</button>
-         ${st.archived ? "" : `<button class="btn ghost" data-mk="read+archived">🗄 Прочитано — убрать в архив</button>`}`;
-  }
-  document.querySelectorAll("#page [data-mk]").forEach((b) => {
-    b.onclick = async () => {
-      const keys = b.dataset.mk.split("+");
-      const value = keys.length > 1 ? true : !st[keys[0]];
-      for (const k of keys) {
-        await markVideos([v.video_id], k, value, keys.length > 1 || k !== keys[keys.length - 1]);
-        st[k] = value;
-      }
-      if (keys.length > 1) toast("Прочитано и убрано в архив", { label: "Отменить", fn: async () => {
-        await markVideos([v.video_id], "archived", false, true); st.archived = false; drawMarks(v); } });
-      drawMarks(v);
-    };
+  document.querySelectorAll("#page [data-arch]").forEach((box) => {
+    const atEnd = !box.classList.contains("upper");
+    box.innerHTML = st.archived
+      ? `<button class="archbtn back">↩️ Вернуть из архива в библиотеку</button>`
+      : `<button class="archbtn">🗄 ${atEnd ? "Прочитано — убрать в архив" : "Убрать в архив"}</button>`;
+    $("button", box).onclick = () => markVideos([v.video_id], "archived", !st.archived);
   });
 }
 
@@ -486,17 +469,48 @@ async function sendTag(v) {
   } catch (err) { toast(err.message); }
 }
 
-// Сообщение уже в чате — сворачиваем приложение, чтобы человек сразу его увидел.
+// Сообщение уже в чате. Закрывать приложение не будем: Telegram не даёт свернуть его командой, но человек
+// сворачивает его сам — жестом вниз; вернуться — нажать на панель приложения внизу чата.
+const MOBILE = !!tg && /^(ios|android)/.test(tg.platform || "");
 function toChat(text) {
-  toast(text, true);
-  if (tg) setTimeout(() => tg.close(), 700);
+  if (MOBILE && !stored("hintMinimize")) {
+    store("hintMinimize", "1");
+    $("#toast").hidden = true;
+    sheet(`<h3>✅ ${esc(text)}</h3><p>Чтобы посмотреть, <b>смахните приложение вниз</b> за верхнюю полоску — оно свернётся
+      в панель внизу чата. Нажмите на панель — и вы вернётесь сюда же.</p><button class="btn" id="hintOk">Понятно</button>`,
+      (el) => { $("#hintOk", el).onclick = closeSheet; });
+    return;
+  }
+  toast(MOBILE ? `${text} — смахните приложение вниз, чтобы посмотреть` : text);
+}
+
+// ---------- память: где человек был (если приложение всё же закрыли — открыть там же) ----------
+function stored(key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
+function store(key, value) { try { localStorage.setItem(key, value); } catch (e) { /* без памяти — не страшно */ } }
+function remember(extra) {
+  store("last", JSON.stringify({ tab: state.tab, filter: state.filter, vid: null, ...extra, t: Date.now() }));
 }
 
 function closePage() {
+  const wasOpen = !$("#page").hidden;
   current = null;
   $("#page").hidden = true;
+  document.body.classList.remove("paged");
   if (tg) tg.BackButton.hide();
-  if (state.dirty && state.tab === "library") { state.dirty = false; renderLibrary($("#view")); }
+  if (!wasOpen) return;
+  remember({});
+  if (state.dirty && state.tab === "library") { state.dirty = false; renderLibrary($("#view")).then(() => window.scrollTo(0, state.listY || 0)); }
+  else window.scrollTo(0, state.listY || 0);
+}
+
+// Вернулись в свёрнутое приложение — обновить открытое видео (мог прийти конспект или файл)
+async function refreshCurrent() {
+  if (!current || $("#page").hidden) return;
+  try {
+    const v = await api(`/api/video/${encodeURIComponent(current.video_id)}`);
+    const changed = ["summary_html", "downloaded", "state", "marks", "tag"].some((k) => JSON.stringify(v[k]) !== JSON.stringify(current[k]));
+    if (current && current.video_id === v.video_id && changed) { current = v; renderVideo($("#page"), v, true); }
+  } catch (e) { /* не вышло — останется как было */ }
 }
 
 function chooseQuality(v) {
@@ -536,7 +550,7 @@ function premiumHint(text) {
 async function doAction(vid, action, quality) {
   try {
     const r = await api(`/api/video/${encodeURIComponent(vid)}/action`, { method: "POST", body: { action, quality } });
-    if (r.ok) { haptic("success"); toast(r.message, true); return; }
+    if (r.ok) { haptic("success"); toChat(r.message); return; }
     haptic("warning");
     premiumHint(r.message);
   } catch (err) { toast(err.message); }
@@ -554,7 +568,7 @@ async function onLink(e) {
     $("#linkInput").value = "";
     if (r.kind === "video") openVideo(r.video_id);
     else if (r.kind === "playlist") choosePlaylistMode(r.playlist_id);
-    else if (r.kind === "channel") { toast(r.message, true); }
+    else if (r.kind === "channel") { toChat(r.message); }
     else toast(r.message);
   } catch (err) { toast(err.message); }
 }
@@ -566,7 +580,7 @@ function choosePlaylistMode(pid) {
       b.onclick = async () => {
         closeSheet();
         const r = await api("/api/playlists", { method: "POST", body: { playlist_id: pid, mode: b.dataset.mode } });
-        toast(r.message, r.ok);
+        if (r.ok) toChat(r.message); else toast(r.message);
         if (r.ok) { state.tab = "playlists"; render(); }
       };
     }));
@@ -577,13 +591,22 @@ function start() {
   if (tg) {
     tg.ready();
     tg.expand();
-    try { if (tg.disableVerticalSwipes) tg.disableVerticalSwipes(); } catch (e) { /* старый Telegram */ }
+    try { if (tg.enableVerticalSwipes) tg.enableVerticalSwipes(); } catch (e) { /* старый Telegram */ }
     tg.BackButton.onClick(() => { if (!$("#sheet").hidden) closeSheet(); else closePage(); });
+    try { tg.onEvent("activated", refreshCurrent); } catch (e) { /* старый Telegram */ }
   }
-  document.querySelectorAll(".tabs button").forEach((b) => { b.onclick = () => { state.tab = b.dataset.tab; endSelect(true); closePage(); render(); }; });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshCurrent(); });
+  document.querySelectorAll(".tabs button").forEach((b) => { b.onclick = () => { state.tab = b.dataset.tab; endSelect(true); closePage(); remember({}); render(); }; });
   $("#linkForm").addEventListener("submit", onLink);
   const startParam = tg && tg.initDataUnsafe ? tg.initDataUnsafe.start_param : "";
+  let last = null;
+  try { last = JSON.parse(stored("last") || "null"); } catch (e) { last = null; }
+  if (last && Date.now() - last.t < 30 * 60 * 1000) {     // закрыли недавно — открываем там же
+    if (["library", "channels", "playlists", "profile"].includes(last.tab)) state.tab = last.tab;
+    if (VIEWS.some(([k]) => k === last.filter)) state.filter = last.filter;
+  }
   if (startParam && startParam.startsWith("v_")) openVideo(startParam.slice(2));
+  else if (last && last.vid && Date.now() - last.t < 30 * 60 * 1000) openVideo(last.vid);
   render();
 }
 start();
