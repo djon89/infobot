@@ -60,6 +60,13 @@ async def main():
         observer.middleware(AccessMiddleware(s))
     # порядок важен: основной router последним — в нём обработчик «любой текст»
     dp.include_routers(admin.router, premium.router, onboarding.router, invite.router, inline.router, router)
+    if s.webapp_url:   # приложение внутри Telegram — кнопкой слева от поля ввода (deploy/enable-app.sh)
+        try:
+            from aiogram.types import MenuButtonWebApp, WebAppInfo
+            await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="Приложение",
+                                                                         web_app=WebAppInfo(url=s.webapp_url)))
+        except Exception:  # noqa: BLE001 — без кнопки бот работает как раньше
+            logging.exception("cannot set the app menu button")
     await bot.set_my_commands([BotCommand(command="digest", description="Что нового на каналах"),
                                BotCommand(command="library", description="Мои конспекты"),
                                BotCommand(command="channels", description="За кем я слежу"),

@@ -782,9 +782,9 @@ async def read_toggle_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq
 # ---------- меню под полем ввода ----------
 
 @router.message(Command("menu"))
-async def menu_cmd(m: Message):
+async def menu_cmd(m: Message, settings: Settings | None = None):
     await m.answer("👇 Меню — под полем ввода. Скрыть или открыть его можно кнопкой справа от строки ввода.",
-                   reply_markup=kb.main_menu())
+                   reply_markup=kb.main_menu(settings.webapp_url if settings else None))
 
 
 @router.message(F.text.in_(kb.MENU_TEXTS))
@@ -938,7 +938,7 @@ async def on_text(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
         await m.answer(texts.need_link(bool(_ANY_URL.search(text)), username), disable_web_page_preview=True,
                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                            InlineKeyboardButton(text="👀 Показать пример", callback_data="demo")]]) if demo
-                       else kb.main_menu())
+                       else kb.main_menu(settings.webapp_url))
         return
     skipped_over_max = max(0, len(ids) + len(links) - MAX_LINKS)
     ids = ids[:MAX_LINKS]

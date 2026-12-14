@@ -61,6 +61,29 @@ services:
       - tgapi:/var/lib/telegram-bot-api
       - downloads:/data/downloads:ro
 
+  # Приложение внутри Telegram (Mini App, app/web). Включается командой deploy/enable-app.sh
+  # (добавляет «app» в COMPOSE_PROFILES и адрес в .env).
+  web:
+    build: .
+    image: infobot-worker
+    command: python -m app.web.main
+    profiles: [app]
+    env_file: .env
+    restart: unless-stopped
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+
+  # https для приложения: Caddy сам получает и продлевает бесплатный сертификат на адрес WEBAPP_HOST
+  caddy:
+    image: caddy:2.8.4-alpine
+    profiles: [app]
+    env_file: .env
+    ports: ["80:80", "443:443"]
+    volumes: ["./deploy/Caddyfile:/etc/caddy/Caddyfile:ro", "caddydata:/data", "caddyconfig:/config"]
+    restart: unless-stopped
+    depends_on: [web]
+
   postgres:
     image: postgres:16-alpine
     environment:
@@ -87,6 +110,8 @@ services:
       retries: 30
 
 volumes:
+  caddydata:
+  caddyconfig:
   pgdata:
   downloads:
   tgapi:

@@ -1,0 +1,5 @@
+# Адрес приложения — из .env (WEBAPP_HOST, его пишет deploy/enable-app.sh). Сертификат Caddy получает сам.
+{$WEBAPP_HOST} {
+	encode gzip
+	reverse_proxy web:8080
+}

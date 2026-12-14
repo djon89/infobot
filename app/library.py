@@ -136,7 +136,7 @@ def done_line(marks: dict[str, str | None]) -> str:
 
 # ---------- список ----------
 
-async def page(s, user_id: int, flt: str = "a", page_no: int = 0, query: str | None = None):
+async def page(s, user_id: int, flt: str = "a", page_no: int = 0, query: str | None = None, size: int = PAGE):
     """Страница библиотеки. Возвращает (строки, счётчики по фильтрам, номер страницы, всего страниц);
     строка — (запись, видео, описание автора или None, отметки, номер-хештег)."""
     kind = FILTERS.get(flt)
@@ -158,12 +158,12 @@ async def page(s, user_id: int, flt: str = "a", page_no: int = 0, query: str | N
         q = query.casefold()
         found = [r for r in (await s.execute(base)).all()
                  if q in (r[1].title or "").casefold() or q in (r[1].author or "").casefold()]
-        rows, pages, page_no = found[:PAGE * 2], 1, 0
+        rows, pages, page_no = found[:size * 2], 1, 0
     else:
         n = counts[flt] if flt in counts else counts["a"]
-        pages = max(1, (n + PAGE - 1) // PAGE)
+        pages = max(1, (n + size - 1) // size)
         page_no = min(max(page_no, 0), pages - 1)
-        rows = (await s.execute(base.offset(page_no * PAGE).limit(PAGE))).all()
+        rows = (await s.execute(base.offset(page_no * size).limit(size))).all()
     nums = await _numbers(s, user_id)
     marks = await marks_for(s, user_id, [it.video_id for it, _, _ in rows])
     out = [(it, v, ex, marks.get(it.video_id, {}), tag(nums.get(it.id, 0))) for it, v, ex in rows]

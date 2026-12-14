@@ -127,6 +127,8 @@ class Settings(BaseSettings):
     openrouter_api_key: str | None = None
     compare_models: str = "claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5"
     usd_rub: float = 90.0           # курс доллара — только чтобы показывать цены в рублях
+    # Приложение внутри Telegram (Mini App, app/web): адрес https — его пишет deploy/enable-app.sh
+    webapp_url: str | None = None
     # CloudPayments — оплата Премиума банковской картой (личный кабинет → Сайты → Настройки: Public ID и пароль для API)
     cloudpayments_public_id: str | None = None
     cloudpayments_api_secret: str | None = None

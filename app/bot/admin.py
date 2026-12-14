@@ -120,6 +120,9 @@ async def admin_view(s, settings: Settings, owner_id: int, bot=None):
         f"{_mark(yt_connect.ready(settings), warn=True)} Подключение YouTube-аккаунта (все подписки сразу)"
         + ("" if yt_connect.ready(settings) else " — нет ключей Google, как настроить: /import"),
         _big_files_line(settings),
+        (f"✅ Приложение внутри Telegram: {html.escape(settings.webapp_url)} — кнопка «Приложение» слева от поля ввода"
+         if settings.webapp_url else "⚠️ Приложение внутри Telegram не включено — на сервере: "
+         "<code>cd /opt/infobot && bash deploy/enable-app.sh</code>"),
         *([line] if bot is not None and (line := await _elsewhere_line(
             bot, (row.value if (row := await s.get(BotMeta, elsewhere.GUEST_STATUS_KEY)) else None))) else []),
         f"{_mark(demo_ok, warn=True)} Видео-пример для новичков" + ("" if demo_ok else " — задайте: /demo ссылка"),

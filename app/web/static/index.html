@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <title>Инфобот</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="/static/app.css?v={{v}}">
+</head>
+<body>
+  <header class="top">
+    <form id="linkForm" class="linkbar" autocomplete="off">
+      <input id="linkInput" type="text" inputmode="url" placeholder="Ссылка на видео, канал или плейлист — или поиск">
+      <button type="submit" aria-label="Открыть">→</button>
+    </form>
+  </header>
+  <main id="view"><div class="empty">Загрузка…</div></main>
+  <section id="page" class="page" hidden></section>
+  <nav class="tabs">
+    <button data-tab="library" class="on"><span>📚</span>Библиотека</button>
+    <button data-tab="channels"><span>📺</span>Каналы</button>
+    <button data-tab="playlists"><span>📋</span>Плейлисты</button>
+    <button data-tab="profile"><span>👤</span>Профиль</button>
+  </nav>
+  <div id="sheet" class="sheet" hidden><div class="sheet-body"></div></div>
+  <div id="toast" class="toast" hidden></div>
+  <script src="/static/app.js?v={{v}}"></script>
+</body>
+</html>

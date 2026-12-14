@@ -78,12 +78,12 @@ async def start(m: Message, command: CommandObject, settings: Settings, sessionm
         row = ([B(text="👀 Показать пример", callback_data="demo")] if demo and not shared else []) + \
               [B(text="⭐ Тарифы и лимиты", callback_data="prem")]
         await m.answer("👇 Основные разделы — в меню под полем ввода. Скрыть его или открыть снова — кнопкой "
-                       "справа от строки ввода.", reply_markup=kb.main_menu())
+                       "справа от строки ввода.", reply_markup=kb.main_menu(settings.webapp_url))
         await m.answer(texts.welcome(rt, demo and not shared, gift),
                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[row]))
     elif not shared:
         await m.answer(texts.WELCOME_BACK.format(status=texts.plan_status(u, sub, settings.default_tz)),
-                       reply_markup=kb.main_menu())
+                       reply_markup=kb.main_menu(settings.webapp_url))
     if shared and arq is not None:  # конспекта этого видео ещё нет — делаем (по обычному лимиту)
         await _enqueue_summary(Origin.from_msg(m), settings, sessionmaker, arq, shared)
 
@@ -106,4 +106,4 @@ async def help_(m: Message, settings: Settings):
     extra = "\n/admin — панель владельца" if m.from_user.id in settings.owner_ids else ""
     username, _ = await referrals.bot_identity(m.bot)
     await m.answer(HELP.format(bot=username or "имя_бота") + extra + f"\n\nВерсия бота: {VERSION}",
-                   reply_markup=kb.main_menu())
+                   reply_markup=kb.main_menu(settings.webapp_url))
