@@ -3,6 +3,7 @@
 import html
 import json
 import logging
+import re
 import time
 from types import SimpleNamespace
 
@@ -10,7 +11,7 @@ from aiogram.utils.web_app import safe_parse_webapp_init_data
 from aiohttp import web
 from sqlalchemy import func, select
 
-from app import billing, downloads, library, limits, offers, plans, referrals, render, runtime, texts
+from app import billing, downloads, library, limits, offers, plans, referrals, render, runtime, texts, yt_connect
 from app import playlists as pl
 from app.config import Settings
 from app.db import repo
@@ -394,10 +395,38 @@ class Api:
         return web.json_response({
             "channels": [{"id": c.id, "title": c.title} for c in chans],
             "limit": cap,
+            "can_import": yt_connect.ready(self.s),     # /import подписок из YouTube работает, только если есть ключи Google
             "feed": [{"video_id": v.video_id, "title": v.title, "channel": c.title, "channel_id": c.id,
                       "published_at": v.published_at.isoformat() if v.published_at else None,
                       "thumb": thumb(v.video_id), "marks": _marks(marks.get(v.video_id, {}))} for v, c in feed],
         })
+
+    async def follow(self, request):
+        """Добавить канал из приложения: ссылка на канал, @имя или ссылка на любое его видео.
+        Добавляет фоновая задача (как в чате); карточка канала с последними видео придёт в чат."""
+        tg = await self.user(request)
+        text = str((await request.json()).get("text") or "").strip()[:500]
+        ref = extract_channel_ref(text)
+        if ref is None and re.fullmatch(r"@[\w.\-]{3,100}", text):
+            ref = f"https://www.youtube.com/{text}"
+        if ref is None and re.fullmatch(r"UC[\w-]{22}", text):
+            ref = f"https://www.youtube.com/channel/{text}"
+        vids = [] if ref else extract_video_ids(text)
+        if not ref and not vids:
+            return web.json_response({"ok": False, "reason": "bad", "message":
+                                      "Не похоже на YouTube-канал. Вставьте ссылку на канал, его @имя "
+                                      "или ссылку на любое его видео."})
+        async with self.sm() as s:
+            rt = await runtime.load(s, self.s)
+            plan = await plans.plan_for(s, self.s, tg.id, rt)
+            if await plans.channel_slots(s, plan, tg.id) == 0:
+                return web.json_response({"ok": False, "reason": "limit", "message": texts.channels_full(plan, rt)
+                                          .replace(" Подробнее: /premium", "").replace("в /channels", "здесь")})
+        status = await self.bot.send_message(tg.id, "🔎 Ищу канал…")
+        kw = {"channel_url": ref} if ref else {"video_id": vids[0]}
+        await self.arq.enqueue_job("follow_channel", user_id=tg.id, chat_id=tg.id,
+                                   status_message_id=status.message_id, **kw)
+        return web.json_response({"ok": True, "message": "Добавляю канал…"})
 
     async def unfollow(self, request):
         tg = await self.user(request)
@@ -467,6 +496,7 @@ def routes(api: Api) -> list:
         web.post("/api/video/{vid}/tag", api.tag_to_chat),
         web.post("/api/link", api.link),
         web.get("/api/channels", api.channels),
+        web.post("/api/channels", api.follow),
         web.delete("/api/channels/{cid}", api.unfollow),
         web.get("/api/playlists", api.playlists),
         web.post("/api/playlists", api.playlist_add),

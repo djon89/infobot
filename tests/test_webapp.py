@@ -303,3 +303,34 @@ async def test_library_title_falls_back_to_description(env):
     lib = await (await client.get("/api/library?filter=d", headers=H())).json()
     assert {i["video_id"]: i["title"] for i in lib["items"]}["onlyDownld1"] == "Настоящее название"
     assert (await (await client.get("/api/library?q=настоящее", headers=H())).json())["items"]
+
+
+async def test_follow_channel_from_app(env):
+    client, sm, arq, bot = env
+    r = await (await client.post("/api/channels", headers=H(), json={"text": "@veritasium"})).json()
+    assert r["ok"]
+    call = arq.enqueue_job.await_args
+    assert call.args == ("follow_channel",) and call.kwargs["channel_url"] == "https://www.youtube.com/@veritasium"
+    assert call.kwargs["chat_id"] == 2 and bot.send_message.await_args.args == (2, "🔎 Ищу канал…")
+
+    await client.post("/api/channels", headers=H(), json={"text": "https://www.youtube.com/channel/UC" + "b" * 22})
+    assert arq.enqueue_job.await_args.kwargs["channel_url"].endswith("/channel/UC" + "b" * 22)
+    await client.post("/api/channels", headers=H(), json={"text": "https://youtu.be/abcdefghijk"})
+    assert arq.enqueue_job.await_args.kwargs["video_id"] == "abcdefghijk"      # канал этого видео
+
+    r = await (await client.post("/api/channels", headers=H(), json={"text": "просто текст"})).json()
+    assert r["ok"] is False and r["reason"] == "bad"
+
+    from app.db import subs_repo as sr
+    from app.db.models import Channel
+    async with sm() as s:
+        for i in range(10):
+            cid = f"UC{i:022d}"
+            s.add(Channel(id=cid, title=f"Канал {i}"))
+            await s.flush()
+            await sr.follow(s, 2, cid, f"Канал {i}")
+        await s.commit()
+    jobs = arq.enqueue_job.await_count
+    r = await (await client.post("/api/channels", headers=H(), json={"text": "@another"})).json()
+    assert r["ok"] is False and r["reason"] == "limit" and "место закончилось" in r["message"]
+    assert arq.enqueue_job.await_count == jobs

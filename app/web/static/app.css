@@ -75,6 +75,25 @@ body.selecting main { padding-bottom: 200px; }
 .row .grow { flex: 1; min-width: 0; }
 .row .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .x { color: var(--danger); padding: 6px 8px; }
+
+/* каналы: список свёрнут в одну строку над лентой */
+.chanbox { background: var(--section); border-radius: var(--radius); margin-bottom: 12px; overflow: hidden; }
+.chanhead { display: flex; align-items: center; gap: 10px; width: 100%; padding: 12px 14px; text-align: left; }
+.chanhead .ic { font-size: 20px; }
+.chanhead .grow { flex: 1; min-width: 0; }
+.chanhead .addlink { color: var(--btn); font-weight: 600; font-size: 14px; white-space: nowrap; padding: 4px 2px; }
+.chanhead .chev { color: var(--hint); font-size: 22px; line-height: 1; transition: transform .15s; }
+.chanbox.open .chev { transform: rotate(90deg); }
+.chanbody { padding: 0 14px 10px; border-top: 1px solid rgba(127,127,127,.12); }
+.addch { display: flex; gap: 8px; margin-top: 12px; }
+.addch input { flex: 1; min-width: 0; border: 0; border-radius: 12px; padding: 11px 12px; font: inherit;
+  background: var(--bg2); color: var(--text); outline: none; }
+.addch button { padding: 0 14px; border-radius: 12px; background: var(--btn); color: var(--btn-text); font-weight: 600; }
+.addhint { margin: 6px 2px 4px; }
+.chanlist { margin-top: 6px; }
+.feedhead { margin: 4px 2px 10px; font-size: 16px; }
+.feedtip { text-align: center; margin: 14px 8px 0; }
+.howto p { margin: 6px 0; font-size: 14px; line-height: 1.45; }
 .seg { display: flex; background: var(--bg2); border-radius: 10px; padding: 3px; margin-top: 8px; }
 .seg button { flex: 1; padding: 7px 0; border-radius: 8px; font-size: 13px; }
 .seg button.on { background: var(--section); box-shadow: 0 1px 3px rgba(0,0,0,.12); font-weight: 600; }

@@ -216,26 +216,92 @@ async function markVideos(ids, key, value, quiet) {
   } catch (err) { toast(err.message); }
 }
 
-async function renderChannels(view) {
-  view.innerHTML = `<div class="empty">Загрузка…</div>`;
-  const data = await api("/api/channels");
-  if (!data.channels.length) {
-    view.innerHTML = `<div class="empty">📺 Вы пока не следите за каналами.<br>Вставьте сверху ссылку на YouTube-канал —
-      буду каждый день присылать сводку его новых видео, а здесь будет лента.</div>`;
-    return;
+async function renderChannels(view, append, cached) {
+  let data = cached ? state.chans : null;
+  if (!data) {
+    if (!append) { state.feedOffset = 0; if (!view.querySelector(".chanbox")) view.innerHTML = `<div class="empty">Загрузка…</div>`; }
+    data = await api(`/api/channels?offset=${state.feedOffset || 0}`);
+    state.feed = append ? (state.feed || []).concat(data.feed) : data.feed;
+    state.chans = data;
   }
-  const chans = data.channels.map((c) => `<div class="row"><div class="grow"><div class="name">${esc(c.title)}</div></div>
-    <button class="x" data-unfollow="${esc(c.id)}" aria-label="Отписаться">✕</button></div>`).join("");
-  view.innerHTML = `<div class="section"><h3>Каналы · ${data.channels.length}${data.limit ? " из " + data.limit : ""}</h3>${chans}</div>
-    <h3 style="margin:16px 2px 10px">Новые видео</h3>
-    ${data.feed.length ? `<div class="grid">${data.feed.map((v) => card(v, true)).join("")}</div>` : `<div class="empty">Новых видео пока нет.</div>`}`;
+  const n = data.channels.length;
+  const full = data.limit != null && n >= data.limit;
+  // список каналов свёрнут в одну строку; без каналов — сразу открыт, с полем «добавить»
+  const open = n === 0 || state.chansOpen;
+  const list = data.channels.map((c) => `<div class="row"><div class="grow"><div class="name">${esc(c.title)}</div></div>
+    <button class="x" data-unfollow="${esc(c.id)}" aria-label="Не следить">✕</button></div>`).join("");
+  const add = `<form class="addch" id="addCh" autocomplete="off">
+      <input id="addChIn" type="text" inputmode="url" placeholder="Ссылка на канал или @имя">
+      <button type="submit">Добавить</button></form>
+    <div class="hint addhint">${full ? `Место для каналов закончилось (${n} из ${data.limit}) — уберите ненужный ✕ или перейдите на Премиум.`
+      : "Откройте канал в YouTube → «Поделиться» → «Копировать ссылку» и вставьте сюда. Подойдёт и ссылка на любое видео канала."}</div>`;
+  const box = `<div class="chanbox${open ? " open" : ""}">
+      <button class="chanhead" id="chanHead"><span class="ic">📺</span>
+        <span class="grow"><b>Мои каналы</b> <span class="hint">${n}${data.limit != null ? " из " + data.limit : ""}</span></span>
+        ${n ? `<span class="addlink" id="chanAdd">＋ Добавить</span><span class="chev">›</span>` : ""}</button>
+      ${open ? `<div class="chanbody">${add}${list ? `<div class="chanlist">${list}</div>` : ""}</div>` : ""}</div>`;
+  const howto = `<div class="section howto"><h3>Как это работает</h3>
+      <p>Добавьте YouTube-каналы, которые смотрите. Здесь будет лента их новых видео (без Shorts), а раз в день бот
+      пришлёт в чат короткую сводку: что вышло и о чём.</p>
+      <p>Конспект или скачивание любого видео из ленты — одной кнопкой.${data.can_import ? ` Перенести все подписки
+      из своего YouTube можно командой <b>/import</b> в чате.` : ""}</p></div>`;
+  let feed;
+  if (!n) feed = howto;
+  else if (!state.feed.length) feed = `<div class="empty">Новых видео пока нет — они появятся, как только каналы что-то выпустят.</div>` + howto;
+  else feed = `<h3 class="feedhead">Новые видео с ваших каналов</h3><div class="grid">${state.feed.map((v) => card(v, true)).join("")}</div>`
+    + (data.feed.length >= 40 ? `<button class="more" id="moreFeed">Показать ещё</button>` : "")
+    + (state.feed.length < 6 ? `<div class="hint feedtip">Видео пока немного. Добавьте ещё каналы — «＋ Добавить» вверху — и лента станет живее.</div>` : "");
+  view.innerHTML = box + feed;
+
+  $("#chanHead", view).onclick = (e) => {
+    if (!n) return;
+    const wantAdd = !!e.target.closest("#chanAdd");
+    state.chansOpen = wantAdd ? true : !state.chansOpen;
+    renderChannels(view, false, true).then(() => { if (wantAdd) { const i = $("#addChIn"); if (i) i.focus(); } });
+  };
+  const form = $("#addCh", view);
+  if (form) form.onsubmit = (e) => { e.preventDefault(); addChannel(view, full); };
   view.querySelectorAll("[data-unfollow]").forEach((b) => {
     b.onclick = () => confirmThen("Больше не следить за этим каналом?", async () => {
       await api(`/api/channels/${encodeURIComponent(b.dataset.unfollow)}`, { method: "DELETE" });
       renderChannels(view);
     });
   });
+  const more = $("#moreFeed", view);
+  if (more) more.onclick = () => { state.feedOffset = (state.feedOffset || 0) + 40; renderChannels(view, true); };
   bindCards(view);
+}
+
+async function addChannel(view, full) {
+  const input = $("#addChIn");
+  const text = input.value.trim();
+  if (!text) { input.focus(); return; }
+  if (full) { premiumHint("Место для каналов закончилось. В Премиуме каналов больше."); return; }
+  try {
+    const before = state.chans ? state.chans.channels.length : 0;
+    const r = await api("/api/channels", { method: "POST", body: { text } });
+    if (!r.ok) {
+      haptic("warning");
+      if (r.reason === "limit") premiumHint(r.message); else toast(r.message);
+      return;
+    }
+    input.value = "";
+    haptic("success");
+    toast("🔎 Ищу канал…");
+    // канал добавляет фоновая задача — ждём, пока он появится в списке (обычно несколько секунд)
+    for (let i = 0; i < 12; i++) {
+      await new Promise((res) => setTimeout(res, 2000));
+      if (state.tab !== "channels") return;
+      const d = await api("/api/channels");
+      if (d.channels.length > before) {
+        const added = d.channels.find((c) => !state.chans.channels.some((o) => o.id === c.id));
+        toast(`✅ Канал «${added ? added.title : "новый"}» добавлен`);
+        renderChannels(view);
+        return;
+      }
+    }
+    toast("Ответ придёт в чат с ботом");
+  } catch (err) { toast(err.message); }
 }
 
 async function renderPlaylists(view) {
