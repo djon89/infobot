@@ -690,7 +690,7 @@ CARD_PREVIEW = LinkPreviewOptions(prefer_small_media=True)  # обложка в�
 
 
 async def _library_view(sessionmaker, user_id: int, flt: str = "a", page_no: int = 0, query: str | None = None):
-    flt = flt if flt in library.FILTERS else "a"  # «u» (непрочитанные) из старых сообщений — теперь просто все
+    flt = flt if flt in library.VIEWS else "a"  # «u» (непрочитанные) из старых сообщений — теперь просто все
     async with sessionmaker() as s:
         rows, counts, page_no, pages = await library.page(s, user_id, flt, page_no, query)
     return library.render(rows, counts, flt, page_no, pages, query)

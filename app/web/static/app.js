@@ -5,7 +5,8 @@ const $ = (sel, el = document) => el.querySelector(sel);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const ICON = { summary: "📝", transcript: "📄", download: "⬇️" };
 const MODES = { summary: "📝 Конспекты", download: "⬇️ Скачивать", both: "📝 + ⬇️" };
-const state = { tab: "library", filter: "a", page: 0, q: "", me: null, items: [], pages: 1 };
+const state = { tab: "library", filter: "a", page: 0, q: "", me: null, items: [], pages: 1, sel: null, dirty: false };
+const VIEWS = [["a", "Все"], ["n", "🆕 Новые"], ["s", "📝 Конспекты"], ["d", "⬇️ Скачанные"], ["t", "📄 Тексты"], ["z", "🗄 Архив"]];
 
 // ---------- связь с сервером ----------
 async function api(path, opts = {}) {
@@ -23,13 +24,15 @@ async function api(path, opts = {}) {
 function haptic(kind) { try { tg && tg.HapticFeedback.notificationOccurred(kind); } catch (e) { /* нет — не важно */ } }
 
 let toastTimer = null;
-function toast(text, withChat) {
+function toast(text, action) {
+  // action: true — кнопка «В чат»; {label, fn} — своя кнопка (например, «Отменить»)
   const el = $("#toast");
-  el.innerHTML = `<span style="flex:1">${esc(text)}</span>` + (withChat ? `<button id="toChat">В чат</button>` : "");
+  const act = action === true ? { label: "В чат", fn: () => tg && tg.close() } : action;
+  el.innerHTML = `<span style="flex:1">${esc(text)}</span>` + (act ? `<button id="toastAct">${esc(act.label)}</button>` : "");
   el.hidden = false;
-  if (withChat) $("#toChat").onclick = () => tg ? tg.close() : null;
+  if (act) $("#toastAct").onclick = () => { el.hidden = true; act.fn(); };
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, 4500);
+  toastTimer = setTimeout(() => { el.hidden = true; }, act && act !== true ? 6000 : 4500);
 }
 
 function sheet(html, bind) {
@@ -55,23 +58,46 @@ function ts(t) {
 function openLink(url) { if (tg) tg.openLink(url); else window.open(url, "_blank"); }
 
 // ---------- карточки видео ----------
-function badges(marks) {
-  return Object.keys(ICON).filter((k) => k in (marks || {})).map((k) => `<span class="badge">${ICON[k]}</span>`).join("");
+function statusLine(marks, st) {
+  marks = marks || {};
+  const out = [];
+  if ("summary" in marks) out.push(`<span>📝 конспект</span>`);
+  if ("download" in marks) out.push(`<span>⬇️ ${esc(marks.download || "скачано")}</span>`);
+  if ("transcript" in marks) out.push(`<span>📄 текст</span>`);
+  if (st && st.read) out.push(`<span class="done">📖 прочитано</span>`);
+  if (st && st.watched) out.push(`<span class="done">👁 просмотрено</span>`);
+  return out.length ? `<div class="st">${out.join("")}</div>` : "";
 }
 function card(v, quick) {
   const bg = v.thumb ? `style="background-image:url('${esc(v.thumb)}')"` : "";
-  return `<div class="card" data-vid="${esc(v.video_id)}">
-    <div class="thumb" ${bg}><div class="badges">${badges(v.marks)}</div></div>
+  const st = v.state || {};
+  const seen = st.read || st.watched;
+  const picked = state.sel && state.sel.has(v.video_id);
+  return `<div class="card${seen ? " seen" : ""}${picked ? " picked" : ""}" data-vid="${esc(v.video_id)}">
+    <div class="thumb" ${bg}>${seen ? `<span class="seenmark">✓</span>` : ""}${state.sel ? `<span class="check">${picked ? "✓" : ""}</span>` : ""}</div>
     <div class="meta"><div class="title">${esc(v.title)}</div>
-      <div class="sub">${esc(v.author || v.channel || "")}${v.published_at ? " · " + when(v.published_at) : ""}</div></div>
+      <div class="sub">${esc(v.author || v.channel || "")}${v.published_at ? " · " + when(v.published_at) : ""}</div>
+      ${quick ? "" : statusLine(v.marks, v.state)}</div>
     ${quick ? `<div class="quick"><button data-act="summary">📝 Конспект</button><button data-act="download">⬇️ Скачать</button></div>` : ""}
   </div>`;
 }
-function bindCards(root) {
+function bindCards(root, selectable) {
   root.querySelectorAll(".card").forEach((c) => {
+    let pressTimer = null, longPressed = false;
+    if (selectable) {
+      const cancel = () => clearTimeout(pressTimer);
+      c.addEventListener("pointerdown", () => {
+        longPressed = false;
+        pressTimer = setTimeout(() => { longPressed = true; haptic("success"); startSelect(c.dataset.vid); }, 550);
+      });
+      ["pointerup", "pointerleave", "pointercancel", "scroll"].forEach((ev) => c.addEventListener(ev, cancel));
+      c.addEventListener("contextmenu", (e) => e.preventDefault());
+    }
     c.onclick = (e) => {
+      if (longPressed) { longPressed = false; return; }
       const act = e.target.closest("[data-act]");
       if (act) { e.stopPropagation(); doAction(c.dataset.vid, act.dataset.act, "d"); return; }
+      if (selectable && state.sel) { toggleSelect(c.dataset.vid); return; }
       openVideo(c.dataset.vid);
     };
   });
@@ -92,29 +118,105 @@ async function render() {
 }
 
 async function renderLibrary(view, append) {
-  if (!append) { state.page = 0; view.innerHTML = `<div class="empty">Загрузка…</div>`; }
+  if (!append) { state.page = 0; if (!view.querySelector(".grid")) view.innerHTML = `<div class="empty">Загрузка…</div>`; }
   const q = encodeURIComponent(state.q);
   const data = await api(`/api/library?filter=${state.filter}&page=${state.page}&q=${q}`);
   state.items = append ? state.items.concat(data.items) : data.items;
   state.pages = data.pages;
+  state.counts = data.counts;
   const c = data.counts;
-  const chips = [["a", "Все", c.a], ["s", "📝 Конспекты", c.s], ["d", "⬇️ Скачанные", c.d], ["t", "📄 Тексты", c.t]]
-    .map(([k, label, n]) => `<button class="chip ${state.filter === k ? "on" : ""}" data-f="${k}">${label} ${n || 0}</button>`).join("");
-  if (!c.a) {
+  if (!c.a && !c.z) {
+    endSelect(true);
     view.innerHTML = `<div class="empty">📚 Библиотека пока пуста.<br>Вставьте сверху ссылку на видео — сделаю конспект,
       текст или скачаю. Всё, что вы получаете, собирается здесь.</div>`;
     return;
   }
+  const chips = VIEWS.filter(([k]) => k !== "z" || c.z || state.filter === "z")
+    .map(([k, label]) => `<button class="chip ${state.filter === k ? "on" : ""}" data-f="${k}">${label} ${c[k] || 0}</button>`).join("");
+  const emptyText = { n: "Все видео прочитаны или просмотрены 👍", z: "В архиве пусто. Ненужное из библиотеки можно убрать сюда — «Выбрать»." }[state.filter] || "Здесь пока пусто.";
   view.innerHTML = `<div class="chips">${chips}</div>`
+    + `<div class="libbar"><span class="hint">${state.filter === "z" ? "🗄 Архив — скрыто из библиотеки" : state.filter === "n" ? "Не прочитано и не просмотрено" : ""}</span>
+        ${state.items.length ? `<button class="selbtn" id="selBtn">${state.sel ? "Отмена" : "☑️ Выбрать"}</button>` : ""}</div>`
     + (state.q ? `<div class="hint" style="margin-bottom:8px">Поиск: «${esc(state.q)}» · <a href="#" id="clearQ">сбросить</a></div>` : "")
-    + (state.items.length ? `<div class="grid">${state.items.map((v) => card(v)).join("")}</div>` : `<div class="empty">Ничего не нашлось.</div>`)
+    + (state.items.length ? `<div class="grid">${state.items.map((v) => card(v)).join("")}</div>` : `<div class="empty">${state.q ? "Ничего не нашлось." : emptyText}</div>`)
     + (state.page + 1 < state.pages ? `<button class="more" id="more">Показать ещё</button>` : "");
-  view.querySelectorAll("[data-f]").forEach((b) => { b.onclick = () => { state.filter = b.dataset.f; renderLibrary(view); }; });
+  view.querySelectorAll("[data-f]").forEach((b) => { b.onclick = () => { state.filter = b.dataset.f; endSelect(true); renderLibrary(view); }; });
   const clear = $("#clearQ", view);
   if (clear) clear.onclick = (e) => { e.preventDefault(); state.q = ""; $("#linkInput").value = ""; renderLibrary(view); };
   const more = $("#more", view);
   if (more) more.onclick = () => { state.page += 1; renderLibrary(view, true); };
-  bindCards(view);
+  const sel = $("#selBtn", view);
+  if (sel) sel.onclick = () => state.sel ? endSelect() : startSelect();
+  bindCards(view, true);
+  selectBar();
+}
+
+// ---------- выбор нескольких видео: прочитано, просмотрено, в архив ----------
+function startSelect(vid) {
+  if (!state.sel) state.sel = new Set();
+  if (vid) state.sel.add(vid);
+  redrawCards();
+}
+function endSelect(quiet) {
+  state.sel = null;
+  if (!quiet) redrawCards();
+  selectBar();
+}
+function toggleSelect(vid) {
+  if (state.sel.has(vid)) state.sel.delete(vid); else state.sel.add(vid);
+  redrawCards();
+}
+function redrawCards() {
+  const grid = $("#view .grid");
+  if (grid) { grid.innerHTML = state.items.map((v) => card(v)).join(""); bindCards(grid, true); }
+  const btn = $("#selBtn");
+  if (btn) btn.textContent = state.sel ? "Отмена" : "☑️ Выбрать";
+  selectBar();
+}
+function selectBar() {
+  const bar = $("#selbar");
+  document.body.classList.toggle("selecting", !!state.sel && state.tab === "library");
+  if (!state.sel || state.tab !== "library") { bar.hidden = true; return; }
+  const n = state.sel.size;
+  const inArchive = state.filter === "z";
+  bar.innerHTML = `<div class="selhead"><b>${n ? "Выбрано: " + n : "Выберите видео"}</b>
+      <button id="selAll">${n === state.items.length ? "Снять все" : "Все"}</button></div>
+    <div class="selacts">${inArchive
+      ? `<button data-st="archived:0" ${n ? "" : "disabled"}>↩️ Вернуть в библиотеку</button>`
+      : `<button data-st="read:1" ${n ? "" : "disabled"}>📖 Прочитано</button>
+         <button data-st="watched:1" ${n ? "" : "disabled"}>👁 Просмотрено</button>
+         <button data-st="archived:1" class="arch" ${n ? "" : "disabled"}>🗄 В архив</button>`}</div>`;
+  bar.hidden = false;
+  $("#selAll", bar).onclick = () => {
+    if (state.sel.size === state.items.length) state.sel.clear(); else state.items.forEach((v) => state.sel.add(v.video_id));
+    redrawCards();
+  };
+  bar.querySelectorAll("[data-st]").forEach((b) => {
+    b.onclick = () => {
+      const [key, val] = b.dataset.st.split(":");
+      markVideos([...state.sel], key, val === "1");
+    };
+  });
+}
+
+const STATE_DONE = { "read:true": "Отмечено прочитанным", "watched:true": "Отмечено просмотренным",
+  "archived:true": "Убрано в архив", "archived:false": "Возвращено в библиотеку", "read:false": "Отметка снята",
+  "watched:false": "Отметка снята" };
+
+async function markVideos(ids, key, value, quiet) {
+  if (!ids.length) return;
+  try {
+    await api("/api/library/state", { method: "POST", body: { video_ids: ids, [key]: value } });
+    haptic("success");
+    state.dirty = true;
+    if (current && current.state && ids.includes(current.video_id)) { current.state[key] = value; drawMarks(current); }
+    if (!quiet) {
+      const n = ids.length > 1 ? ` · ${ids.length}` : "";
+      const undo = key === "archived" ? { label: "Отменить", fn: () => markVideos(ids, key, !value) } : null;
+      toast(STATE_DONE[`${key}:${value}`] + n, undo);
+    }
+    if (state.tab === "library" && $("#page").hidden) { endSelect(true); renderLibrary($("#view")); }
+  } catch (err) { toast(err.message); }
 }
 
 async function renderChannels(view) {
@@ -214,7 +316,8 @@ function hsize(n, exact) {
   return (exact ? "" : "~") + v;
 }
 function tile(id, icon, label, sub, primary) {
-  return `<button class="tile${primary ? " primary" : ""}" id="${id}"><span class="ic">${icon}</span>
+  const cls = primary === true ? " primary" : primary ? " " + primary : "";
+  return `<button class="tile${cls}" id="${id}"><span class="ic">${icon}</span>
     <span class="tx"><b>${esc(label)}</b>${sub ? `<small>${esc(sub)}</small>` : ""}</span></button>`;
 }
 function dlSub(v) {
@@ -249,9 +352,13 @@ function renderVideo(page, v) {
   if (v.summary_html) status.push(`<span class="chip">📝 Конспект есть</span>`);
   if (v.marks && "transcript" in v.marks) status.push(`<span class="chip">📄 Текст есть</span>`);
   const tiles = [];
-  if (d && d.ready) tiles.push(tile("tResend", "📨", d.audio ? "Звук в чат" : "Видео в чат", "Уже скачано · придёт сразу", true));
+  const si = v.summary_info;
+  if (v.can_summary && v.summary_html) {
+    tiles.push(tile("tRead", "📝", "Конспект", `Читать ↓${si ? " · " + si.minutes + " мин" : ""}`, true));
+  }
+  if (d && d.ready) tiles.push(tile("tResend", "📨", d.audio ? "Звук в чат" : "Видео в чат", "Уже скачано · придёт сразу", v.summary_html ? "ok" : true));
   if (v.can_summary) {
-    if (v.summary_html) tiles.push(tile("tRead", "📝", "Конспект", "Читать ниже ↓"));
+    if (v.summary_html) { /* плитка «Конспект» уже первая */ }
     else tiles.push(tile("tSummary", "📝", v.summary_ready ? "Получить конспект" : "Сделать конспект",
       v.summary_ready ? "Готов · придёт сразу" : "Придёт в чат", !(d && d.ready)));
   }
@@ -261,16 +368,22 @@ function renderVideo(page, v) {
   if (v.tag) tiles.push(tile("tTag", "🔖", v.tag, "Всё по видео в чате"));
   let summary = "";
   if (v.summary_html) {
-    summary = `<div class="sumwrap" id="sum">`
-      + (v.short_html ? `<div class="seg"><button class="on" data-sv="full">Полный конспект</button><button data-sv="short">⚡ Коротко</button></div>` : "")
-      + `<article class="sum" id="sumBody">${v.summary_html}</article></div>`;
+    const facts = ["сделан ботом по тексту видео"];
+    if (si && si.ideas) facts.push(`${si.ideas} ${plural(si.ideas, "идея", "идеи", "идей")}`);
+    if (si) facts.push(`~${si.minutes} мин чтения`);
+    summary = `<section class="sumwrap" id="sum">
+      <div class="sumhead"><div class="kicker">📝 Конспект видео</div><div class="facts">${facts.join(" · ")}</div>
+        ${v.short_html ? `<div class="seg"><button class="on" data-sv="full">Полный</button><button data-sv="short">⚡ Коротко</button></div>` : ""}</div>
+      <article class="sum" id="sumBody">${v.summary_html}</article>
+      ${v.state ? `<div class="sumend" id="sumEnd"></div>` : ""}</section>`;
   } else if (!v.can_summary) {
     summary = `<div class="section hint">Для видео с ${esc(v.site)} делаю только скачивание — конспекты пока для YouTube.</div>`;
   }
   page.innerHTML = (v.thumb ? `<div class="hero" style="background-image:url('${esc(v.thumb.replace("mqdefault", "hqdefault"))}')"></div>` : "")
     + `<div class="head"><h1>${esc(v.title)}</h1><div class="hint">${esc(v.author || "")}${v.author ? " · " : ""}${esc(v.site)}</div>
        ${status.length ? `<div class="status">${status.join("")}</div>` : ""}</div>
-       <div class="tiles">${tiles.join("")}</div>${summary}`;
+       <div class="tiles">${tiles.join("")}</div>
+       ${v.state ? `<div class="mymarks" id="myMarks"></div>` : ""}${summary}`;
   const on = (id, fn) => { const el = $("#" + id, page); if (el) el.onclick = fn; };
   on("tResend", () => resend(v));
   on("tRead", () => { const s = $("#sum", page); if (s) page.scrollTo({ top: s.offsetTop - 8, behavior: "smooth" }); });
@@ -279,6 +392,7 @@ function renderVideo(page, v) {
   on("tText", () => doAction(vid, "transcript", "d"));
   on("tOrig", () => openLink(v.url));
   on("tTag", () => sendTag(v));
+  drawMarks(v);
   page.querySelectorAll("[data-sv]").forEach((b) => {
     b.onclick = () => {
       page.querySelectorAll("[data-sv]").forEach((x) => x.classList.toggle("on", x === b));
@@ -290,6 +404,46 @@ function renderVideo(page, v) {
     const a = e.target.closest("a[href]");
     if (a) { e.preventDefault(); openLink(a.href); }
   };
+}
+
+function plural(n, one, few, many) {
+  const m10 = n % 10, m100 = n % 100;
+  return m10 === 1 && m100 !== 11 ? one : m10 >= 2 && m10 <= 4 && (m100 < 10 || m100 >= 20) ? few : many;
+}
+
+// «Мои отметки» под кнопками и в конце конспекта: прочитано, просмотрено, архив
+function drawMarks(v) {
+  const st = v.state;
+  if (!st) return;
+  const pill = (key, on, offText, onText) =>
+    `<button class="pill${on ? " on" : ""}" data-mk="${key}">${on ? onText : offText}</button>`;
+  const box = $("#myMarks");
+  if (box) {
+    box.innerHTML = `<span class="hint">Мои отметки:</span>`
+      + (v.summary_html ? pill("read", st.read, "📖 Прочитано", "✓ Прочитано") : "")
+      + pill("watched", st.watched, "👁 Просмотрено", "✓ Просмотрено")
+      + pill("archived", st.archived, "🗄 В архив", "🗄 В архиве · вернуть");
+  }
+  const end = $("#sumEnd");
+  if (end) {
+    end.innerHTML = st.read
+      ? `<div class="hint">✓ Конспект прочитан</div>${st.archived ? "" : `<button class="btn ghost" data-mk="archived">🗄 Убрать в архив</button>`}`
+      : `<button class="btn" data-mk="read">📖 Отметить прочитанным</button>
+         ${st.archived ? "" : `<button class="btn ghost" data-mk="read+archived">🗄 Прочитано — убрать в архив</button>`}`;
+  }
+  document.querySelectorAll("#page [data-mk]").forEach((b) => {
+    b.onclick = async () => {
+      const keys = b.dataset.mk.split("+");
+      const value = keys.length > 1 ? true : !st[keys[0]];
+      for (const k of keys) {
+        await markVideos([v.video_id], k, value, keys.length > 1 || k !== keys[keys.length - 1]);
+        st[k] = value;
+      }
+      if (keys.length > 1) toast("Прочитано и убрано в архив", { label: "Отменить", fn: async () => {
+        await markVideos([v.video_id], "archived", false, true); st.archived = false; drawMarks(v); } });
+      drawMarks(v);
+    };
+  });
 }
 
 async function pollSizes(v) {
@@ -342,6 +496,7 @@ function closePage() {
   current = null;
   $("#page").hidden = true;
   if (tg) tg.BackButton.hide();
+  if (state.dirty && state.tab === "library") { state.dirty = false; renderLibrary($("#view")); }
 }
 
 function chooseQuality(v) {
@@ -425,7 +580,7 @@ function start() {
     try { if (tg.disableVerticalSwipes) tg.disableVerticalSwipes(); } catch (e) { /* старый Telegram */ }
     tg.BackButton.onClick(() => { if (!$("#sheet").hidden) closeSheet(); else closePage(); });
   }
-  document.querySelectorAll(".tabs button").forEach((b) => { b.onclick = () => { state.tab = b.dataset.tab; closePage(); render(); }; });
+  document.querySelectorAll(".tabs button").forEach((b) => { b.onclick = () => { state.tab = b.dataset.tab; endSelect(true); closePage(); render(); }; });
   $("#linkForm").addEventListener("submit", onLink);
   const startParam = tg && tg.initDataUnsafe ? tg.initDataUnsafe.start_param : "";
   if (startParam && startParam.startsWith("v_")) openVideo(startParam.slice(2));

@@ -99,6 +99,41 @@ async def test_library_history_icons_tags_and_filters(env):
     assert "10 видео" in c.message.edit_text.await_args.args[0]
 
 
+async def test_library_read_watched_archive(env):
+    """Свои отметки: 📖 прочитано и 👁 просмотрено убирают из «Новых», 🗄 архив — из всех списков, кроме «Архива».
+    Если с видео снова что-то сделать — оно возвращается из архива."""
+    sm = env["sessionmaker"]
+    async with sm() as s:
+        assert await lib.set_state(s, 1, "v0000000001", read=True)
+        assert await lib.set_state(s, 1, "v0000000002", watched=True)
+        assert await lib.set_state(s, 1, "v0000000003", archived=True, read=True)
+        assert not await lib.set_state(s, 1, "nosuchvideo", archived=True)      # не в библиотеке — нечего отмечать
+        await s.commit()
+        rows, counts, *_ = await lib.page(s, 1, "a")
+        assert counts == {"a": 9, "n": 7, "s": 9, "d": 0, "t": 0, "z": 1}
+        rows, *_ = await lib.page(s, 1, "z")
+        assert [it.video_id for it, *_ in rows] == ["v0000000003"]
+        rows, *_ = await lib.page(s, 1, "n", size=20)
+        assert {"v0000000001", "v0000000002", "v0000000003"}.isdisjoint(it.video_id for it, *_ in rows)
+        st = await lib.states_for(s, 1, ["v0000000001", "v0000000002", "v0000000003", "v0000000004"])
+        assert st["v0000000003"] == {"read": True, "watched": False, "archived": True}
+        assert st["v0000000004"] == {"read": False, "watched": False, "archived": False}
+        await lib.mark(s, 1, "v0000000003", "download", "720p")                # снова скачал — из архива вернулось
+        await s.commit()
+        assert (await lib.states_for(s, 1, ["v0000000003"]))["v0000000003"]["archived"] is False
+        await lib.set_state(s, 1, "v0000000005", archived=True)
+        await s.commit()
+    m = _msg()
+    await handlers.library_cmd(m, sm)
+    text, kw = m.answer.await_args.args[0], m.answer.await_args.kwargs
+    cbs = [b.callback_data for row in kw["reply_markup"].inline_keyboard for b in row]
+    assert "9 видео" in text and "Видео 5" not in text and "lib:z:0" in cbs     # в чате архив — отдельной кнопкой
+    c = cb("lib:z:0")
+    await handlers.library_cb(c, sm)
+    t = c.message.edit_text.await_args.args[0]
+    assert "🗄 архив (1)" in t and "Видео 5" in t
+
+
 async def test_library_search(env):
     async with env["sessionmaker"]() as s:
         (await s.get(Video, "v0000000004")).title = "Как устроена ПАМЯТЬ"

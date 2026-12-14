@@ -438,3 +438,13 @@ class PlaylistItem(Base):
     need_download: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     done_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class LibraryState(Base):
+    """Отметки человека о видео в библиотеке: просмотрено и в архиве (убрано из списка, но не удалено).
+    «Прочитано» (конспект) — LibraryItem.read_at. Отдельная таблица: колонки в старые таблицы без миграций не добавить."""
+    __tablename__ = "library_state"
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), primary_key=True)
+    video_id: Mapped[str] = mapped_column(String(16), ForeignKey("videos.id"), primary_key=True)
+    watched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)

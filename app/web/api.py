@@ -1,6 +1,7 @@
 """API приложения внутри Telegram. Каждый запрос подписан Telegram (заголовок X-Init-Data) — из подписи берём,
 кто это; чужие данные не видны. Ответы — JSON."""
 import html
+import json
 import logging
 import time
 from types import SimpleNamespace
@@ -49,6 +50,19 @@ def check_init_data(init_data: str, token: str, now: float | None = None) -> dic
 
 def thumb(video_id: str) -> str | None:
     return None if platforms.is_ext(video_id) else f"https://i.ytimg.com/vi/{video_id}/mqdefault.jpg"
+
+
+def _title(v, ex) -> str:
+    """Название видео; у скачанного без конспекта в videos могло остаться только его номер — берём из описания."""
+    if v is not None and v.title and v.title != v.id:
+        return v.title
+    return (ex and ex.title) or "Видео"
+
+
+def _read_minutes(d: dict) -> int:
+    """Сколько минут читать конспект целиком (≈180 слов в минуту)."""
+    words = len(json.dumps(d, ensure_ascii=False).split())
+    return max(1, round(words / 180))
 
 
 def _marks(m: dict) -> dict:
@@ -139,13 +153,14 @@ class Api:
     async def library(self, request):
         tg = await self.user(request)
         flt = request.query.get("filter", "a")
-        flt = flt if flt in library.FILTERS else "a"
+        flt = flt if flt in library.VIEWS else "a"
         page = int(request.query.get("page", "0") or 0)
         q = (request.query.get("q") or "").strip()[:100] or None
         async with self.sm() as s:
             rows, counts, page, pages = await library.page(s, tg.id, flt, page, q, size=LIBRARY_PAGE)
-        items = [{"video_id": it.video_id, "title": v.title, "author": v.author or (ex.author if ex else None),
-                  "thumb": thumb(it.video_id), "marks": _marks(m), "read": bool(it.read_at),
+            states = await library.states_for(s, tg.id, [it.video_id for it, *_ in rows])
+        items = [{"video_id": it.video_id, "title": _title(v, ex), "author": v.author or (ex.author if ex else None),
+                  "thumb": thumb(it.video_id), "marks": _marks(m), "state": states[it.video_id],
                   "added_at": it.added_at.isoformat() if it.added_at else None, "tag": tg_}
                  for it, v, ex, m, tg_ in rows]
         return web.json_response({"items": items, "counts": counts, "page": page, "pages": pages})
@@ -170,7 +185,7 @@ class Api:
                     ex = SimpleNamespace(title=fv.title, author=ch.title if ch else None)
                 summary = load_summary(v.summary if v else None)
                 mine = await library.has(s, tg.id, vid, "summary")
-                info = {"video_id": vid, "title": (v and v.title != vid and v.title) or (ex and ex.title) or "Видео",
+                info = {"video_id": vid, "title": _title(v, ex),
                         "author": (v and v.author) or (ex and ex.author), "url": f"https://www.youtube.com/watch?v={vid}",
                         "site": "YouTube", "thumb": thumb(vid), "can_summary": True,
                         # готовый конспект показываем тем, у кого он в библиотеке (иначе — по обычному лимиту в чате)
@@ -179,17 +194,36 @@ class Api:
             plan = await plans.plan_for(s, self.s, tg.id)
             hd = plan.max_quality is not None and bool(await limits.hd_left(s, tg.id))
             ready = await downloads.ready_files(s, vid)
+            in_lib = await library.by_video(s, tg.id, vid) is not None
+            state = (await library.states_for(s, tg.id, [vid]))[vid] if in_lib else None
             got = await downloads.last_download(s, tg.id, vid, marks.get("download"))
             tag = None if platforms.is_ext(vid) else await library.tag_for(s, tg.id, vid, create=False)
             quals, pending = await self._qualities(s, tg.id, vid, plan, hd, ready)
         if info["summary"]:   # конспект — в том же виде, что в чате
             info["summary_html"] = render.summary_web(vid, info["summary"])
             info["short_html"] = render.short_web(vid, info["summary"])
+            info["summary_info"] = {"ideas": len(info["summary"].get("ideas") or []),
+                                    "minutes": _read_minutes(info["summary"])}
         f = ready.get(got) if got else None
-        info.update({"marks": _marks(marks), "tag": tag, "qualities": quals, "sizes_pending": pending,
+        info.update({"marks": _marks(marks), "tag": tag, "state": state, "qualities": quals, "sizes_pending": pending,
                      "downloaded": {"quality": got, "label": QUALITY_LABELS.get(got, got), "ready": f is not None,
                                     "size": f.size if f else None, "audio": got == "audio"} if got else None})
         return web.json_response(info)
+
+    async def library_state(self, request):
+        """Отметки «📖 прочитано», «👁 просмотрено», «🗄 в архив» — сразу для одного или нескольких видео.
+        Тело: {"video_ids": [...], "read"/"watched"/"archived": true|false}."""
+        tg = await self.user(request)
+        body = await request.json() if request.can_read_body else {}
+        ids = body.get("video_ids")
+        flags = {k: body[k] for k in ("read", "watched", "archived") if isinstance(body.get(k), bool)}
+        if not isinstance(ids, list) or not ids or len(ids) > 200 or not flags \
+                or not all(isinstance(v, str) and len(v) <= 16 for v in ids):
+            raise web.HTTPBadRequest(text="bad state")
+        async with self.sm() as s:
+            done = [v for v in dict.fromkeys(ids) if await library.set_state(s, tg.id, v, **flags)]
+            await s.commit()
+        return web.json_response({"ok": True, "count": len(done)})
 
     async def _qualities(self, s, user_id: int, vid: str, plan, hd: bool, ready: dict) -> tuple[list, bool]:
         """Качества для кнопки «Скачать», как в чате: размер (точный у готового файла, примерный «~» по проверке
@@ -425,6 +459,7 @@ def routes(api: Api) -> list:
         web.get("/api/me", api.me),
         web.post("/api/invoice/{product}", api.invoice),
         web.get("/api/library", api.library),
+        web.post("/api/library/state", api.library_state),
         web.get("/api/video/{vid}", api.video),
         web.post("/api/video/{vid}/action", api.action),
         web.get("/api/video/{vid}/sizes", api.sizes),

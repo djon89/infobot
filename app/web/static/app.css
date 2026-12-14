@@ -47,6 +47,27 @@ main { padding: 4px 12px 96px; }
   overflow: hidden; }
 .card .sub { color: var(--hint); font-size: 12px; margin-top: 3px; white-space: nowrap; overflow: hidden;
   text-overflow: ellipsis; }
+.card .st { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.card .st span { font-size: 11px; padding: 2px 6px; border-radius: 6px; background: var(--bg2); white-space: nowrap; }
+.card .st span.done { background: rgba(52,199,89,.16); color: #1f8f3a; }
+.card.seen .thumb { opacity: .55; }
+.seenmark { position: absolute; right: 6px; bottom: 6px; width: 24px; height: 24px; border-radius: 50%; display: grid;
+  place-items: center; background: #34c759; color: #fff; font-weight: 700; font-size: 14px; }
+.check { position: absolute; left: 8px; top: 8px; width: 26px; height: 26px; border-radius: 50%; display: grid;
+  place-items: center; border: 2px solid #fff; background: rgba(0,0,0,.35); color: #fff; font-weight: 700; }
+.card.picked { outline: 3px solid var(--btn); outline-offset: -3px; }
+.card.picked .check { background: var(--btn); border-color: var(--btn); }
+.libbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: -2px 0 10px; min-height: 30px; }
+.selbtn { padding: 6px 12px; border-radius: 999px; background: var(--section); font-size: 14px; font-weight: 600; color: var(--btn); }
+.selbar { position: fixed; left: 8px; right: 8px; bottom: calc(64px + env(safe-area-inset-bottom)); z-index: 7;
+  background: var(--section); border-radius: 16px; padding: 10px 12px 12px; box-shadow: 0 6px 24px rgba(0,0,0,.18); }
+.selhead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.selhead button { color: var(--btn); font-weight: 600; }
+.selacts { display: flex; gap: 6px; }
+.selacts button { flex: 1; padding: 10px 4px; border-radius: 10px; background: var(--bg2); font-size: 13px; font-weight: 600; }
+.selacts button.arch { background: var(--btn); color: var(--btn-text); }
+.selacts button:disabled { opacity: .45; }
+body.selecting main { padding-bottom: 200px; }
 .card .quick { display: flex; gap: 6px; padding: 0 10px 10px; }
 .quick button { flex: 1; background: var(--bg2); border-radius: 10px; padding: 7px 0; font-size: 13px; }
 
@@ -93,12 +114,25 @@ main { padding: 4px 12px 96px; }
 .tile.primary { background: var(--btn); color: var(--btn-text); border-color: transparent;
   box-shadow: 0 2px 8px rgba(42,122,226,.28); }
 .tile.primary small { color: var(--btn-text); opacity: .85; }
+.tile.ok { background: rgba(52,199,89,.14); border-color: rgba(52,199,89,.35); }
 
-/* конспект — как rich-сообщение в чате */
-.sumwrap { padding: 6px 14px 0; }
-.sumwrap .seg { margin: 0 0 10px; background: var(--section); }
-.sumwrap .seg button.on { background: var(--btn); color: var(--btn-text); }
-.sum { background: var(--section); border-radius: var(--radius); padding: 16px 14px; line-height: 1.5; }
+/* мои отметки: прочитано, просмотрено, архив */
+.mymarks { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 14px 8px; }
+.pill { padding: 6px 11px; border-radius: 999px; background: var(--section); border: 1px solid rgba(127,127,127,.22);
+  font-size: 13px; }
+.pill.on { background: rgba(52,199,89,.16); border-color: transparent; color: #1f8f3a; font-weight: 600; }
+
+/* конспект — как rich-сообщение в чате; сверху — явная шапка «Конспект видео», чтобы не путать с описанием */
+.sumwrap { margin: 14px 14px 0; border-radius: var(--radius); overflow: hidden; background: var(--section);
+  border: 1px solid rgba(42,122,226,.25); scroll-margin-top: 8px; }
+.sumhead { padding: 14px 14px 12px; background: linear-gradient(180deg, rgba(42,122,226,.14), rgba(42,122,226,.04)); }
+.sumhead .kicker { font-size: 13px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--btn); }
+.sumhead .facts { font-size: 12px; color: var(--hint); margin-top: 3px; }
+.sumhead .seg { margin: 10px 0 0; background: rgba(127,127,127,.12); }
+.sumhead .seg button.on { background: var(--btn); color: var(--btn-text); }
+.sum { padding: 14px; line-height: 1.5; }
+.sumend { padding: 0 14px 14px; }
+.sumend .hint { text-align: center; padding: 6px 0 2px; }
 .sum h2 { font-size: 20px; line-height: 1.3; margin: 0 0 8px; }
 .sum h3 { font-size: 17px; margin: 22px 0 8px; }
 .sum p { margin: 8px 0; }

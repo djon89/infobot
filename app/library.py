@@ -6,6 +6,9 @@
 
 Что человек делал с видео, хранится отметками (LibraryMark). Видео без единой отметки (например, скачивание
 не получилось) в списке не показывается.
+
+Свои отметки человек ставит сам: 📖 прочитано (LibraryItem.read_at), 👁 просмотрено и 🗄 в архиве (LibraryState).
+Архив убирает видео из всех списков, кроме «Архива»; если с видео снова что-то сделать — оно возвращается.
 """
 import html
 import re
@@ -14,13 +17,14 @@ from aiogram.types import InlineKeyboardButton as B
 from aiogram.types import InlineKeyboardMarkup
 from sqlalchemy import exists, func, select
 
-from app.db.models import BotMeta, LibraryItem, LibraryMark, Video, VideoExtra, utcnow
+from app.db.models import BotMeta, LibraryItem, LibraryMark, LibraryState, Video, VideoExtra, utcnow
 
 PAGE = 6
 KINDS = ("summary", "transcript", "download")
 ICONS = {"summary": "📝", "transcript": "📄", "download": "⬇️"}
 WORDS = {"summary": "конспект", "transcript": "текст", "download": "скачано"}
 FILTERS = {"a": None, "s": "summary", "t": "transcript", "d": "download"}
+VIEWS = ("a", "n", "s", "d", "t", "z")   # + n — новые (не прочитано и не просмотрено), z — архив
 KEYCAPS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
 
 
@@ -51,6 +55,9 @@ async def add(s, user_id: int, video_id: str) -> LibraryItem:
 async def mark(s, user_id: int, video_id: str, kind: str, detail: str | None = None) -> LibraryItem:
     """Отметить, что с видео сделано (конспект, расшифровка, скачивание), и поднять его наверх."""
     it = await add(s, user_id, video_id)
+    st = await s.get(LibraryState, (user_id, video_id))
+    if st is not None and st.archived_at is not None:
+        st.archived_at = None            # снова работали с видео — достаём из архива
     m = await s.get(LibraryMark, (user_id, video_id, kind))
     if m is None:
         s.add(LibraryMark(user_id=user_id, video_id=video_id, kind=kind, detail=detail))
@@ -73,6 +80,43 @@ async def marks_for(s, user_id: int, video_ids) -> dict[str, dict[str, str | Non
     for m in rows.scalars():
         out.setdefault(m.video_id, {})[m.kind] = m.detail
     return out
+
+
+async def states_for(s, user_id: int, video_ids) -> dict[str, dict[str, bool]]:
+    """Свои отметки человека: {video_id: {"read", "watched", "archived"}} — для всех переданных видео."""
+    ids = list(video_ids)
+    out = {v: {"read": False, "watched": False, "archived": False} for v in ids}
+    if not ids:
+        return out
+    for vid, read_at in (await s.execute(select(LibraryItem.video_id, LibraryItem.read_at).where(
+            LibraryItem.user_id == user_id, LibraryItem.video_id.in_(ids)))).all():
+        out[vid]["read"] = read_at is not None
+    for st in (await s.execute(select(LibraryState).where(
+            LibraryState.user_id == user_id, LibraryState.video_id.in_(ids)))).scalars():
+        out[st.video_id].update(watched=st.watched_at is not None, archived=st.archived_at is not None)
+    return out
+
+
+async def set_state(s, user_id: int, video_id: str, *, read: bool | None = None, watched: bool | None = None,
+                    archived: bool | None = None) -> bool:
+    """Поставить или снять 📖 прочитано, 👁 просмотрено, 🗄 архив. False — такого видео в библиотеке нет."""
+    it = await by_video(s, user_id, video_id)
+    if it is None:
+        return False
+    now = utcnow()
+    if read is not None:
+        it.read_at = now if read else None
+    if watched is not None or archived is not None:
+        st = await s.get(LibraryState, (user_id, video_id))
+        if st is None:
+            st = LibraryState(user_id=user_id, video_id=video_id)
+            s.add(st)
+        if watched is not None:
+            st.watched_at = now if watched else None
+        if archived is not None:
+            st.archived_at = now if archived else None
+    await s.flush()
+    return True
 
 
 async def get(s, user_id: int, item_id: int) -> LibraryItem | None:
@@ -139,28 +183,34 @@ def done_line(marks: dict[str, str | None]) -> str:
 async def page(s, user_id: int, flt: str = "a", page_no: int = 0, query: str | None = None, size: int = PAGE):
     """Страница библиотеки. Возвращает (строки, счётчики по фильтрам, номер страницы, всего страниц);
     строка — (запись, видео, описание автора или None, отметки, номер-хештег)."""
-    kind = FILTERS.get(flt)
     any_mark = exists().where(LibraryMark.user_id == LibraryItem.user_id, LibraryMark.video_id == LibraryItem.video_id)
+
+    def state(col):
+        return exists().where(LibraryState.user_id == LibraryItem.user_id, LibraryState.video_id == LibraryItem.video_id,
+                              col.is_not(None))
+
+    def kind(k):
+        return exists().where(LibraryMark.user_id == LibraryItem.user_id, LibraryMark.video_id == LibraryItem.video_id,
+                              LibraryMark.kind == k)
+    archived = state(LibraryState.archived_at)
+    mine = [LibraryItem.user_id == user_id, any_mark]
+    active = mine + [~archived]
+    conds = {"a": active, "n": active + [LibraryItem.read_at.is_(None), ~state(LibraryState.watched_at)],
+             "s": active + [kind("summary")], "d": active + [kind("download")], "t": active + [kind("transcript")],
+             "z": mine + [archived]}
+    flt = flt if flt in conds else "a"
+    counts = {f: (await s.execute(select(func.count()).select_from(LibraryItem).where(*c))).scalar_one()
+              for f, c in conds.items()}
     base = (select(LibraryItem, Video, VideoExtra).join(Video, Video.id == LibraryItem.video_id)
-            .outerjoin(VideoExtra, VideoExtra.video_id == LibraryItem.video_id)
-            .where(LibraryItem.user_id == user_id, any_mark))
-    counts = {"a": (await s.execute(select(func.count()).select_from(LibraryItem)
-                                    .where(LibraryItem.user_id == user_id, any_mark))).scalar_one()}
-    for f, k in FILTERS.items():
-        if k:
-            counts[f] = (await s.execute(select(func.count()).select_from(LibraryMark).where(
-                LibraryMark.user_id == user_id, LibraryMark.kind == k))).scalar_one()
-    if kind:
-        base = base.where(exists().where(LibraryMark.user_id == LibraryItem.user_id,
-                                         LibraryMark.video_id == LibraryItem.video_id, LibraryMark.kind == kind))
+            .outerjoin(VideoExtra, VideoExtra.video_id == LibraryItem.video_id).where(*conds[flt]))
     base = base.order_by(LibraryItem.added_at.desc(), LibraryItem.id.desc())
     if query:  # поиск по названию и каналу — в Python: так одинаково работает с русскими буквами в любой базе
         q = query.casefold()
         found = [r for r in (await s.execute(base)).all()
-                 if q in (r[1].title or "").casefold() or q in (r[1].author or "").casefold()]
+                 if any(q in (x or "").casefold() for x in (r[1].title, r[1].author, r[2] and r[2].title))]
         rows, pages, page_no = found[:size * 2], 1, 0
     else:
-        n = counts[flt] if flt in counts else counts["a"]
+        n = counts[flt]
         pages = max(1, (n + size - 1) // size)
         page_no = min(max(page_no, 0), pages - 1)
         rows = (await s.execute(base.offset(page_no * size).limit(size))).all()
@@ -171,7 +221,7 @@ async def page(s, user_id: int, flt: str = "a", page_no: int = 0, query: str | N
 
 
 def render(rows, counts: dict, flt: str, page_no: int, pages: int, query: str | None = None):
-    if counts["a"] == 0:
+    if counts["a"] == 0 and not counts.get("z"):
         return ("📚 <b>Библиотека пока пуста</b>\n\nЗдесь будет история ваших видео: конспекты, тексты видео "
                 "и скачанные ролики — с описанием и номером, по которому их легко найти в чате.\n\n"
                 "Пришлите ссылку на YouTube-видео."), None
@@ -179,7 +229,9 @@ def render(rows, counts: dict, flt: str, page_no: int, pages: int, query: str | 
         head = f"🔍 <b>Поиск «{html.escape(query)}»</b> — найдено: {len(rows)}"
     else:
         head = f"📚 <b>Библиотека</b> · {counts['a']} видео"
-        if flt != "a":
+        if flt in ("n", "z"):
+            head += " · 🆕 новые" if flt == "n" else f" · 🗄 архив ({counts['z']})"
+        elif flt != "a":
             head += f" · {ICONS[FILTERS[flt]]} {WORDS[FILTERS[flt]]}"
         if pages > 1:
             head += f" · стр. {page_no + 1}/{pages}"
@@ -210,7 +262,8 @@ def render(rows, counts: dict, flt: str, page_no: int, pages: int, query: str | 
     if not query:
         def fbtn(f: str, label: str) -> B:
             return B(text=("• " if f == flt else "") + f"{label} {counts.get(f, 0)}", callback_data=f"lib:{f}:0")
-        kb_rows.append([fbtn("a", "Все"), fbtn("s", "📝"), fbtn("t", "📄"), fbtn("d", "⬇️")])
+        kb_rows.append([fbtn("a", "Все"), fbtn("s", "📝"), fbtn("t", "📄"), fbtn("d", "⬇️")]
+                       + ([fbtn("z", "🗄")] if counts.get("z") else []))
         if pages > 1:
             kb_rows.append([B(text="◀️", callback_data=f"lib:{flt}:{page_no - 1}" if page_no > 0 else "noop"),
                             B(text=f"{page_no + 1}/{pages}", callback_data="noop"),

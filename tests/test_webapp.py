@@ -263,3 +263,43 @@ async def test_probe_sizes_task():
     dl.probe = AsyncMock(side_effect=DownloadError("недоступно"))
     await tasks.probe_sizes(ctx, video_id="dQw4w9WgXcQ")
     assert redis.set.await_args.args[0] == downloads.probe_fail_key("dQw4w9WgXcQ")
+
+
+async def test_library_marks_and_archive_in_app(env):
+    client, sm, arq, bot = env
+    lib = await (await client.get("/api/library", headers=H())).json()
+    assert lib["items"][0]["state"] == {"read": False, "watched": False, "archived": False}
+    assert lib["counts"]["n"] == 1 and lib["counts"]["z"] == 0
+
+    r = await client.post("/api/library/state", headers=H(), json={"video_ids": ["dQw4w9WgXcQ", "otherVideo1"], "read": True})
+    assert (await r.json()) == {"ok": True, "count": 1}                  # чужое (не в библиотеке) не трогаем
+    lib = await (await client.get("/api/library?filter=n", headers=H())).json()
+    assert lib["items"] == [] and lib["counts"]["a"] == 1
+
+    await client.post("/api/library/state", headers=H(), json={"video_ids": ["dQw4w9WgXcQ"], "archived": True})
+    lib = await (await client.get("/api/library", headers=H())).json()
+    assert lib["items"] == [] and lib["counts"]["z"] == 1
+    arch = await (await client.get("/api/library?filter=z", headers=H())).json()
+    assert arch["items"][0]["state"] == {"read": True, "watched": False, "archived": True}
+    v = await (await client.get("/api/video/dQw4w9WgXcQ", headers=H())).json()
+    assert v["state"]["archived"] and v["summary_info"]["ideas"] == 3 and v["summary_info"]["minutes"] >= 1
+    assert (await (await client.get("/api/video/otherVideo1", headers=H())).json())["state"] is None   # не в библиотеке
+
+    for bad in ({"video_ids": [], "read": True}, {"video_ids": ["x"]}, {"video_ids": ["x"], "read": "yes"},
+                {"video_ids": ["x" * 40], "read": True}):
+        assert (await client.post("/api/library/state", headers=H(), json=bad)).status == 400
+
+
+async def test_library_title_falls_back_to_description(env):
+    """Скачал без конспекта, а название в videos осталось номером видео — показываем название из описания."""
+    client, sm, *_ = env
+    from app.db.models import VideoExtra
+    async with sm() as s:
+        s.add(Video(id="onlyDownld1", title="onlyDownld1"))
+        s.add(VideoExtra(video_id="onlyDownld1", title="Настоящее название", author="Автор"))
+        await s.flush()
+        await library.mark(s, 2, "onlyDownld1", "download", "360p")
+        await s.commit()
+    lib = await (await client.get("/api/library?filter=d", headers=H())).json()
+    assert {i["video_id"]: i["title"] for i in lib["items"]}["onlyDownld1"] == "Настоящее название"
+    assert (await (await client.get("/api/library?q=настоящее", headers=H())).json())["items"]
