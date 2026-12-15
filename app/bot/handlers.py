@@ -38,7 +38,9 @@ HELP = (
     "• 📝 конспект с ключевыми мыслями и таймкодами;\n"
     "• 📄 текст видео — всё, что в нём говорят, файлом;\n"
     "• ⬇️ скачать само видео или звук.\n"
-    "Скачаю видео и с других площадок: " + platforms.SUPPORTED + " — просто пришлите ссылку.\n"
+    "Другие площадки — " + platforms.SUPPORTED + ": скачаю видео, а конспект и текст сделаю, распознав речь.\n"
+    "Голосовое, кружок, запись созвона, видео или аудиофайл — пришлите или перешлите сюда: распознаю речь, "
+    "пришлю текст и конспект.\n"
     "Лимиты — отдельно на конспекты и скачивания за неделю; повторно открыть свой конспект, разобрать его часть "
     "или скачать то же видео в другом качестве — бесплатно. "
     "Можно прислать сразу несколько ссылок — до 10 за раз.\n\n"
@@ -219,6 +221,15 @@ async def _enqueue_download(o, settings: Settings, sessionmaker, arq: ArqRedis,
         raise
 
 
+def _what(vid: str) -> str:
+    """Что обрабатываем — для сообщения «⏳ Конспект: …»."""
+    if platforms.is_file(vid):
+        return "файл (распознаю речь)"
+    if platforms.is_ext(vid):
+        return f"видео с {platforms.name_of(vid)} (распознаю речь)"
+    return f"https://youtu.be/{vid}"
+
+
 async def _enqueue_summary(o: Origin, settings: Settings, sessionmaker, arq: ArqRedis, vid: str):
     async with sessionmaker() as s:
         await repo.upsert_user(s, o.user)
@@ -242,7 +253,7 @@ async def _enqueue_summary(o: Origin, settings: Settings, sessionmaker, arq: Arq
     try:
         await o.ack("Делаю конспект…")
         ahead = await jobq.waiting(arq)
-        status = await o.reply(f"⏳ Конспект: https://youtu.be/{vid}" + jobq.note(ahead, priority),
+        status = await o.reply(f"⏳ Конспект: {_what(vid)}" + jobq.note(ahead, priority),
                                disable_web_page_preview=True,
                                reply_markup=None if priority or not ahead else kb.upsell(rt))
         await arq.enqueue_job("process_youtube", job_id=job.id, user_id=o.user.id, chat_id=o.chat_id,
@@ -266,7 +277,7 @@ async def _enqueue_transcript(o: Origin, settings: Settings, sessionmaker, arq: 
         await s.commit()
     try:
         await o.ack("Готовлю текст видео…")
-        status = await o.reply(f"⏳ Текст видео: https://youtu.be/{vid}", disable_web_page_preview=True)
+        status = await o.reply(f"⏳ Текст: {_what(vid)}", disable_web_page_preview=True)
         await arq.enqueue_job("make_transcript", job_id=job.id, user_id=o.user.id, chat_id=o.chat_id,
                               video_id=vid, status_message_id=status.message_id, reply_to=status.message_id,
                               **jobq.priority_kw(priority))
@@ -567,8 +578,9 @@ async def import_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: Arq
 async def _load_summary(sessionmaker, vid: str):
     async with sessionmaker() as s:
         v = await s.get(Video, vid)
+        meta = await repo.video_meta(s, vid, v) if v else None
     d = load_summary(v.summary if v else None)
-    return (VideoMeta(vid, v.title, v.author), d) if d else (None, None)
+    return (meta, d) if d else (None, None)
 
 
 @router.callback_query(F.data.startswith("sh:"))
@@ -645,8 +657,9 @@ async def _open_summary(bot, chat_id: int, user, settings: Settings, sessionmake
                                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                                    InlineKeyboardButton(text="📝 Сделать заново", callback_data=f"s:{video_id}")]]))
         return
-    meta = VideoMeta(video_id, v.title, v.author)
-    note = " (авто-субтитры)" if v.is_generated else ""
+    async with sessionmaker() as s:
+        meta = await repo.video_meta(s, video_id, v)
+    note = f" ({repo.source_note(v.transcript_source, v.is_generated)})" if v.is_generated else ""
     username, _ = await referrals.bot_identity(bot)
     share = referrals.summary_share_url(username, video_id, user.id, v.title)
     await send_article(bot, chat_id, render.summary_blocks(meta, d, note, await pick_thumbnail(video_id), tag),
@@ -921,7 +934,7 @@ _ANY_URL = re.compile(r"https?://\S+|\b(?:www\.)?[a-z0-9-]+\.(?:com|ru|be|tv|me|
 async def on_text(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
     text = message_text(m)
     ids = extract_video_ids(text)
-    links = platforms.extract_links(text)       # RuTube, VK, Instagram — только скачивание
+    links = platforms.extract_links(text)       # RuTube, VK, Instagram…: скачивание, конспект и текст по речи
     if not ids and not links and (pid := pl.extract_playlist(text)):
         await m.answer(pl.problem(pid) or pl.OFFER, reply_markup=None if pl.problem(pid) else pl.offer_markup(pid))
         return

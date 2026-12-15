@@ -430,10 +430,10 @@ function renderVideo(page, v, keepScroll) {
     else tiles.push(tile("tSummary", "📝", v.summary_ready ? "Получить конспект" : "Сделать конспект",
       v.summary_ready ? "Готов · придёт сразу" : "Придёт в чат", !(d && d.ready)));
   }
-  tiles.push(tile("tDownload", "⬇️", d ? "Скачать ещё" : "Скачать", dlSub(v), !v.can_summary && !(d && d.ready)));
+  if (!v.is_file) tiles.push(tile("tDownload", "⬇️", d ? "Скачать ещё" : "Скачать", dlSub(v), !v.can_summary && !(d && d.ready)));
   if (v.can_summary) tiles.push(tile("tText", "📄", "Текст видео", "Файлом в чат"));
   // второстепенное — мелкими ссылками, не плитками
-  const minor = [`<button class="lnk" id="tOrig">▶️ Открыть на ${esc(v.site)}</button>`];
+  const minor = v.url ? [`<button class="lnk" id="tOrig">▶️ Открыть на ${esc(v.site)}</button>`] : [];
   if (v.tag) minor.push(`<button class="lnk" id="tTag">🔖 ${esc(v.tag)} — всё по видео в чате</button>`);
   let summary = "";
   if (v.summary_html) {

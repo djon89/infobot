@@ -59,7 +59,8 @@ async def shutdown(ctx):
 
 class WorkerSettings:
     """Основной воркер: конспекты, разборы, каналы, сводки."""
-    functions = [process_youtube, func(inline_summary, timeout=900), func(make_transcript, timeout=300), func(card_sizes, timeout=90), func(probe_sizes, timeout=90), func(compare_summaries, timeout=1800), func(judge_summaries, timeout=1200), func(follow_channel, timeout=180), func(browse_channel, timeout=180), func(make_digest, timeout=600), func(recent_videos, timeout=300),
+    # конспект и текст видео — до 40 минут: без субтитров речь распознаётся (длинное видео — несколько минут)
+    functions = [func(process_youtube, timeout=2400), func(inline_summary, timeout=900), func(make_transcript, timeout=2400), func(card_sizes, timeout=90), func(probe_sizes, timeout=90), func(compare_summaries, timeout=1800), func(judge_summaries, timeout=1200), func(follow_channel, timeout=180), func(browse_channel, timeout=180), func(make_digest, timeout=600), func(recent_videos, timeout=300),
                  func(import_youtube, timeout=2400), func(deep_dive, timeout=900), func(self_test, timeout=420),
                  func(bench_models, timeout=4 * 3600)]
     cron_jobs = [

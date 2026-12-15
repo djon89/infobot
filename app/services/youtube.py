@@ -29,9 +29,14 @@ class VideoMeta:
     video_id: str
     title: str
     author: str | None = None
+    link: str | None = None     # не YouTube: ссылка на оригинал («» — файл, присланный боту: ссылки нет)
 
     @property
     def url(self) -> str:
+        if self.link is not None:
+            return self.link
+        if self.video_id.startswith("."):      # другая площадка или файл, а ссылку не передали — не выдумываем
+            return ""
         return f"https://www.youtube.com/watch?v={self.video_id}"
 
 
@@ -52,7 +57,9 @@ THUMBS = ("maxresdefault", "sddefault", "hqdefault")
 
 
 async def pick_thumbnail(video_id: str) -> str | None:
-    """Лучшая существующая обложка видео (у старых/маленьких видео нет maxres)."""
+    """Лучшая существующая обложка видео (у старых/маленьких видео нет maxres). Не YouTube — без обложки."""
+    if video_id.startswith("."):
+        return None
     try:
         async with httpx.AsyncClient(timeout=8) as c:
             for name in THUMBS:

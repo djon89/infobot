@@ -32,6 +32,19 @@ log = logging.getLogger(__name__)
 router = Router()
 
 
+def _speech_line(settings, rt) -> str:
+    """Распознавание речи (видео без субтитров, другие площадки, файлы): чем и с какими потолками длительности."""
+    if settings.whisper_api_key:
+        how = f"Whisper ({html.escape(settings.whisper_model)})"
+    elif settings.openrouter_api_key:
+        how = "Gemini через OpenRouter" + (f" ({html.escape(rt.stt_model)})" if rt.stt_model else "")
+    else:
+        return ("⚠️ Распознавание речи не включено — видео без субтитров, Instagram, TikTok, VK и файлы останутся "
+                "без конспектов. Нужен ключ OpenRouter (/models)")
+    return (f"✅ Распознавание речи: {how} · бесплатно — видео до {rt.stt_free_minutes} мин, "
+            f"в Премиуме — до {rt.stt_premium_minutes} мин (/set stt_free_minutes)")
+
+
 def _big_files_line(settings: Settings) -> str:
     """Коды Telegram (api_id/api_hash с my.telegram.org) и свой сервер Telegram для видео до 2 ГБ."""
     has_codes = bool(settings.telegram_api_id and settings.telegram_api_hash)
@@ -120,6 +133,7 @@ async def admin_view(s, settings: Settings, owner_id: int, bot=None):
         f"{_mark(yt_connect.ready(settings), warn=True)} Подключение YouTube-аккаунта (все подписки сразу)"
         + ("" if yt_connect.ready(settings) else " — нет ключей Google, как настроить: /import"),
         _big_files_line(settings),
+        _speech_line(settings, rt),
         (f"✅ Приложение внутри Telegram: {html.escape(settings.webapp_url)} — кнопка «Приложение» слева от поля ввода"
          if settings.webapp_url else "⚠️ Приложение внутри Telegram не включено — на сервере: "
          "<code>cd /opt/infobot && bash deploy/enable-app.sh</code>"),

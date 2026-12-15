@@ -137,7 +137,8 @@ def test_card_buttons_fit_and_offer_audio():
     vid = platforms.ext_id("vk", "-22822305_456239018")
     board = kb.ext_card(vid, DlOption("720", size=30 * 2**20), [DlOption("audio", "orig", 10**6, True, True)])
     data = [b.callback_data for row in board.inline_keyboard for b in row]
-    assert data == [f"dl:{vid}:d:d", f"dl:{vid}:audio:orig", f"dl:{vid}:audio:orig", f"pick:{vid}"]
+    assert data == [f"s:{vid}", f"tr:{vid}",                       # конспект и текст — по речи
+                    f"dl:{vid}:d:d", f"dl:{vid}:audio:orig", f"dl:{vid}:audio:orig", f"pick:{vid}"]
     assert all(len(d.encode()) <= 64 for d in data)
     assert [b.callback_data for b in kb.ext_card(vid, DlOption("audio")).inline_keyboard[-1]] == [f"pick:{vid}"]
 
@@ -151,9 +152,9 @@ async def test_link_gets_a_download_card(sm, monkeypatch):
     assert len(cards) == 2
     text, markup = cards[0].args[0], cards[0].kwargs["reply_markup"]
     rt_id = platforms.ext_id("rutube", "0123456789abcdef0123456789abcdef")
-    assert "RuTube" in text and RT in text and "только для YouTube" in text
+    assert "RuTube" in text and RT in text and "распознаю речь" in text
     data = [b.callback_data for row in markup.inline_keyboard for b in row]
-    assert data == [f"dl:{rt_id}:d:d", f"dl:{rt_id}:audio:orig", f"pick:{rt_id}"]
+    assert data == [f"s:{rt_id}", f"tr:{rt_id}", f"dl:{rt_id}:d:d", f"dl:{rt_id}:audio:orig", f"pick:{rt_id}"]
     assert "VK Видео" in cards[1].args[0]
     assert [j.kwargs["video_id"] for j in arq.enqueue_job.await_args_list] == [rt_id, platforms.ext_id("vk", "-1_2")]
     async with sm() as s:
@@ -212,7 +213,8 @@ async def test_download_by_link_with_own_caption_and_cache(wctx):
     assert f'href="{RT}"' in caption and "Ролик с RuTube" in caption and "Описание ролика" in caption
     assert "youtube.com" not in caption and "Конспект" not in caption and "#v" not in caption
     assert "Скачано с помощью бота" in caption
-    assert sent.kwargs["reply_markup"] is None                         # без «Конспект» и «Ещё видео канала»
+    cbs = [b.callback_data for row in sent.kwargs["reply_markup"].inline_keyboard for b in row]
+    assert cbs == [f"s:{vid}"]                                         # конспект по речи; «Ещё видео канала» — нет
     async with wctx["sessionmaker"]() as s:
         assert (await s.get(ExtVideo, vid)).title == "Ролик с RuTube"
         assert (await s.get(Job, 1)).status == "done"
@@ -242,7 +244,7 @@ async def test_card_gets_title_and_size_in_background(wctx):
     a = wctx["bot"].edit_message_text.await_args
     assert "Настоящее название" in a.args[0] and "Канал" in a.args[0] and a.kwargs["message_id"] == 77
     texts = [b.text for row in a.kwargs["reply_markup"].inline_keyboard for b in row]
-    assert texts == ["360p · ~5 МБ", "🎧 Только звук · ~1 МБ"]            # сразу все качества
+    assert texts == ["📝 Конспект", "📄 Текст видео", "360p · ~5 МБ", "🎧 Только звук · ~1 МБ"]  # и все качества
     wctx["downloader"].probe = AsyncMock(side_effect=Blocked("Instagram не отдал это видео"))
     await tasks.card_sizes(wctx, chat_id=10, message_id=78, user_id=2, video_id=vid)
     assert "Instagram не отдал" in wctx["bot"].send_message.await_args.args[1]
@@ -315,7 +317,8 @@ async def test_other_site_card_marks_premium_qualities(wctx):
     await tasks.card_sizes(wctx, chat_id=10, message_id=77, user_id=2, video_id=vid)
     kb = wctx["bot"].edit_message_text.await_args.kwargs["reply_markup"]
     by_text = {b.text: b.callback_data for row in kb.inline_keyboard for b in row}
-    assert by_text == {"360p · ~5 МБ": f"dl:{vid}:360:orig", "💎 720p": f"dl:{vid}:720:orig",
+    assert by_text == {"📝 Конспект": f"s:{vid}", "📄 Текст видео": f"tr:{vid}",
+                       "360p · ~5 МБ": f"dl:{vid}:360:orig", "💎 720p": f"dl:{vid}:720:orig",
                        "💎 1080p": f"dl:{vid}:1080:orig", "🎧 Только звук · ~1 МБ": f"dl:{vid}:audio:orig"}
     c = cb(f"dl:{vid}:1080:orig", uid=2)
     arq = AsyncMock()

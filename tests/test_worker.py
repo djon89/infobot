@@ -99,7 +99,16 @@ async def test_no_api_key_still_sends_transcript(ctx):
         assert (await library.page(s, 1))[1]["a"] == 0                # не получилось — в историю не попадает
 
 
-async def test_transcript_only(ctx):
+async def test_short_transcript_comes_as_message(ctx):
+    """Короткий текст (голосовое, рилс, короткое видео) — сразу сообщением, а не файлом."""
+    await tasks.make_transcript(ctx, job_id=1, user_id=1, chat_id=10, video_id="dQw4w9WgXcQ", status_message_id=5)
+    assert ctx["bot"].send_document.await_count == 0
+    text = ctx["bot"].send_message.await_args.args[1]
+    assert text.startswith("📄 <b>Тест</b> · 🔖 #v001") and "world" in text
+
+
+async def test_transcript_only(ctx, monkeypatch):
+    monkeypatch.setattr(tasks, "SHORT_TEXT", 0)       # длинный текст — файлом с промптом для своей нейросети
     await tasks.make_transcript(ctx, job_id=1, user_id=1, chat_id=10, video_id="dQw4w9WgXcQ", status_message_id=5)
     doc = ctx["bot"].send_document.await_args
     assert "[01:01] world" in doc.args[1].data.decode() and doc.args[1].filename == "Тест — текст видео.txt"

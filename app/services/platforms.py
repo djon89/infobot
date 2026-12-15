@@ -1,5 +1,5 @@
 """Видео с других площадок (RuTube, VK, TikTok, Instagram, X, Дзен, Одноклассники, Likee, Pinterest, Facebook,
-Twitch): только скачивание (конспекты — пока для YouTube).
+Twitch): скачивание, а конспект и текст — по речи (app/speech.py), субтитров там нет.
 
 Скачивает тот же yt-dlp, что и YouTube, поэтому лимиты, выбор качества, кэш готовых файлов и отправка частями —
 общие. Внутри бота такое видео получает свой номер из 11 знаков, как у YouTube, но начинающийся с точки и буквы
@@ -20,6 +20,7 @@ PLATFORMS = {
     "r": ("rutube", "RuTube"), "v": ("vk", "VK Видео"), "i": ("instagram", "Instagram"), "t": ("tiktok", "TikTok"),
     "x": ("x", "X (Twitter)"), "d": ("dzen", "Дзен"), "o": ("ok", "Одноклассники"), "l": ("likee", "Likee"),
     "p": ("pinterest", "Pinterest"), "f": ("facebook", "Facebook"), "w": ("twitch", "Twitch"),
+    "u": ("file", "Файл"),     # видео, звук или голосовое, присланные боту (ссылка в ext_videos — «tg:file_id»)
 }
 LETTER = {code: letter for letter, (code, _) in PLATFORMS.items()}
 # для текстов бота: «RuTube, VK, TikTok, …»
@@ -101,6 +102,11 @@ def ext_id(platform: str, key: str) -> str:
 
 def is_ext(video_id: str | None) -> bool:
     return bool(video_id) and video_id.startswith(".")
+
+
+def is_file(video_id: str | None) -> bool:
+    """Файл, который прислали боту (видео, звук, голосовое), а не ссылка."""
+    return bool(video_id) and video_id.startswith(".u")
 
 
 def name_of(video_id: str) -> str:

@@ -36,8 +36,14 @@ def ts(sec: int | None) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
-def ts_url(video_id: str, sec: int) -> str:
-    return f"https://youtu.be/{video_id}?t={sec}"
+def ts_url(video_id: str, sec: int) -> str | None:
+    """Ссылка на момент видео — только у YouTube; у других площадок и файлов таймкод остаётся текстом."""
+    return None if video_id.startswith(".") else f"https://youtu.be/{video_id}?t={sec}"
+
+
+def _link(text: str, url: str | None):
+    """Текст-ссылка для rich-блоков; без адреса — просто текст."""
+    return RichTextUrl(type="url", text=text, url=url) if url else text
 
 
 # ---------------- rich-блоки ----------------
@@ -52,7 +58,7 @@ def _h(text: str, size: int):
 
 def _tail(vid: str, sec: int | None):
     """Таймкод в конце пункта: сначала смысл, потом ссылка на момент в видео."""
-    return ["  ", RichTextUrl(type="url", text=f"▶ {ts(sec)}", url=ts_url(vid, sec))] if sec is not None else []
+    return ["  ", _link(f"▶ {ts(sec)}", ts_url(vid, sec))] if sec is not None else []
 
 
 def _list(items):
@@ -86,7 +92,7 @@ def _table(tbl: dict) -> InputRichBlockTable:
 
 
 def _header_blocks(meta: VideoMeta, d: dict, title_prefix: str = ""):
-    by = [RichTextUrl(type="url", text=meta.title, url=meta.url)]
+    by = [_link(meta.title, meta.url)]
     if meta.author:
         by += [" · ", meta.author]
     return [_h(title_prefix + d["headline"], 1), _p(RichTextItalic(type="italic", text=by))]
@@ -155,7 +161,7 @@ def summary_blocks(meta: VideoMeta, d: dict, transcript_note: str = "", cover_ur
     if d.get("quotes"):
         qb = []
         for q in d["quotes"]:
-            credit = RichTextUrl(type="url", text=f"▶ {ts(q['t'])}", url=ts_url(vid, q["t"])) if q.get("t") is not None else None
+            credit = _link(f"▶ {ts(q['t'])}", ts_url(vid, q["t"])) if q.get("t") is not None else None
             qb.append(InputRichBlockPullQuotation(type="pullquote", text=f"«{q['text']}»", credit=credit))
         b.append(_details(RichTextBold(type="bold", text=f"💬 Цитаты ({len(d['quotes'])})"), qb))
     if d.get("critique"):
@@ -189,7 +195,7 @@ def short_blocks(meta: VideoMeta, d: dict, cover_url: str | None = None) -> list
 def deep_blocks(meta: VideoMeta, d: dict, sec: dict, idx: int, deep: dict) -> list:
     vid = meta.video_id
     b = [_h(f"🔍 Часть {idx + 1}. {sec['title']}", 1),
-         _p(RichTextItalic(type="italic", text=[RichTextUrl(type="url", text=meta.title, url=meta.url),
+         _p(RichTextItalic(type="italic", text=[_link(meta.title, meta.url),
                                                 f" · {ts(sec['start'])}–{ts(sec['end'])}"])),
          InputRichBlockBlockQuotation(type="blockquote", blocks=[_p(deep["intro"])])]
     for blk in deep["blocks"]:
@@ -213,18 +219,23 @@ def _e(t: str) -> str:
     return html.escape(t, quote=False)
 
 
+def _a(text: str, url: str | None) -> str:
+    """HTML-ссылка; без адреса — просто текст (у других площадок и файлов)."""
+    return f'<a href="{url}">{text}</a>' if url else text
+
+
 def _hl(vid: str, sec: int | None) -> str:
-    return f'<a href="{ts_url(vid, sec)}">▶ {ts(sec)}</a>  ' if sec is not None else ""
+    return _a(f"▶ {ts(sec)}", ts_url(vid, sec)) + "  " if sec is not None else ""
 
 
 def _tl(vid: str, sec: int | None) -> str:
     """Таймкод в конце строки."""
-    return f'  <a href="{ts_url(vid, sec)}">▶ {ts(sec)}</a>' if sec is not None else ""
+    return "  " + _a(f"▶ {ts(sec)}", ts_url(vid, sec)) if sec is not None else ""
 
 
 def summary_html(meta: VideoMeta, d: dict, tag: str | None = None) -> str:
     vid = meta.video_id
-    out = [f"<b>📝 {_e(d['headline'])}</b>", f'<i><a href="{meta.url}">{_e(meta.title)}</a></i>'
+    out = [f"<b>📝 {_e(d['headline'])}</b>", f"<i>{_a(_e(meta.title), meta.url)}</i>"
            + (f" · 🔖 {tag}" if tag else ""), *type_html(d), "",
            f"<blockquote>{_e(d['tldr'])}</blockquote>", "", "<b>💡 Ключевые идеи</b>"]
     for i, idea in enumerate(d["ideas"], 1):
@@ -249,7 +260,7 @@ def summary_html(meta: VideoMeta, d: dict, tag: str | None = None) -> str:
 
 def short_html(meta: VideoMeta, d: dict) -> str:
     sh = d["short"]
-    out = [f"<b>⚡ {_e(d['headline'])}</b>", f'<i><a href="{meta.url}">{_e(meta.title)}</a></i>',
+    out = [f"<b>⚡ {_e(d['headline'])}</b>", f"<i>{_a(_e(meta.title), meta.url)}</i>",
            *type_html(d, with_note=False), "", f"<blockquote>{_e(sh['lead'])}</blockquote>", ""]
     out += [f"• <b>{_e(pt['title'])}</b> — {_e(pt['text'])}" for pt in sh["points"]]
     out += ["", f"<b>🎯 Итог:</b> {_e(sh['bottom_line'])}"]
@@ -277,7 +288,10 @@ def deep_html(meta: VideoMeta, sec: dict, idx: int, deep: dict) -> str:
 # ---------------- HTML для приложения (тот же порядок и вид, что в чате) ----------------
 
 def _wt(vid: str, sec: int | None) -> str:
-    return f' <a class="t" href="{ts_url(vid, sec)}">▶ {ts(sec)}</a>' if sec is not None else ""
+    if sec is None:
+        return ""
+    url = ts_url(vid, sec)
+    return f' <a class="t" href="{url}">▶ {ts(sec)}</a>' if url else f' <span class="t">▶ {ts(sec)}</span>'
 
 
 def _wlist(items: list[str]) -> str:
@@ -350,10 +364,13 @@ def summary_markdown(meta: VideoMeta, d: dict) -> str:
     vid = meta.video_id
 
     def tl(sec):
-        return f" [▶ {ts(sec)}]({ts_url(vid, sec)})" if sec is not None else ""
+        if sec is None:
+            return ""
+        return f" [▶ {ts(sec)}]({ts_url(vid, sec)})" if ts_url(vid, sec) else f" ▶ {ts(sec)}"
     label, people, note = video_types.badge(d)
     kind = [f"**{label or '👥'}**" + (f" · {people}" if people else "")] if label or people else []
-    out = [f"# {d['headline']}", "", f"*[{meta.title}]({meta.url})" + (f" · {meta.author}*" if meta.author else "*"),
+    out = [f"# {d['headline']}", "", (f"*[{meta.title}]({meta.url})" if meta.url else f"*{meta.title}")
+           + (f" · {meta.author}*" if meta.author else "*"),
            *kind, *([f"*{note}*"] if note else []), "", f"> {d['tldr']}", "", "## ⚡ Коротко", "", d["short"]["lead"], ""]
     out += [f"- **{pt['title']}** — {pt['text']}" for pt in d["short"]["points"]]
     out += ["", f"**Итог:** {d['short']['bottom_line']}"]

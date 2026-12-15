@@ -126,6 +126,17 @@ class Settings(BaseSettings):
     # OpenRouter — модели других компаний (DeepSeek, Google, OpenAI…) для сравнения у владельца (/models)
     openrouter_api_key: str | None = None
     compare_models: str = "claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5"
+    # Распознавание речи (видео без субтитров, другие площадки, файлы): по умолчанию — Gemini через OpenRouter.
+    # Модель задаётся настройкой stt_model (/set); пусто — новейшая Gemini Flash со звуком.
+    stt_model: str = ""
+    stt_free_minutes: int = 30       # бесплатно: распознаём видео до N минут
+    stt_premium_minutes: int = 180   # Премиум: до N минут
+    # Необязательно: Whisper по OpenAI-совместимому API (по умолчанию Groq — самый дешёвый). Если ключ задан, речь
+    # распознаёт он, а не Gemini.
+    whisper_api_key: str | None = None
+    whisper_base_url: str = "https://api.groq.com/openai/v1"
+    whisper_model: str = "whisper-large-v3-turbo"
+    whisper_usd_per_hour: float = 0.04
     usd_rub: float = 90.0           # курс доллара — только чтобы показывать цены в рублях
     # Приложение внутри Telegram (Mini App, app/web): адрес https — его пишет deploy/enable-app.sh
     webapp_url: str | None = None

@@ -13,6 +13,7 @@ from app.telegram_client import make_bot
 
 from . import admin, elsewhere, inline, invite, onboarding, premium
 from .announce import announce_update
+from . import files
 from .handlers import router
 from .middlewares import AccessMiddleware
 
@@ -59,7 +60,7 @@ async def main():
     for observer in (dp.message, dp.callback_query, dp.inline_query, dp.chosen_inline_result, dp.guest_message):
         observer.middleware(AccessMiddleware(s))
     # порядок важен: основной router последним — в нём обработчик «любой текст»
-    dp.include_routers(admin.router, premium.router, onboarding.router, invite.router, inline.router, router)
+    dp.include_routers(admin.router, premium.router, onboarding.router, invite.router, inline.router, files.router, router)
     if s.webapp_url:   # приложение внутри Telegram — кнопкой слева от поля ввода (deploy/enable-app.sh)
         try:
             from aiogram.types import MenuButtonWebApp, WebAppInfo

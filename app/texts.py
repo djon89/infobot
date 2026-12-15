@@ -217,7 +217,9 @@ def need_link(had_link: bool = False, bot_username: str = "") -> str:
             else "🤔 Не нашёл в сообщении ссылку, с которой умею работать.")
     text = (f"{head}\n\n<b>Что я умею</b> — просто пришлите ссылку:\n"
             "• <b>YouTube-видео</b> — 📝 конспект (главные мысли и таймкоды), 📄 текст видео или ⬇️ видео и звук;\n"
-            f"• <b>видео с других площадок</b> — ⬇️ скачаю: {SUPPORTED};\n"
+            f"• <b>видео с других площадок</b> — 📝 конспект, 📄 текст или ⬇️ скачаю: {SUPPORTED};\n"
+            "• <b>файл, звук, голосовое или кружок</b> — пришлите или перешлите сюда: распознаю речь, "
+            "сделаю текст и конспект;\n"
             "• <b>YouTube-канал</b> — буду каждый день присылать сводку его новых видео (/channels);\n"
             "• <b>свой плейлист YouTube</b> — всё, что вы в него добавите, пришлю сам: конспектом или файлом "
             "(/playlists).\n\n"
@@ -235,7 +237,17 @@ def ext_card(platform_name: str, url: str, title: str | None = None, author: str
     head = f"🎬 <b>{html.escape(title[:200])}</b>" if title else f"🎬 <b>Видео · {platform_name}</b>"
     sub = " · ".join(x for x in (html.escape(author[:80]) if author else "", platform_name) if x)
     return (f"{head}\n<i>{sub}</i>\n{html.escape(url)}\n\n"
-            "Это видео могу скачать — видео или только звук. Конспект и текст пока делаю только для YouTube.")
+            "📝 Конспект или 📄 текст видео — распознаю речь, или ⬇️ скачаю видео или только звук.")
+
+
+def file_card(kind: str, title: str, duration: int | None = None) -> str:
+    """Карточка файла, звука или голосового, присланного боту."""
+    length = ""
+    if duration:
+        m, s = divmod(int(duration), 60)
+        length = f" · {m // 60}:{m % 60:02d}:{s:02d}" if m >= 60 else f" · {m}:{s:02d}"
+    return (f"{kind} <b>{html.escape(title[:200])}</b>{length}\n\n"
+            "Распознаю речь: 📝 конспект — главные мысли с таймкодами, 📄 текст — дословно.")
 
 WRITING_SUMMARY = ("✍️ Пишу конспект — обычно 1–3 минуты. Ждать в чате не обязательно: "
                    "когда будет готово, придёт уведомление.")

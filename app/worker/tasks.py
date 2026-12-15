@@ -25,11 +25,11 @@ from app.services.splitter import split_media
 from app.services.llm import catalog
 from app.services.llm.factory import RANK_OWNER, use_tiers
 from app import byo_prompt, captions, downloads, library, limits, llm_usage, plans, referrals, render, runtime, texts
-from app import tips
+from app import speech, tips
 from app.services.summarizer import deep_dive as llm_deep_dive
 from app.services import judge
 from app.services.summarizer import load_summary, summarize
-from app.services.transcript.base import TranscriptError
+from app.services.transcript.base import Blocked, NoTranscript, TranscriptError
 from app.services.youtube import VideoMeta, fetch_meta, pick_thumbnail
 from app.telegram_format import nice_name, safe_filename, split_message
 from app.telegram_send import send_article
@@ -175,26 +175,74 @@ async def _send_transcript(bot: Bot, chat_id: int, title: str, data: bytes, file
                                reply_markup=reply_markup)
 
 
-async def _get_transcript(ctx, video_id: str):
-    """Расшифровка из кэша или с YouTube → (VideoMeta, Transcript)."""
+SHORT_TEXT = 3500   # короткую расшифровку (голосовое, рилс) присылаем сообщением, а не файлом
+
+
+def _say(bot: Bot, chat_id: int, message_id: int):
+    """status(text) для долгих шагов: пишет в сообщение о ходе работы."""
+    async def say(text: str):
+        await _status(bot, chat_id, message_id, text)
+    return say
+
+
+async def _send_short_text(bot: Bot, chat_id: int, meta: VideoMeta, transcript, tag: str | None,
+                           reply_to: int | None, markup) -> bool:
+    """Короткий текст (голосовое, кружок, рилс) — сразу сообщением: так удобнее, чем открывать файл."""
+    body = transcript.plain_text.strip()
+    if not body or len(body) > SHORT_TEXT:
+        return False
+    head = f"📄 <b>{html.escape(meta.title)}</b>" + (f" · 🔖 {tag}" if tag else "")
+    reply = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True) if reply_to else None
+    try:
+        await bot.send_message(chat_id, f"{head}\n\n{html.escape(body)}", reply_parameters=reply,
+                               reply_markup=markup, disable_web_page_preview=True)
+        return True
+    except TelegramBadRequest:
+        return False
+
+
+async def _get_transcript(ctx, video_id: str, user_id: int | None = None, status=None):
+    """Расшифровка → (VideoMeta, Transcript): из кэша, субтитры YouTube или распознавание речи (app/speech.py) —
+    если субтитров нет, YouTube их не отдаёт, видео с другой площадки или файл. user_id — для кого: без него
+    речь не распознаём (это платно и с потолком длительности по тарифу). status(text) — сообщать о ходе работы."""
     sm = ctx["sessionmaker"]
     async with sm() as db:
         video = await db.get(Video, video_id)
         transcript = repo.video_transcript(video)
-        meta = VideoMeta(video_id, video.title, video.author) if video else None
+        meta = await repo.video_meta(db, video_id, video) if video or platforms.is_ext(video_id) else None
     if transcript is None:
-        if meta is None or meta.title == video_id:
-            meta = await fetch_meta(video_id, ctx["settings"].generic_proxy_url or None)
-        transcript = await ctx["transcripts"].get(video_id)
+        if platforms.is_ext(video_id):
+            if user_id is None:
+                raise NoTranscript("Текст этого видео можно получить в личке с ботом.")
+            if not speech.available(ctx["settings"]):
+                raise NoTranscript("Конспект и текст таких видео пока не делаются: на сервере не включено "
+                                   "распознавание речи.")
+            transcript = await speech.transcribe(ctx, video_id, user_id, status)
+            async with sm() as db:
+                meta = await repo.video_meta(db, video_id)   # название могло появиться при скачивании звука
+        else:
+            if meta is None or meta.title == video_id:
+                meta = await fetch_meta(video_id, ctx["settings"].generic_proxy_url or None)
+            try:
+                transcript = await ctx["transcripts"].get(video_id)
+            except (NoTranscript, Blocked) as e:
+                if user_id is None or not speech.available(ctx["settings"]):
+                    raise
+                log.info("no subtitles for %s (%s) — speech recognition", video_id, e)
+                transcript = await speech.transcribe(ctx, video_id, user_id, status)
         async with sm() as db:
             await repo.save_transcript(db, meta, transcript)
             await db.commit()
     return meta, transcript
 
 
+def _source_note(transcript) -> str:
+    return repo.source_note(transcript.source, transcript.is_generated)
+
+
 def _transcript_file(meta: VideoMeta, transcript) -> tuple[bytes, str]:
-    kind = "авто-субтитры" if transcript.is_generated else "субтитры автора"
-    header = f"{meta.title}\n{meta.url}\nЯзык: {transcript.language} ({kind})\n\n"
+    header = f"{meta.title}\n" + (f"{meta.url}\n" if meta.url else "") + \
+        f"Язык: {transcript.language} ({_source_note(transcript)})\n\n"
     return (header + transcript.as_timestamped()).encode(), safe_filename(meta.title, "текст видео.txt")
 
 
@@ -220,14 +268,15 @@ async def make_transcript(ctx, *, job_id: int, user_id: int, chat_id: int, video
 
     try:
         await _status(bot, chat_id, status_message_id, "⏳ Получаю текст видео…")
-        meta, transcript = await _get_transcript(ctx, video_id)
+        meta, transcript = await _get_transcript(ctx, video_id, user_id, _say(bot, chat_id, status_message_id))
         tag = await _library_tag(ctx, user_id, video_id, "transcript")
         data, name = _transcript_file(meta, transcript)
         dl, _ = await _dl_options(ctx, user_id, video_id)
         async with sm() as db:
             has_summary = await library.has(db, user_id, video_id, "summary")
-        await _send_transcript(bot, chat_id, meta.title, data, name, reply_to, tag=tag,
-                               reply_markup=kb.after_transcript(video_id, dl, has_summary))
+        markup = kb.after_transcript(video_id, dl, has_summary)
+        if not await _send_short_text(bot, chat_id, meta, transcript, tag, reply_to, markup):
+            await _send_transcript(bot, chat_id, meta.title, data, name, reply_to, tag=tag, reply_markup=markup)
         try:
             await bot.delete_message(chat_id, status_message_id)
         except TelegramBadRequest:
@@ -559,7 +608,7 @@ async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video
     try:
         # 1. Расшифровка (из кэша или с YouTube) — конспект пишется по ней; сам файл присылается отдельной кнопкой
         await _status(bot, chat_id, status_message_id, "⏳ Получаю текст видео…")
-        meta, transcript = await _get_transcript(ctx, video_id)
+        meta, transcript = await _get_transcript(ctx, video_id, user_id, _say(bot, chat_id, status_message_id))
 
         # 2. Конспект (из кэша или от модели)
         await _status(bot, chat_id, status_message_id, texts.WRITING_SUMMARY)
@@ -576,8 +625,8 @@ async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video
                               filename=safe_filename(meta.title, "конспект.md")),
             caption=f"📝 Конспект файлом · 🔖 {tag}",
         )
-        note = " (авто-субтитры)" if transcript.is_generated else ""
-        cover = await pick_thumbnail(video_id)
+        note = f" ({_source_note(transcript)})" if transcript.is_generated else ""
+        cover = None if platforms.is_ext(video_id) else await pick_thumbnail(video_id)
         await send_article(bot, chat_id, render.summary_blocks(meta, summary, note, cover, tag),
                            render.summary_html(meta, summary, tag),
                            reply_markup=await _download_kb(ctx, user_id, video_id, summary=True),
@@ -775,7 +824,7 @@ async def resend_ready(ctx, *, user_id: int, chat_id: int, video_id: str, qualit
         return False
     make, short = await _captions_or_plain(ctx, user_id, video_id, tag=tag)
     items = _cached_parts(f.file_id)
-    after = None if other_site else kb.after_video(video_id)
+    after = None if platforms.is_file(video_id) else kb.after_video(video_id)   # у других площадок — без «канала»
     n = len(items)
     try:
         for i, (fid, start, dur) in enumerate(items, 1):
@@ -1035,7 +1084,7 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
     label = QUALITY_LABELS.get(quality, quality)
     other_site = platforms.is_ext(video_id)   # RuTube, VK, Instagram: без библиотеки и кнопки «Конспект»
     site = platforms.name_of(video_id)
-    after = None if other_site else kb.after_video(video_id)
+    after = None if platforms.is_file(video_id) else kb.after_video(video_id)   # у других площадок — без «канала»
 
     async def finish(ok: bool, err: str | None = None):
         async with sm() as db:
@@ -1191,7 +1240,8 @@ async def deep_dive(ctx, *, job_id: int, user_id: int, chat_id: int, video_id: s
         await _status(bot, chat_id, status_message_id, "❌ Конспект устарел — пришлите ссылку на видео ещё раз.")
         await finish(False, "no summary")
         return
-    meta = VideoMeta(video_id, video.title, video.author)
+    async with sm() as db:
+        meta = await repo.video_meta(db, video_id, video)
     sec = summary["sections"][idx]
     provider = None
     try:

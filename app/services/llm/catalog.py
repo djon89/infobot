@@ -103,6 +103,7 @@ class ORModel:
     completion: float        # $ за токен на выходе
     params: frozenset
     outputs: frozenset = frozenset({"text"})   # что модель выдаёт: text, image, audio…
+    inputs: frozenset = frozenset({"text"})    # что принимает: text, image, audio… (звук — для распознавания речи)
 
     @property
     def vendor(self) -> str:
@@ -135,11 +136,13 @@ class ORModel:
 def _parse(d) -> ORModel | None:
     try:
         p = d.get("pricing") or {}
-        outputs = (d.get("architecture") or {}).get("output_modalities") or ["text"]
+        arch = d.get("architecture") or {}
+        outputs = arch.get("output_modalities") or ["text"]
+        inputs = arch.get("input_modalities") or ["text"]
         return ORModel(str(d["id"]), str(d.get("name") or d["id"]), int(d.get("created") or 0),
                        int(d.get("context_length") or 0), float(p.get("prompt") or 0),
                        float(p.get("completion") or 0), frozenset(d.get("supported_parameters") or ()),
-                       frozenset(str(x).lower() for x in outputs))
+                       frozenset(str(x).lower() for x in outputs), frozenset(str(x).lower() for x in inputs))
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
 

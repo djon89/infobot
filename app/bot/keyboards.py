@@ -13,13 +13,30 @@ from aiogram.types import InlineKeyboardMarkup
 from app.services.downloader import AUDIO_DEFAULTS, QUALITY_LABELS, AudioTrack, human_size
 
 
+def _ext(video_id: str) -> bool:
+    """Не YouTube (другая площадка или файл): нет «Ещё видео канала» и «Следить за каналом»."""
+    return video_id.startswith(".")
+
+
+def _file(video_id: str) -> bool:
+    """Файл, присланный боту: скачивать нечего — он и так в чате."""
+    return video_id.startswith(".u")
+
+
 def video_actions(video_id: str, dl, extras=()) -> InlineKeyboardMarkup:
+    if _file(video_id):
+        return file_card(video_id)
     main, more = _dl_buttons(video_id, dl, extras)
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [main],
-        *more,
-        [B(text="🎚 Другое качество", callback_data=f"pick:{video_id}"), channel_button(video_id)],
-    ])
+    tail = [B(text="🎚 Другое качество", callback_data=f"pick:{video_id}")]
+    if not _ext(video_id):
+        tail.append(channel_button(video_id))
+    return InlineKeyboardMarkup(inline_keyboard=[[main], *more, tail])
+
+
+def file_card(video_id: str) -> InlineKeyboardMarkup:
+    """Файл, звук или голосовое, присланные боту: конспект или текст (по речи)."""
+    return InlineKeyboardMarkup(inline_keyboard=[[B(text="📝 Конспект", callback_data=f"s:{video_id}"),
+                                                  B(text="📄 Текст", callback_data=f"tr:{video_id}")]])
 
 
 def invite_button(text: str = "🎁 Пригласить ещё друзей") -> InlineKeyboardMarkup:
@@ -120,9 +137,10 @@ def quality_picker(video_id: str, sizes: dict[str, int], limit: int,
 
 def ext_qualities(video_id: str, sizes: dict[str, int], limit: int, max_quality: str | None, part: int | None,
                   hd: bool = False, cached=()) -> InlineKeyboardMarkup:
-    """Видео с других площадок, когда размеры уже известны: все качества сразу (кнопок там и так немного)."""
-    return InlineKeyboardMarkup(inline_keyboard=_quality_buttons(
-        video_id, sizes, limit, max_quality, part, hd, lambda q: f"dl:{video_id}:{q}:orig", cached))
+    """Видео с других площадок, когда размеры уже известны: конспект и текст, а под ними все качества сразу."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [B(text="📝 Конспект", callback_data=f"s:{video_id}"), B(text="📄 Текст видео", callback_data=f"tr:{video_id}")],
+        *_quality_buttons(video_id, sizes, limit, max_quality, part, hd, lambda q: f"dl:{video_id}:{q}:orig", cached)])
 
 
 def audio_picker(video_id: str, quality: str, tracks: list[AudioTrack]) -> InlineKeyboardMarkup:
@@ -166,9 +184,10 @@ def _dl_buttons(video_id: str, dl, extras=()) -> tuple[B, list[list[B]]]:
 
 
 def ext_card(video_id: str, dl, extras=()) -> InlineKeyboardMarkup:
-    """Видео с RuTube, VK или Instagram: только скачать (конспекты — для YouTube)."""
+    """Видео с RuTube, VK, Instagram, TikTok…: конспект и текст (по речи — субтитров там нет) и скачивание."""
     main, more = _dl_buttons(video_id, dl, extras)
-    rows = [[main], *more]
+    rows = [[B(text="📝 Конспект", callback_data=f"s:{video_id}"),
+             B(text="📄 Текст видео", callback_data=f"tr:{video_id}")], [main], *more]
     tail = [B(text="🎚 Другое качество", callback_data=f"pick:{video_id}")]
     if dl.quality != "audio":
         tail.insert(0, B(text="🎧 Только звук", callback_data=f"dl:{video_id}:audio:orig"))
@@ -205,17 +224,21 @@ def video_card(video_id: str, dl, extras=(), has_summary: bool = False,
 
 def after_transcript(video_id: str, dl, has_summary: bool = False) -> InlineKeyboardMarkup:
     """Под текстом видео — что ещё можно сделать с этим видео (уже без лимита)."""
-    main, _ = _dl_buttons(video_id, dl)
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [B(text="📝 Открыть конспект" if has_summary else "📝 Конспект", callback_data=f"s:{video_id}"),
-         channel_button(video_id)],
-        [main]])
+    first = [B(text="📝 Открыть конспект" if has_summary else "📝 Конспект", callback_data=f"s:{video_id}")]
+    if not _ext(video_id):
+        first.append(channel_button(video_id))
+    rows = [first]
+    if not _file(video_id):
+        rows.append([_dl_buttons(video_id, dl)[0]])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def after_video(video_id: str) -> InlineKeyboardMarkup:
-    """Под скачанным видео: конспект этого видео и другие видео канала."""
-    return InlineKeyboardMarkup(inline_keyboard=[[B(text="📝 Конспект", callback_data=f"s:{video_id}"),
-                                                  channel_button(video_id)]])
+    """Под скачанным видео: конспект этого видео и другие видео канала (у YouTube)."""
+    row = [B(text="📝 Конспект", callback_data=f"s:{video_id}")]
+    if not _ext(video_id):
+        row.append(channel_button(video_id))
+    return InlineKeyboardMarkup(inline_keyboard=[row])
 
 
 def summary_actions(video_id: str, dl, extras=(), share: str | None = None,
@@ -225,17 +248,19 @@ def summary_actions(video_id: str, dl, extras=(), share: str | None = None,
     last = [B(text="📚 Библиотека", callback_data="lib:a:0")]
     if share:
         last.insert(0, B(text="📤 Поделиться", url=share))
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [B(text="⚡ Коротко", callback_data=f"sh:{video_id}"),
-         B(text="🔍 Подробнее о части", callback_data=f"dp:{video_id}")],
-        [main],
-        *more,
-        [B(text="🎚 Другое качество", callback_data=f"pick:{video_id}"),
-         B(text="📄 Текст видео", callback_data=f"tr:{video_id}")],
-        [channel_button(video_id), B(text="➕ Следить за каналом", callback_data=f"fv:{video_id}")],
-        last,
-        *([[B(text=COMPARE_TEXT, callback_data=f"s3:{video_id}")]] if compare else []),
-    ])
+    text_btn = B(text="📄 Текст видео", callback_data=f"tr:{video_id}")
+    rows = [[B(text="⚡ Коротко", callback_data=f"sh:{video_id}"),
+             B(text="🔍 Подробнее о части", callback_data=f"dp:{video_id}")]]
+    if _file(video_id):                     # файл и так в чате — скачивать нечего
+        rows.append([text_btn])
+    else:
+        rows += [[main], *more, [B(text="🎚 Другое качество", callback_data=f"pick:{video_id}"), text_btn]]
+    if not _ext(video_id):
+        rows.append([channel_button(video_id), B(text="➕ Следить за каналом", callback_data=f"fv:{video_id}")])
+    rows.append(last)
+    if compare:
+        rows.append([B(text=COMPARE_TEXT, callback_data=f"s3:{video_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def sections_picker(video_id: str, sections: list[dict]) -> InlineKeyboardMarkup:

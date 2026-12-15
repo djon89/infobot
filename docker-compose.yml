@@ -15,7 +15,8 @@ services:
     command: arq app.worker.main.WorkerSettings
     env_file: .env
     restart: unless-stopped
-    volumes: [backups:/backups:ro]
+    # tgapi — файлы, присланные боту, со своего сервера Bot API (распознавание речи из файлов до 2 ГБ)
+    volumes: [backups:/backups:ro, tgapi:/var/lib/telegram-bot-api:ro]
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}

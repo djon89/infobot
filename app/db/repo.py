@@ -72,6 +72,28 @@ def video_transcript(v: Video) -> Transcript | None:
                       [Segment(a, b) for a, b in v.segments], v.transcript_source or "cache")
 
 
+async def video_meta(s: AsyncSession, video_id: str, video: Video | None = None) -> VideoMeta | None:
+    """Название, автор и ссылка видео. У других площадок — из ext_videos (ссылка на оригинал), у файлов — без ссылки."""
+    from app.services import platforms
+    from .models import ExtVideo
+    if video is None:
+        video = await s.get(Video, video_id)
+    if platforms.is_ext(video_id):
+        row = await s.get(ExtVideo, video_id)
+        title = (row and row.title) or (video and video.title != video_id and video.title) \
+            or f"Видео · {platforms.name_of(video_id)}"
+        link = "" if platforms.is_file(video_id) or row is None else row.url
+        return VideoMeta(video_id, title, (row and row.author) or (video and video.author), link=link)
+    return VideoMeta(video_id, video.title, video.author) if video else None
+
+
+def source_note(transcript_source: str | None, is_generated: bool | None) -> str:
+    """Откуда текст видео — для подписи к конспекту и файлу: «распознано по речи», «авто-субтитры»…"""
+    if str(transcript_source or "").startswith("stt"):
+        return "распознано по речи"
+    return "авто-субтитры" if is_generated else "субтитры автора"
+
+
 async def save_transcript(s: AsyncSession, meta: VideoMeta, t: Transcript) -> Video:
     v = await s.get(Video, meta.video_id) or Video(id=meta.video_id)
     v.title, v.author = meta.title, meta.author
