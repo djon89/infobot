@@ -1,5 +1,4 @@
 import json
-import os
 import stat
 from types import SimpleNamespace as NS
 
@@ -132,3 +131,36 @@ def test_idea_title_punctuation():
     from app.render import idea_title
     assert idea_title("Точка спокойствия исчезла") == "Точка спокойствия исчезла."
     assert idea_title("Что дальше?") == "Что дальше?" and idea_title(" Итог. ") == "Итог."
+
+
+@pytest.mark.parametrize("reason, subs, kind, text", [
+    ("Sign in to confirm you’re not a bot", [], "blocked", ""),                    # проверка «не бот» — пробуем звук
+    ("Войдите, чтобы подтвердить, что вы не бот", [], "blocked", ""),
+    ("Video unavailable", ["The uploader has not made this video available in your country"], "blocked", ""),
+    (None, [], "blocked", ""),                                                     # причина не указана
+    ("This video is private", [], "error", "приватное"),
+    ("Join this channel to get access to members-only content like this video", [], "error", "спонсоров"),
+    ("This live event will begin in 3 hours.", [], "error", "ещё не началась"),
+    ("Премьера состоится 20 декабря", [], "error", "ещё не началась"),
+    ("This video requires payment to watch", [], "error", "платное"),
+])
+async def test_unplayable_video_reasons(monkeypatch, caplog, reason, subs, kind, text):
+    """«Видео нельзя воспроизвести»: понятная причина человеку, без тревоги владельцу; временное — распознаём речь."""
+    import logging
+    from youtube_transcript_api import VideoUnplayable
+    from app.services.transcript import yta
+    from app.services.transcript.base import Blocked, TranscriptError
+    from app.services.transcript.chain import TranscriptChain
+
+    class Api:
+        def __init__(self, proxy_config=None):
+            pass
+
+        def list(self, video_id):
+            raise VideoUnplayable(video_id, reason, subs)
+    monkeypatch.setattr(yta, "YouTubeTranscriptApi", Api)
+    chain = TranscriptChain([yta.YTATranscriptProvider(["ru"])])
+    with caplog.at_level(logging.INFO), pytest.raises(TranscriptError) as e:
+        await chain.get("D5g7EId3bvc")
+    assert isinstance(e.value, Blocked) is (kind == "blocked") and text in str(e.value)
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]           # тревоги владельцу нет

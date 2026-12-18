@@ -1,18 +1,44 @@
 """Субтитры через youtube-transcript-api (+ резидентный прокси против банов YouTube)."""
 import asyncio
+import logging
 
 from youtube_transcript_api import (
     AgeRestricted,
     IpBlocked,
     NoTranscriptFound,
+    PoTokenRequired,
     RequestBlocked,
     TranscriptsDisabled,
     VideoUnavailable,
+    VideoUnplayable,
     YouTubeTranscriptApi,
 )
 from youtube_transcript_api.proxies import GenericProxyConfig, WebshareProxyConfig
 
 from .base import Blocked, NoTranscript, Segment, Transcript, TranscriptError
+
+log = logging.getLogger(__name__)
+
+# «Видео нельзя воспроизвести» — YouTube объясняет почему, иногда на языке прокси. Слова причины → что сказать
+# человеку. None — субтитры не дали, но звук скачать, может, получится: пробуем распознать речь (Blocked).
+_UNPLAYABLE = [
+    (("not a bot", "не бот", "unusual traffic", "необычный трафик"), None),
+    (("private", "приватн", "частн"), "Видео приватное — его видит только автор."),
+    (("members", "join this channel", "спонсор", "участник"), "Видео только для спонсоров канала — бот его не видит."),
+    (("live event", "premiere", "will begin", "трансляци", "премьер", "начнётся", "начнется"),
+     "Это трансляция или премьера, которая ещё не началась. Пришлите ссылку, когда видео выйдет."),
+    (("payment", "purchase", "rent", "оплат", "купить", "покуп", "прокат"), "Это платное видео — такие бот не обрабатывает."),
+]
+
+
+def unplayable(e: VideoUnplayable) -> TranscriptError:
+    """Ошибка «нельзя воспроизвести» → понятная причина, а если она временная или непонятная (блокировка по стране,
+    «докажите, что вы не бот») — Blocked: тогда бот попробует скачать звук и распознать речь сам."""
+    text = " ".join([e.reason or "", *(e.sub_reasons or [])]).lower()
+    for words, message in _UNPLAYABLE:
+        if any(w in text for w in words):
+            return Blocked("YouTube не отдал субтитры серверу.") if message is None else TranscriptError(message)
+    return Blocked("YouTube не отдал субтитры этого видео.")
 
 
 def pick_transcript(transcripts: list, preferred: list[str]):
@@ -53,18 +79,21 @@ class YTATranscriptProvider:
         api = YouTubeTranscriptApi(proxy_config=self._proxy)
         try:
             tl = list(api.list(video_id))
+            chosen = pick_transcript(tl, self._preferred)
+            if chosen is None:
+                raise NoTranscript("У этого видео нет субтитров.")
+            fetched = chosen.fetch()
         except (TranscriptsDisabled, NoTranscriptFound):
             raise NoTranscript("У этого видео нет субтитров.")
-        except (IpBlocked, RequestBlocked):
+        except (IpBlocked, RequestBlocked, PoTokenRequired):
             raise Blocked("YouTube заблокировал запрос (IP сервера).")
         except AgeRestricted:
             raise TranscriptError("Видео с возрастным ограничением — субтитры недоступны.")
         except VideoUnavailable:
             raise TranscriptError("Видео недоступно (удалено или приватное).")
-        chosen = pick_transcript(tl, self._preferred)
-        if chosen is None:
-            raise NoTranscript("У этого видео нет субтитров.")
-        fetched = chosen.fetch()
+        except VideoUnplayable as e:
+            log.info("youtube unplayable %s: %s | %s", video_id, e.reason, "; ".join(e.sub_reasons or []))
+            raise unplayable(e) from e
         segments = [Segment(s.start, s.text.replace("\n", " ").strip()) for s in fetched.snippets if s.text.strip()]
         return Transcript(video_id, chosen.language_code, chosen.is_generated, segments, self.name)
 

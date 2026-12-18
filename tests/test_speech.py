@@ -351,3 +351,16 @@ async def test_file_summary_uses_telegram_file(wctx, monkeypatch, tmp_path):
     assert msg.args[1].startswith("📄 <b>Голосовое от 15.12 10:52</b>") and "кусок с 0" in msg.args[1]
     cbs = [b.callback_data for row in msg.kwargs["reply_markup"].inline_keyboard for b in row]
     assert cbs == [f"s:{vid}"]                                     # дальше — конспект; скачивать файл не нужно
+
+
+async def test_unplayable_video_falls_back_to_speech(wctx, monkeypatch):
+    """YouTube не отдал субтитры серверу («не бот», блокировка по стране) — бот сам достаёт звук и делает конспект."""
+    from app.services.transcript.base import Blocked
+    monkeypatch.setattr(tasks, "fetch_meta", AsyncMock(return_value=VideoMeta("D5g7EId3bvc", "Ролик", "Канал")))
+    wctx["transcripts"].get = AsyncMock(side_effect=Blocked("YouTube не отдал субтитры серверу."))
+    async with wctx["sessionmaker"]() as s:
+        await repo.create_job(s, 2, "D5g7EId3bvc")
+        await s.commit()
+    await tasks.process_youtube(wctx, job_id=1, user_id=2, chat_id=20, video_id="D5g7EId3bvc", status_message_id=5)
+    assert wctx["bot"].send_rich_message.await_count == 1
+    wctx["downloader"].download.assert_awaited_once_with("D5g7EId3bvc", "audio", "orig", url=None)
