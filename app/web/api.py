@@ -130,6 +130,8 @@ class Api:
             "plan": {"key": u.plan.key, "title": u.plan.title, "max_quality": u.plan.max_quality,
                      "until": sub.expires_at.isoformat() if sub else None, "auto_renew": bool(sub and sub.auto_renew)},
             "limits": {"summary": bucket("summary"), "download": bucket("download"), "days": u.window_days,
+                       "short": {"used": u.short[0], "limit": u.short[1]} if u.short else None,
+                       "short_unlimited": u.plan.key == "premium",
                        "reset_at": u.reset_at.isoformat() if u.reset_at else None},
             "bot": {"username": username, "name": name},
             "invite": referrals.ref_link(username, tg.id) if username else None,

@@ -339,13 +339,21 @@ async function renderProfile(view) {
     const pct = Math.min(100, Math.round((x.used / Math.max(1, x.limit)) * 100));
     return `<p style="margin:10px 0 0">${name}: ${x.used} из ${x.limit}${x.bonus ? ` · бонусы ${x.bonus}` : ""}</p><div class="bar"><i style="width:${pct}%"></i></div>`;
   };
+  const shortLine = (l) => {
+    if (l.short_unlimited) return `<p class="hint" style="margin-top:10px">⚡ Короткие ролики (до 5 мин) — без лимита, скачиваются сразу</p>`;
+    const sh = l.short;
+    if (!sh) return "";
+    const pct = Math.min(100, Math.round((sh.used / Math.max(1, sh.limit)) * 100));
+    return `<p style="margin:10px 0 0">⚡ Короткие ролики: ${sh.used} из ${sh.limit} бесплатно</p><div class="bar"><i style="width:${pct}%"></i></div>
+      <div class="hint">Рилсы, TikTok, Shorts скачиваются сразу, без выбора качества. Эти ${sh.limit} — сверх лимита, дальше — из скачиваний.</div>`;
+  };
   const plan = me.plan;
   const until = plan.until ? ` до ${when(plan.until)}${plan.auto_renew ? " · продлевается сам" : ""}` : "";
   const prices = (me.prices || []).map((p) => `<button class="btn" data-buy="${p.key}">⭐ ${esc(p.title)} — ${p.rub} ₽
       <small>${p.stars} ⭐${p.old_rub ? ` · вместо ${p.old_rub} ₽` : ""}${p.saving ? ` · выгоднее на ${p.saving}%` : ""}${p.until ? ` · до ${when(p.until)}` : ""}</small></button>`).join("");
   view.innerHTML = `<div class="section"><h3>${plan.key === "premium" ? "⭐" : plan.key === "owner" ? "👑" : "🆓"} ${esc(plan.title)}${until}</h3>
       <div class="hint">За ${me.limits.days} дн.${me.limits.reset_at ? ` · обновятся ${when(me.limits.reset_at)}` : ""}</div>
-      ${lim("summary", "📝 Конспекты")}${lim("download", "⬇️ Скачивания")}</div>
+      ${lim("summary", "📝 Конспекты")}${lim("download", "⬇️ Скачивания")}${shortLine(me.limits)}</div>
     ${prices ? `<div class="section"><h3>Премиум</h3><div class="hint">Больше конспектов и скачиваний, видео в полном качестве,
       короткие видео без лимита, без очереди. Оплата — звёздами Telegram.</div>${prices}</div>` : ""}
     ${me.invite ? `<div class="section"><h3>🎁 Пригласить друга</h3><div class="hint">Друг получит подарок, а вы — бонусы,

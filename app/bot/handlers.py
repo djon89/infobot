@@ -43,6 +43,8 @@ HELP = (
     "пришлю текст и конспект.\n"
     "Статья на сайте, пост в X или Telegram-канале, документ (PDF, Word, TXT), пересланный длинный пост — "
     "пришлите ссылку, файл или перешлите сообщение: сделаю конспект текста.\n"
+    "Короткие ролики (рилсы, TikTok, YouTube Shorts, мемы из X — до 10 МБ) скачиваются сразу, без выбора качества: "
+    "3 в неделю бесплатно сверх лимита, дальше — из лимита скачиваний; в Премиуме — без лимита.\n"
     "Лимиты — отдельно на конспекты и скачивания за неделю; повторно открыть свой конспект, разобрать его часть "
     "или скачать то же видео в другом качестве — бесплатно. "
     "Можно прислать сразу несколько ссылок — до 10 за раз.\n\n"
@@ -173,7 +175,9 @@ async def _deny_quality(o: Origin, plan, rt, video_id: str):
 
 
 async def _enqueue_download(o, settings: Settings, sessionmaker, arq: ArqRedis,
-                            video_id: str, quality: str, audio: str):
+                            video_id: str, quality: str, audio: str, free_reason: str | None = None, note: str = ""):
+    """free_reason — скачивание не тратит лимит (например, короткий ролик из бесплатного резерва);
+    note — пояснение в сообщении «⏳ Скачивание в очереди (…)»."""
     if not isinstance(o, Origin):
         o = Origin.from_cb(o)
     capped = hd = False
@@ -195,7 +199,7 @@ async def _enqueue_download(o, settings: Settings, sessionmaker, arq: ArqRedis,
             else:
                 quality, capped = plans.cap_quality(plan, quality), True
         short = plan.key == "premium" and limits.short_free(plan, await downloads.cached_duration(arq, video_id))
-        if not short and (d := await limits.reserve(s, settings, o.user.id, "download", video_id)):
+        if not short and not free_reason and (d := await limits.reserve(s, settings, o.user.id, "download", video_id)):
             await s.commit()
             await _deny(o, settings, rt, d, sessionmaker)
             return
@@ -204,12 +208,14 @@ async def _enqueue_download(o, settings: Settings, sessionmaker, arq: ArqRedis,
             await limits.use_hd(s, o.user.id, job.id)
         if short:              # короткое видео в Премиуме — лимит не тратит
             await limits.mark_uncounted(s, job.id, "short")
+        elif free_reason:
+            await limits.mark_uncounted(s, job.id, free_reason)
         priority = await jobq.has_priority(s, settings, o.user.id)
         await s.commit()
     try:
         await o.ack("Скачиваю…")
         label = QUALITY_LABELS.get(quality, quality) + (" — максимум бесплатного тарифа" if capped else "") + \
-            (" — бонусное скачивание в HD 🎁" if hd else "")
+            (" — бонусное скачивание в HD 🎁" if hd else "") + note
         ahead = await jobq.waiting(arq, DOWNLOAD_QUEUE)
         status = await o.reply(f"⏳ Скачивание в очереди ({label})…" + jobq.note(ahead, priority),
                                reply_markup=None if priority or not ahead else kb.upsell(rt))

@@ -131,6 +131,7 @@ class Settings(BaseSettings):
     # Распознавание речи (видео без субтитров, другие площадки, файлы): по умолчанию — Gemini через OpenRouter.
     # Модель задаётся настройкой stt_model (/set); пусто — новейшая Gemini Flash со звуком.
     auto_download_mb: int = 10      # короткий ролик по ссылке (рилс, TikTok, X, Shorts) до N МБ — скачать сразу; 0 — нет
+    short_free: int = 3             # бесплатно: столько коротких роликов (скачанных сразу) за окно — сверх лимита
     stt_model: str = ""
     stt_free_minutes: int = 30       # бесплатно: распознаём видео до N минут
     stt_premium_minutes: int = 180   # Премиум: до N минут

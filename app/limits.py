@@ -34,6 +34,18 @@ def short_free(plan, duration: int | float | None) -> bool:
     return plan.key == "premium" and bool(duration) and 0 < duration <= SHORT_SEC
 
 
+RESERVE = "reserve"    # короткий ролик по ссылке из бесплатного резерва (short_free за окно, сверх лимита)
+
+
+async def reserve_used(s, user_id: int, days: int) -> int:
+    """Сколько бесплатных коротких роликов из резерва человек скачал за последние days дней."""
+    since, fresh = utcnow() - timedelta(days=days), utcnow() - STALE_QUEUED
+    q = (select(func.count()).select_from(Job).join(UncountedJob, UncountedJob.job_id == Job.id)
+         .where(Job.user_id == user_id, UncountedJob.reason == RESERVE, Job.created_at >= since,
+                (Job.status == "done") | ((Job.status == "queued") & (Job.created_at >= fresh))))
+    return (await s.execute(q)).scalar_one()
+
+
 async def mark_uncounted(s, job_id: int, reason: str = "short") -> None:
     if await s.get(UncountedJob, job_id) is None:
         s.add(UncountedJob(job_id=job_id, reason=reason))
@@ -83,6 +95,7 @@ class Usage:
     reset_at: datetime | None                      # None — окно ещё не открыто (ничего не потрачено)
     bonus: dict[str, int] = field(default_factory=dict)          # сколько бонусов осталось
     bonus_expires: dict[str, datetime | None] = field(default_factory=dict)  # когда сгорает ближайший
+    short: tuple[int, int] | None = None   # бесплатные короткие ролики: (скачано, всего) — только бесплатный тариф
 
     def limit(self, bucket: str) -> int | None:
         return self.plan.limit(bucket)
@@ -200,6 +213,8 @@ async def usage(s, settings: Settings, user_id: int, rt: runtime.Runtime | None 
     win = await _active_window(s, user_id)
     used = {b: (await _used(s, user_id, b, _aware(win.started_at)) if win else 0) for b in BUCKETS}
     u = Usage(plan, rt.limit_days, used, _aware(win.ends_at) if win else None)
+    if plan.key == "free" and rt.short_free > 0:
+        u.short = (await reserve_used(s, user_id, rt.limit_days), rt.short_free)
     if not plan.unlimited:
         for b in BONUS_BUCKETS:
             live = [(p, left) for p, left in await packs(s, user_id, b) if left > 0]

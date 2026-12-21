@@ -139,7 +139,23 @@ WHAT_I_DO = ("Пришлите ссылку на YouTube-видео — и вы�
 
 def _free_line(rt) -> str:
     free = amounts(rt.free_summaries, rt.free_downloads)
-    return f"\n\n<i>Бесплатно {every_days(rt.limit_days)}: {free}.</i>" if free else ""
+    if not free:
+        return ""
+    short = (f" Плюс {rt.short_free} {plural(rt.short_free, 'короткий ролик', 'коротких ролика', 'коротких роликов')} "
+             "(рилсы, TikTok, Shorts) — они скачиваются сразу." if getattr(rt, "short_free", 0) else "")
+    return f"\n\n<i>Бесплатно {every_days(rt.limit_days)}: {free}.{short}</i>"
+
+
+def short_status(u: Usage) -> str:
+    """Строка о коротких роликах для статуса тарифа."""
+    if u.plan.key == "premium":
+        return "⚡ Короткие ролики (до 5 минут) — без лимита, скачиваются сразу"
+    if u.short is None:
+        return ""
+    used, total = u.short
+    left = max(0, total - used)
+    return (f"⚡ Короткие ролики скачиваются сразу: бесплатно ещё {left} из {total} за {period(u.window_days)}"
+            + (", дальше — из лимита скачиваний" if left else " — дальше они тратят обычные скачивания"))
 
 
 def gift_line(summaries: int, downloads: int, days: int | None, who: str = "Подарок от друга") -> str:
@@ -360,6 +376,8 @@ def plan_status(u: Usage, sub, tz: str) -> str:
              f"скачивания {u.used['download']} из {u.limit('download')}")
     if u.reset_at:
         line += f" · обновятся {when(u.reset_at, tz)}"
+    if short := short_status(u):
+        line += f"\n{short}"
     if bonus := bonus_status(u, tz):
         line += f"\n🎁 Бонусы сверх лимита: {bonus}"
     return line

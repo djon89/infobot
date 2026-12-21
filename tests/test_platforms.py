@@ -349,15 +349,42 @@ async def test_small_video_by_link_downloads_right_away(wctx, monkeypatch):
     await tasks.card_sizes(wctx, chat_id=10, message_id=78, user_id=2, video_id=big.id, auto=True)
     enq.assert_not_awaited()
 
-    from app import limits                                               # скачиваний не осталось — молча
-    monkeypatch.setattr(limits, "available", AsyncMock(return_value=0))
+    from app import limits
+    monkeypatch.setattr(limits, "available", AsyncMock(return_value=0))  # обычные скачивания закончились…
     other = platforms.extract_links("https://www.tiktok.com/@a/video/7234567890123456789")[0]
     async with wctx["sessionmaker"]() as s:
         await platforms.remember(s, other)
         await s.commit()
     wctx["downloader"].probe = AsyncMock(return_value=ProbeResult(other.id, "Мем", 15, {"360": 2**20}))
     await tasks.card_sizes(wctx, chat_id=10, message_id=79, user_id=2, video_id=other.id, auto=True)
+    kw = enq.await_args.kwargs                                           # …но есть бесплатный резерв коротких
+    assert kw["free_reason"] == limits.RESERVE and "бесплатно, осталось 2 из 3" in kw["note"]
+
+    enq.reset_mock()                                                     # и резерв кончился — молча, карточка
+    monkeypatch.setattr(limits, "reserve_used", AsyncMock(return_value=3))
+    await tasks.card_sizes(wctx, chat_id=10, message_id=80, user_id=2, video_id=other.id, auto=True)
     enq.assert_not_awaited()
+
+
+async def test_short_reserve_is_free_and_explained(wctx):
+    """Короткий ролик из резерва: задача не тратит лимит скачиваний, резерв уменьшается, статус объясняет правило."""
+    from app import limits, texts
+    from app.services.downloader import ProbeResult
+    wctx["redis"].zcard = AsyncMock(return_value=0)
+    link = platforms.extract_links("https://www.tiktok.com/@a/video/7234567890123456700")[0]
+    async with wctx["sessionmaker"]() as s:
+        await platforms.remember(s, link)
+        await s.commit()
+    wctx["downloader"].probe = AsyncMock(return_value=ProbeResult(link.id, "Мем", 15, {"360": 2**20}))
+    await tasks.card_sizes(wctx, chat_id=10, message_id=81, user_id=2, video_id=link.id, auto=True)
+    status = wctx["bot"].send_message.await_args.args[1]
+    assert "⚡ короткий ролик — бесплатно, осталось 2 из 3" in status
+    assert wctx["redis"].enqueue_job.await_args.args[0] == "download_video"
+    async with wctx["sessionmaker"]() as s:
+        u = await limits.usage(s, ST, 2)
+        assert u.used["download"] == 0 and u.short == (1, 3)              # лимит скачиваний не тронут
+        line = texts.plan_status(u, None, "Europe/Moscow")
+    assert "⚡ Короткие ролики скачиваются сразу: бесплатно ещё 2 из 3" in line
 
 
 async def test_link_card_asks_for_auto_download(sm):

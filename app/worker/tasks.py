@@ -823,10 +823,20 @@ async def _auto_download(ctx, user_id: int, chat_id: int, video_id: str, dl) -> 
             return False
         plan = await plans.plan_for(db, settings, user_id, rt)
         free = limits.short_free(plan, await downloads.cached_duration(ctx.get("redis"), video_id))
+        reason, note = None, ""
         if not free and not await limits.known(db, user_id, "download", video_id):
-            left = await limits.available(db, settings, user_id, "download")
-            if left is not None and left <= 0:
-                return False
+            used = await limits.reserve_used(db, user_id, rt.limit_days) if plan.key == "free" else rt.short_free
+            per = texts.period(rt.limit_days)
+            if used < rt.short_free:       # бесплатный резерв коротких роликов — сверх лимита скачиваний
+                reason = limits.RESERVE
+                note = (f" · ⚡ короткий ролик — бесплатно, осталось {rt.short_free - used - 1} из "
+                        f"{rt.short_free} за {per}")
+            else:
+                left = await limits.available(db, settings, user_id, "download")
+                if left is not None and left <= 0:
+                    return False
+                if plan.key == "free" and rt.short_free:
+                    note = f" · ⚡ короткий ролик — из лимита скачиваний: бесплатные {rt.short_free} за {per} уже скачаны"
     from app.bot.handlers import Origin, _enqueue_download
     bot = ctx["bot"]
 
@@ -838,7 +848,7 @@ async def _auto_download(ctx, user_id: int, chat_id: int, video_id: str, dl) -> 
     who = SimpleNamespace(id=user.id, username=user.username, first_name=user.first_name,
                           language_code=user.language_code)
     await _enqueue_download(Origin(who, chat_id, reply, reply, ack, bot), settings, sm, ctx["redis"],
-                            video_id, "d", "d")
+                            video_id, "d", "d", free_reason=reason, note=note)
     return True
 
 
