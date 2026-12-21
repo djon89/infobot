@@ -15,7 +15,10 @@ services:
     command: arq app.worker.main.WorkerSettings
     env_file: .env
     restart: unless-stopped
-    # tgapi — файлы, присланные боту, со своего сервера Bot API (распознавание речи из файлов до 2 ГБ)
+    # файлы, присланные боту, со своего сервера Bot API (распознавание речи из файлов до 2 ГБ): сервер хранит их
+    # только для себя, поэтому берём через tgfiles (ниже); том — на случай, если права позволят читать напрямую
+    environment:
+      TGFILES_URL: http://tgfiles:8090
     volumes: [backups:/backups:ro, tgapi:/var/lib/telegram-bot-api:ro]
     depends_on:
       postgres: {condition: service_healthy}
@@ -61,6 +64,18 @@ services:
     volumes:
       - tgapi:/var/lib/telegram-bot-api
       - downloads:/data/downloads:ro
+
+  # Отдаёт воркеру файлы, присланные боту, со своего сервера Bot API (app/tgfiles.py). Запускается под тем же
+  # пользователем (101), что и сервер Bot API: иначе файлы не прочитать. Только медиа, только чтение, порт не открыт.
+  tgfiles:
+    build: .
+    image: infobot-worker
+    command: python -m app.tgfiles
+    profiles: [localapi]
+    user: "101:101"
+    restart: unless-stopped
+    volumes:
+      - tgapi:/var/lib/telegram-bot-api:ro
 
   # Приложение внутри Telegram (Mini App, app/web). Включается командой deploy/enable-app.sh
   # (добавляет «app» в COMPOSE_PROFILES и адрес в .env).

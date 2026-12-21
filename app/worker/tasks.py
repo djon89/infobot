@@ -6,6 +6,7 @@ import logging
 import os
 import shutil
 import time
+from types import SimpleNamespace
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
@@ -15,8 +16,8 @@ from sqlalchemy import delete, func, select
 
 from app.bot import keyboards as kb
 from app.db import repo
-from app.db.models import (CompareRun, DownloadLog, ExtVideo, Job, SectionDeepDive, UserProfile, Video, VideoExtra,
-                            VideoFile, utcnow)
+from app.db.models import (CompareRun, DownloadLog, ExtVideo, Job, SectionDeepDive, User, UserProfile, Video,
+                            VideoExtra, VideoFile, utcnow)
 from app.services import platforms
 from app.services.downloader import (QUALITY_LABELS, DownloadError, check_space, human_size, release_space,
                                      site_name)
@@ -750,9 +751,45 @@ async def probe_video(ctx, *, chat_id: int, video_id: str, status_message_id: in
                   reply_markup=kb.quality_picker(video_id, p.sizes, st.max_download_bytes, max_quality, part, hd))
 
 
-async def card_sizes(ctx, *, chat_id: int, message_id: int, user_id: int, video_id: str, from_library: bool = False):
+async def _auto_download(ctx, user_id: int, chat_id: int, video_id: str, dl) -> bool:
+    """Короткий ролик по ссылке (рилс, TikTok, мем из X, Shorts) — сразу скачиваем, без выбора качества, чтобы его
+    можно было переслать: если файл не больше auto_download_mb МБ. Лимиты — как у кнопки «Скачать»; если скачиваний
+    не осталось — молча оставляем карточку (сообщение о лимите на присланную ссылку было бы навязчивым)."""
+    settings, sm = ctx["settings"], ctx["sessionmaker"]
+    async with sm() as db:
+        rt = await runtime.load(db, settings)
+        cap = rt.auto_download_mb * 1024 * 1024
+        if not cap or not dl.size or dl.size > cap:
+            return False
+        user = await db.get(User, user_id)
+        if user is None:
+            return False
+        plan = await plans.plan_for(db, settings, user_id, rt)
+        free = limits.short_free(plan, await downloads.cached_duration(ctx.get("redis"), video_id))
+        if not free and not await limits.known(db, user_id, "download", video_id):
+            left = await limits.available(db, settings, user_id, "download")
+            if left is not None and left <= 0:
+                return False
+    from app.bot.handlers import Origin, _enqueue_download
+    bot = ctx["bot"]
+
+    async def reply(text, **kw):
+        return await bot.send_message(chat_id, text, **kw)
+
+    async def ack(_text=None):
+        return None
+    who = SimpleNamespace(id=user.id, username=user.username, first_name=user.first_name,
+                          language_code=user.language_code)
+    await _enqueue_download(Origin(who, chat_id, reply, reply, ack, bot), settings, sm, ctx["redis"],
+                            video_id, "d", "d")
+    return True
+
+
+async def card_sizes(ctx, *, chat_id: int, message_id: int, user_id: int, video_id: str, from_library: bool = False,
+                     auto: bool = False):
     """Карточка видео пришла сразу, а размер скачивания узнаём в фоне (yt-dlp, несколько секунд) и дописываем
-    на кнопку: «⬇️ Скачать (720p · ~85 МБ)». Не вышло — кнопка остаётся без размера."""
+    на кнопку: «⬇️ Скачать (720p · ~85 МБ)». Не вышло — кнопка остаётся без размера.
+    auto — ссылка на ролик (другая площадка или Shorts): если он небольшой, сразу и скачиваем (_auto_download)."""
     sizes = await downloads.cached_sizes(ctx.get("redis"), video_id)
     ext = platforms.is_ext(video_id)
     if sizes is None:
@@ -786,13 +823,16 @@ async def card_sizes(ctx, *, chat_id: int, message_id: int, user_id: int, video_
                 link_preview_options=LinkPreviewOptions(prefer_small_media=True))
         except TelegramAPIError:
             pass
-        return
-    if not dl.size:
-        return
-    try:
-        await ctx["bot"].edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=markup)
-    except TelegramAPIError:
-        pass  # карточку удалили или кнопки уже те же
+    elif dl.size:
+        try:
+            await ctx["bot"].edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=markup)
+        except TelegramAPIError:
+            pass  # карточку удалили или кнопки уже те же
+    if auto:
+        try:
+            await _auto_download(ctx, user_id, chat_id, video_id, dl)
+        except Exception:  # noqa: BLE001 — не вышло сразу — остаётся кнопка «Скачать»
+            log.exception("auto download %s failed", video_id)
 
 
 async def probe_sizes(ctx, *, video_id: str):

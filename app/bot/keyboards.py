@@ -214,6 +214,7 @@ def video_card(video_id: str, dl, extras=(), has_summary: bool = False,
         [main],
         *more,
         [B(text="🎚 Другое качество", callback_data=f"pick:{video_id}"), channel_button(video_id)],
+        [B(text="➕ Следить за каналом", callback_data=f"fv:{video_id}")],
     ]
     if compare:  # только владельцу: один и тот же конспект от каждой модели из /models
         rows.insert(1, [B(text=COMPARE_TEXT, callback_data=f"s3:{video_id}")])

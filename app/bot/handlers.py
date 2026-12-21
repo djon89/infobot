@@ -686,15 +686,15 @@ async def _video_card(sessionmaker, settings: Settings, user_id: int, vid: str, 
 
 
 async def _send_card(send, chat_id: int, user_id: int, settings: Settings, sessionmaker, arq, vid: str,
-                     meta: VideoMeta | None = None, from_library: bool = False):
+                     meta: VideoMeta | None = None, from_library: bool = False, auto: bool = False):
     """Отправить карточку видео (send — m.answer или аналог); если размер скачивания ещё не известен —
-    узнать его в фоне и дописать на кнопку."""
+    узнать его в фоне и дописать на кнопку. auto — это Shorts: небольшой ролик фоновая задача сразу и скачает."""
     text, markup, need_size = await _video_card(sessionmaker, settings, user_id, vid, meta, from_library, arq)
     card = await send(text, reply_markup=markup, link_preview_options=CARD_PREVIEW)
-    if need_size and arq is not None:
+    if (need_size or auto) and arq is not None:
         try:
             await arq.enqueue_job("card_sizes", chat_id=chat_id, message_id=card.message_id, user_id=user_id,
-                                  video_id=vid, from_library=from_library)
+                                  video_id=vid, from_library=from_library, **({"auto": True} if auto else {}))
         except Exception:  # noqa: BLE001 — без размера кнопка всё равно работает
             pass
 
@@ -898,18 +898,20 @@ async def playlist_manage_cb(c: CallbackQuery, settings: Settings, sessionmaker)
 
 # ---------- ссылки (последним: ловит любой текст) ----------
 
-async def _send_ext_card(send, chat_id: int, user_id: int, settings: Settings, sessionmaker, arq, vid: str):
-    """Карточка видео с RuTube, VK или Instagram: скачать видео или звук. Название и размер дописываются в фоне."""
+async def _send_ext_card(send, chat_id: int, user_id: int, settings: Settings, sessionmaker, arq, vid: str,
+                         auto: bool = True):
+    """Карточка видео с RuTube, VK, Instagram…: конспект, текст, скачать. Название и размер дописываются в фоне;
+    небольшой ролик (рилс, мем из X) фоновая задача сразу и скачает (auto)."""
     sizes = await downloads.cached_sizes(arq, vid)
     async with sessionmaker() as s:
         row = await s.get(ExtVideo, vid)
         markup, dl = await downloads.card_markup(s, settings, user_id, vid, sizes)
     card = await send(texts.ext_card(platforms.name_of(vid), row.url, row.title, row.author), reply_markup=markup,
                       link_preview_options=CARD_PREVIEW)
-    if (not dl.size or not row.title) and arq is not None:
+    if (auto or not dl.size or not row.title) and arq is not None:
         try:
             await arq.enqueue_job("card_sizes", chat_id=chat_id, message_id=card.message_id, user_id=user_id,
-                                  video_id=vid)
+                                  video_id=vid, **({"auto": True} if auto else {}))
         except Exception:  # noqa: BLE001 — без названия и размера кнопки всё равно работают
             pass
 
@@ -927,6 +929,7 @@ def message_text(m: Message) -> str:
     return "\n".join(p for p in parts if p)
 
 
+_SHORTS = re.compile(r"youtube\.com/shorts/([\w-]{11})", re.I)
 _ANY_URL = re.compile(r"https?://\S+|\b(?:www\.)?[a-z0-9-]+\.(?:com|ru|be|tv|me|net|org|io|video)/\S*", re.I)
 
 
@@ -975,7 +978,9 @@ async def on_text(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
     metas = await asyncio.gather(*(meta_for(v) for v in ids))
     if skipped_over_max:
         await m.answer(f"⚠️ За раз — не больше {MAX_LINKS} ссылок, остальные {skipped_over_max} пришлите отдельно.")
+    shorts = set(_SHORTS.findall(text))   # ролики YouTube Shorts: небольшие — сразу и скачаем
     for vid, meta in zip(ids, metas):  # на каждое видео — карточка с выбором: конспект, расшифровка, скачать
-        await _send_card(m.answer, m.chat.id, m.from_user.id, settings, sessionmaker, arq, vid, meta)
+        await _send_card(m.answer, m.chat.id, m.from_user.id, settings, sessionmaker, arq, vid, meta,
+                         auto=vid in shorts)
     for link in links:
         await _send_ext_card(m.answer, m.chat.id, m.from_user.id, settings, sessionmaker, arq, link.id)

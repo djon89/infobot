@@ -63,6 +63,8 @@ class Settings(BaseSettings):
 
     # Свой сервер Telegram Bot API: файлы до 2 ГБ вместо 50 МБ
     telegram_api_url: str | None = None  # http://telegram-bot-api:8081
+    # Файлы, присланные боту, со своего сервера Bot API — сервис tgfiles (сами прочитать их не можем: права 0600)
+    tgfiles_url: str | None = None       # http://tgfiles:8090 — задаёт docker-compose
     telegram_api_id: str | None = None   # коды с my.telegram.org — нужны своему серверу Telegram; боту — только для /admin
     telegram_api_hash: str | None = None
 
@@ -128,6 +130,7 @@ class Settings(BaseSettings):
     compare_models: str = "claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5"
     # Распознавание речи (видео без субтитров, другие площадки, файлы): по умолчанию — Gemini через OpenRouter.
     # Модель задаётся настройкой stt_model (/set); пусто — новейшая Gemini Flash со звуком.
+    auto_download_mb: int = 10      # короткий ролик по ссылке (рилс, TikTok, X, Shorts) до N МБ — скачать сразу; 0 — нет
     stt_model: str = ""
     stt_free_minutes: int = 30       # бесплатно: распознаём видео до N минут
     stt_premium_minutes: int = 180   # Премиум: до N минут

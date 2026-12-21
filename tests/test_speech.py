@@ -364,3 +364,43 @@ async def test_unplayable_video_falls_back_to_speech(wctx, monkeypatch):
     await tasks.process_youtube(wctx, job_id=1, user_id=2, chat_id=20, video_id="D5g7EId3bvc", status_message_id=5)
     assert wctx["bot"].send_rich_message.await_count == 1
     wctx["downloader"].download.assert_awaited_once_with("D5g7EId3bvc", "audio", "orig", url=None)
+
+
+async def test_tgfiles_serves_only_media(tmp_path, monkeypatch):
+    """Сервис tgfiles отдаёт воркеру присланные файлы своего сервера Bot API — и ничего больше."""
+    from aiohttp.test_utils import TestClient, TestServer
+    from app import tgfiles
+    (tmp_path / "123:ABC" / "voice").mkdir(parents=True)
+    (tmp_path / "123:ABC" / "voice" / "file_0.oga").write_bytes(b"OGG")
+    (tmp_path / "123:ABC" / "td.binlog").write_bytes(b"SECRET")
+    monkeypatch.setattr(tgfiles, "ROOT", str(tmp_path))
+    client = TestClient(TestServer(tgfiles.build()))
+    await client.start_server()
+    try:
+        r = await client.get("/123:ABC/voice/file_0.oga")
+        assert r.status == 200 and await r.read() == b"OGG"
+        for bad in ("/123:ABC/td.binlog", "/123:ABC/voice/", "/123:ABC/voice/%2e%2e/td.binlog", "/123:ABC"):
+            assert (await client.get(bad)).status == 404, bad
+    finally:
+        await client.close()
+    assert tgfiles.resolve("../etc/passwd") is None and tgfiles.resolve("123:ABC/photos/x.jpg") is None
+
+
+async def test_unreadable_local_file_comes_through_tgfiles(tmp_path, monkeypatch):
+    """Свой сервер Bot API хранит файлы «только для себя» — воркер берёт их через tgfiles (раньше: Permission denied)."""
+    local = "/var/lib/telegram-bot-api/123:ABC/voice/file_7.oga"
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=SimpleNamespace(file_path=local))
+    bot.session.api.is_local = True
+    bot.session.api.wrap_local_file.to_local = lambda p: p
+    monkeypatch.setattr(speech.os, "access", lambda p, mode: False)
+    asked = []
+
+    def handler(request: httpx.Request):
+        asked.append(request.url.path)
+        return httpx.Response(200, content=b"OGGDATA")
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    path = await speech._telegram_file(bot, "F", str(tmp_path), "http://tgfiles:8090", http)
+    assert open(path, "rb").read() == b"OGGDATA" and asked == ["/123:ABC/voice/file_7.oga"]
+    with pytest.raises(speech.TranscriptError, match="прочитать файл на сервере"):
+        await speech._telegram_file(bot, "F", str(tmp_path))           # сервиса нет — понятная ошибка, а не падение

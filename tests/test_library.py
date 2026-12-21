@@ -183,7 +183,8 @@ async def test_link_shows_choice_instead_of_starting_summary(env, monkeypatch):
     assert len(cards) == 3
     assert "Ролик a" in cards[0].args[0] and "<i>Автор</i>" in cards[0].args[0] and "Что сделать с видео?" in cards[0].args[0]
     assert buttons(cards[0].kwargs["reply_markup"]) == ["s:aaaaaaaaaaa", "tr:aaaaaaaaaaa", "dl:aaaaaaaaaaa:d:d",
-                                                        "pick:aaaaaaaaaaa", "chx:aaaaaaaaaaa"]
+                                                        "pick:aaaaaaaaaaa", "chx:aaaaaaaaaaa",
+                                                        "fv:aaaaaaaaaaa"]       # «➕ Следить за каналом» — сразу
     texts = [b.text for row in cards[0].kwargs["reply_markup"].inline_keyboard for b in row]
     assert "📄 Текст видео" in texts and "📺 Ещё видео канала" in texts and not any("асшифров" in t for t in texts)
     assert "Видео 1" in cards[2].args[0] and "Уже есть: 📝 конспект" in cards[2].args[0] and "#v" in cards[2].args[0]

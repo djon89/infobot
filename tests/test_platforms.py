@@ -326,3 +326,47 @@ async def test_other_site_card_marks_premium_qualities(wctx):
     arq.enqueue_job.assert_not_awaited()
     text = c.message.answer.await_args.args[0]
     assert "💎 На бесплатном тарифе видео скачивается в качестве до 360p" in text and "Премиум" in text
+
+
+async def test_small_video_by_link_downloads_right_away(wctx, monkeypatch):
+    """Рилс или мем из X до 10 МБ — бот сразу скачивает, без выбора качества (лимиты — как у кнопки «Скачать»)."""
+    from app.bot import handlers as h
+    from app.services.downloader import ProbeResult
+    vid = platforms.extract_links(RT)[0].id
+    enq = AsyncMock()
+    monkeypatch.setattr(h, "_enqueue_download", enq)
+    wctx["downloader"].probe = AsyncMock(return_value=ProbeResult(vid, "Мем", 20, {"360": 4 * 2**20}))
+    await tasks.card_sizes(wctx, chat_id=10, message_id=77, user_id=2, video_id=vid, auto=True)
+    assert enq.await_args.args[4:] == (vid, "d", "d") and enq.await_args.args[0].user.id == 2
+
+    enq.reset_mock()                                                     # большой ролик — только карточка
+    wctx["redis"].get = AsyncMock(return_value=None)
+    big = platforms.extract_links("https://vk.com/video-1_2")[0]
+    async with wctx["sessionmaker"]() as s:
+        await platforms.remember(s, big)
+        await s.commit()
+    wctx["downloader"].probe = AsyncMock(return_value=ProbeResult(big.id, "Лекция", 3600, {"360": 300 * 2**20}))
+    await tasks.card_sizes(wctx, chat_id=10, message_id=78, user_id=2, video_id=big.id, auto=True)
+    enq.assert_not_awaited()
+
+    from app import limits                                               # скачиваний не осталось — молча
+    monkeypatch.setattr(limits, "available", AsyncMock(return_value=0))
+    other = platforms.extract_links("https://www.tiktok.com/@a/video/7234567890123456789")[0]
+    async with wctx["sessionmaker"]() as s:
+        await platforms.remember(s, other)
+        await s.commit()
+    wctx["downloader"].probe = AsyncMock(return_value=ProbeResult(other.id, "Мем", 15, {"360": 2**20}))
+    await tasks.card_sizes(wctx, chat_id=10, message_id=79, user_id=2, video_id=other.id, auto=True)
+    enq.assert_not_awaited()
+
+
+async def test_link_card_asks_for_auto_download(sm):
+    arq = AsyncMock()
+    m = msg(f"{RT} и https://youtube.com/shorts/abcdefghijk", uid=2)
+    m.answer.return_value = MagicMock(message_id=99)
+    from unittest.mock import patch
+    with patch.object(handlers, "fetch_meta", AsyncMock(return_value=None)):
+        await handlers.on_text(m, ST, sm, arq)
+    calls = {c.kwargs["video_id"]: c.kwargs for c in arq.enqueue_job.await_args_list if c.args[0] == "card_sizes"}
+    assert calls["abcdefghijk"]["auto"] is True                              # Shorts
+    assert calls[platforms.extract_links(RT)[0].id]["auto"] is True         # другие площадки

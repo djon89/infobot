@@ -10,6 +10,9 @@ import logging
 import os
 import shutil
 import tempfile
+from urllib.parse import quote
+
+import httpx
 
 from aiogram.exceptions import TelegramBadRequest
 
@@ -22,6 +25,7 @@ from app.services.transcript.base import NoTranscript, Transcript, TranscriptErr
 log = logging.getLogger(__name__)
 
 CLOUD_FILE_LIMIT = 20 * 1024 * 1024     # облачный Bot API отдаёт ботам файлы до 20 МБ
+TGAPI_DIR = "/var/lib/telegram-bot-api"  # где свой сервер Bot API хранит файлы (том tgapi)
 
 
 class TooLong(TranscriptError):
@@ -69,8 +73,31 @@ async def _say(status, text: str) -> None:
             pass
 
 
-async def _telegram_file(bot, file_id: str, workdir: str) -> str:
-    """Путь к файлу из Telegram. Свой сервер Bot API (до 2 ГБ) — файл уже на диске; облачный — скачиваем (до 20 МБ)."""
+async def _from_tgfiles(base_url: str, local: str, dest: str, http: httpx.AsyncClient | None = None) -> None:
+    """Скачать файл своего сервера Bot API через сервис tgfiles (app/tgfiles.py): сами мы его прочитать не можем —
+    сервер Bot API хранит файлы только для своего пользователя."""
+    rel = os.path.relpath(local, TGAPI_DIR) if local.startswith(TGAPI_DIR + "/") else local.lstrip("/")
+    url = base_url.rstrip("/") + "/" + quote(rel)
+    client = http or httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10))
+    try:
+        async with client.stream("GET", url) as r:
+            if r.status_code != 200:
+                raise TranscriptError("Не получилось получить файл — пришлите его ещё раз.")
+            with open(dest, "wb") as out:
+                async for chunk in r.aiter_bytes(1 << 20):
+                    out.write(chunk)
+    except httpx.HTTPError as e:
+        log.error("tgfiles %s: %s", url.split("/")[-1], e)
+        raise TranscriptError("Не получилось получить файл — пришлите его ещё раз.") from e
+    finally:
+        if http is None:
+            await client.aclose()
+
+
+async def _telegram_file(bot, file_id: str, workdir: str, files_url: str | None = None,
+                         http: httpx.AsyncClient | None = None) -> str:
+    """Путь к файлу из Telegram. Свой сервер Bot API (до 2 ГБ) — файл уже на его диске: читаем сами, если можно,
+    иначе через сервис tgfiles (files_url); облачный Bot API — скачиваем (до 20 МБ)."""
     try:
         f = await bot.get_file(file_id)
     except TelegramBadRequest as e:
@@ -79,11 +106,16 @@ async def _telegram_file(bot, file_id: str, workdir: str) -> str:
                                   "или ссылку на видео.") from e
         raise TranscriptError("Не получилось получить файл из Telegram — пришлите его ещё раз.") from e
     api = getattr(getattr(bot, "session", None), "api", None)
+    path = os.path.join(workdir, "input" + os.path.splitext(f.file_path or "")[1])
     if getattr(api, "is_local", False):
         local = api.wrap_local_file.to_local(f.file_path)
-        if os.path.exists(local):
+        if os.access(local, os.R_OK):
             return local
-    path = os.path.join(workdir, "input" + os.path.splitext(f.file_path or "")[1])
+        if files_url:
+            await _from_tgfiles(files_url, local, path, http)
+            return path
+        log.error("local Bot API file is not readable and TGFILES_URL is not set: %s", os.path.basename(local))
+        raise TranscriptError("Не получилось прочитать файл на сервере — владельцу пришло сообщение.")
     await bot.download_file(f.file_path, path, timeout=600)
     return path
 
@@ -127,7 +159,7 @@ async def transcribe(ctx, video_id: str, user_id: int | None, status=None) -> Tr
     try:
         if platforms.is_file(video_id):
             await _say(status, "🎧 Получаю файл…")
-            src = await _telegram_file(ctx["bot"], url[3:], workdir)
+            src = await _telegram_file(ctx["bot"], url[3:], workdir, getattr(settings, "tgfiles_url", None))
         else:
             known = await downloads.cached_duration(ctx.get("redis"), video_id)
             if known is None and cap is not None:
