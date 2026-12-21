@@ -177,10 +177,11 @@ class Api:
                 v = await s.get(Video, vid)
                 summary = load_summary(v.summary if v else None)
                 mine = await library.has(s, tg.id, vid, "summary")
-                is_file = platforms.is_file(vid)
-                # конспект и текст других площадок и файлов — по речи (app/speech.py)
+                is_file = platforms.is_file(vid) or platforms.is_text(vid)    # скачивать нечего
+                # конспект и текст других площадок и файлов — по речи (app/speech.py), статей — по тексту
                 info = {"video_id": vid, "title": row.title or f"Видео · {platforms.name_of(vid)}",
-                        "author": row.author, "url": None if is_file else row.url, "site": platforms.name_of(vid),
+                        "author": row.author, "url": row.url if platforms.has_link(vid) else None,
+                        "site": platforms.name_of(vid),
                         "thumb": None, "can_summary": True, "is_file": is_file,
                         "summary": summary if (summary and mine) else None, "summary_ready": bool(summary)}
             else:
@@ -205,7 +206,7 @@ class Api:
             state = (await library.states_for(s, tg.id, [vid]))[vid] if in_lib else None
             got = await downloads.last_download(s, tg.id, vid, marks.get("download"))
             tag = await library.tag_for(s, tg.id, vid, create=False)
-            if platforms.is_file(vid):          # файл и так в чате — скачивать нечего
+            if platforms.is_file(vid) or platforms.is_text(vid):   # файл и так в чате, у текста — нечего скачивать
                 quals, pending = [], False
             else:
                 quals, pending = await self._qualities(s, tg.id, vid, plan, hd, ready)
@@ -328,7 +329,7 @@ class Api:
         quality = str(body.get("quality") or "d")
         if what not in ("summary", "download", "transcript") or (quality != "d" and quality not in QUALITIES):
             raise web.HTTPBadRequest(text="bad action")
-        if platforms.is_file(vid) and what == "download":
+        if (platforms.is_file(vid) or platforms.is_text(vid)) and what == "download":
             raise web.HTTPBadRequest(text="file is already in chat")
         bucket = what
         async with self.sm() as s:

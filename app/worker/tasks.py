@@ -26,10 +26,11 @@ from app.services.splitter import split_media
 from app.services.llm import catalog
 from app.services.llm.factory import RANK_OWNER, use_tiers
 from app import byo_prompt, captions, downloads, library, limits, llm_usage, plans, referrals, render, runtime, texts
-from app import speech, tips
+from app import reading, speech, tips
 from app.services.summarizer import deep_dive as llm_deep_dive
 from app.services import judge
-from app.services.summarizer import load_summary, summarize
+from app.services.summarizer import is_text as is_text_source
+from app.services.summarizer import load_summary, summarize, summarize_text
 from app.services.transcript.base import Blocked, NoTranscript, TranscriptError
 from app.services.youtube import VideoMeta, fetch_meta, pick_thumbnail
 from app.telegram_format import nice_name, safe_filename, split_message
@@ -60,7 +61,9 @@ async def _download_kb(ctx, user_id: int, video_id: str, summary: bool = False):
             video = await db.get(Video, video_id)
         username, _ = await referrals.bot_identity(ctx["bot"])
         share = referrals.summary_share_url(username, video_id, user_id, video.title if video else "")
-        return kb.summary_actions(video_id, dl, extras, share=share, compare=user_id in ctx["settings"].owner_ids)
+        text = str(getattr(video, "transcript_source", "") or "").startswith("text")
+        return kb.summary_actions(video_id, dl, extras, share=share, compare=user_id in ctx["settings"].owner_ids,
+                                  text=text)
     return kb.video_actions(video_id, dl, extras)
 
 
@@ -212,7 +215,12 @@ async def _get_transcript(ctx, video_id: str, user_id: int | None = None, status
         transcript = repo.video_transcript(video)
         meta = await repo.video_meta(db, video_id, video) if video or platforms.is_ext(video_id) else None
     if transcript is None:
-        if platforms.is_ext(video_id):
+        if platforms.is_ext(video_id) and reading.is_text_kind(video_id):
+            transcript = await reading.transcript(ctx, video_id, status)   # None — пост X с видео: дальше речь
+        if transcript is not None:
+            async with sm() as db:
+                meta = await repo.video_meta(db, video_id)      # название — из текста
+        elif platforms.is_ext(video_id):
             if user_id is None:
                 raise NoTranscript("Текст этого видео можно получить в личке с ботом.")
             if not speech.available(ctx["settings"]):
@@ -244,6 +252,9 @@ def _source_note(transcript) -> str:
 def _transcript_file(meta: VideoMeta, transcript) -> tuple[bytes, str]:
     header = f"{meta.title}\n" + (f"{meta.url}\n" if meta.url else "") + \
         f"Язык: {transcript.language} ({_source_note(transcript)})\n\n"
+    if is_text_source(transcript):
+        return (header + "\n\n".join(s.text for s in transcript.segments)).encode(), \
+            safe_filename(meta.title, "текст.txt")
     return (header + transcript.as_timestamped()).encode(), safe_filename(meta.title, "текст видео.txt")
 
 
@@ -275,7 +286,7 @@ async def make_transcript(ctx, *, job_id: int, user_id: int, chat_id: int, video
         dl, _ = await _dl_options(ctx, user_id, video_id)
         async with sm() as db:
             has_summary = await library.has(db, user_id, video_id, "summary")
-        markup = kb.after_transcript(video_id, dl, has_summary)
+        markup = kb.after_transcript(video_id, dl, has_summary, media=not is_text_source(transcript))
         if not await _send_short_text(bot, chat_id, meta, transcript, tag, reply_to, markup):
             await _send_transcript(bot, chat_id, meta.title, data, name, reply_to, tag=tag, reply_markup=markup)
         try:
@@ -312,7 +323,7 @@ async def _ensure_summary(ctx, user_id: int, video_id: str, meta: VideoMeta, tra
                 used["llm"] = llm.name
             with llm_usage.collect() as spent:
                 try:
-                    fresh = await summarize(llm, meta, transcript)
+                    fresh = await (summarize_text if is_text_source(transcript) else summarize)(llm, meta, transcript)
                 finally:  # токены тратятся и на неудачный ответ — учитываем всё
                     await llm_usage.save_now(sm, spent, "summary", user_id, video_id)
         except LLMError:
@@ -751,6 +762,52 @@ async def probe_video(ctx, *, chat_id: int, video_id: str, status_message_id: in
                   reply_markup=kb.quality_picker(video_id, p.sizes, st.max_download_bytes, max_quality, part, hd))
 
 
+async def _auto_summary(ctx, user_id: int, chat_id: int, video_id: str) -> bool:
+    """Пост X без видео (текст или «статья X») — сразу конспект текста. Лимит — как у кнопки «Конспект»;
+    если конспектов не осталось — молча оставляем кнопку."""
+    settings, sm = ctx["settings"], ctx["sessionmaker"]
+    async with sm() as db:
+        user = await db.get(User, user_id)
+        if user is None:
+            return False
+        if not await limits.known(db, user_id, "summary", video_id):
+            left = await limits.available(db, settings, user_id, "summary")
+            if left is not None and left <= 0:
+                return False
+    from app.bot.handlers import Origin, _enqueue_summary
+    bot = ctx["bot"]
+
+    async def reply(text, **kw):
+        return await bot.send_message(chat_id, text, **kw)
+
+    async def ack(_text=None):
+        return None
+    who = SimpleNamespace(id=user.id, username=user.username, first_name=user.first_name,
+                          language_code=user.language_code)
+    await _enqueue_summary(Origin(who, chat_id, reply, reply, ack, bot), settings, sm, ctx["redis"], video_id)
+    return True
+
+
+async def _x_text_card(ctx, chat_id: int, message_id: int, user_id: int, video_id: str, auto: bool) -> None:
+    """В посте X нет видео: карточка «конспект текста» вместо ошибки, а если ссылку только что прислали —
+    сразу конспект."""
+    async with ctx["sessionmaker"]() as db:
+        row = await db.get(ExtVideo, video_id)
+    url = row.url if row else ""
+    try:
+        await ctx["bot"].edit_message_text(
+            f"🐦 <b>Пост в X</b>\n{_esc(url)}\n\nВидео в посте нет — 📝 сделаю конспект текста.",
+            chat_id=chat_id, message_id=message_id, reply_markup=kb.file_card(video_id),
+            link_preview_options=LinkPreviewOptions(is_disabled=True))
+    except TelegramAPIError:
+        pass
+    if auto:
+        try:
+            await _auto_summary(ctx, user_id, chat_id, video_id)
+        except Exception:  # noqa: BLE001 — останется кнопка «Конспект»
+            log.exception("auto summary %s failed", video_id)
+
+
 async def _auto_download(ctx, user_id: int, chat_id: int, video_id: str, dl) -> bool:
     """Короткий ролик по ссылке (рилс, TikTok, мем из X, Shorts) — сразу скачиваем, без выбора качества, чтобы его
     можно было переслать: если файл не больше auto_download_mb МБ. Лимиты — как у кнопки «Скачать»; если скачиваний
@@ -797,6 +854,9 @@ async def card_sizes(ctx, *, chat_id: int, message_id: int, user_id: int, video_
             p = await _probe(ctx, video_id)
         except Exception as e:  # noqa: BLE001 — видео недоступно, YouTube не ответил и т.п.
             log.info("card sizes for %s: %s", video_id, e)
+            if video_id.startswith(".x") and isinstance(e, DownloadError):   # пост X без видео — конспект текста
+                await _x_text_card(ctx, chat_id, message_id, user_id, video_id, auto)
+                return
             if ext and isinstance(e, DownloadError):   # у других площадок сразу честно говорим, что не скачать
                 try:
                     await ctx["bot"].edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)

@@ -21,6 +21,8 @@ PLATFORMS = {
     "x": ("x", "X (Twitter)"), "d": ("dzen", "Дзен"), "o": ("ok", "Одноклассники"), "l": ("likee", "Likee"),
     "p": ("pinterest", "Pinterest"), "f": ("facebook", "Facebook"), "w": ("twitch", "Twitch"),
     "u": ("file", "Файл"),     # видео, звук или голосовое, присланные боту (ссылка в ext_videos — «tg:file_id»)
+    # тексты (app/reading.py): статья по ссылке, пересланный пост или сообщение, документ (PDF, DOCX, TXT…)
+    "a": ("article", "Статья"), "m": ("message", "Пост"), "e": ("document", "Документ"),
 }
 LETTER = {code: letter for letter, (code, _) in PLATFORMS.items()}
 # для текстов бота: «RuTube, VK, TikTok, …»
@@ -107,6 +109,16 @@ def is_ext(video_id: str | None) -> bool:
 def is_file(video_id: str | None) -> bool:
     """Файл, который прислали боту (видео, звук, голосовое), а не ссылка."""
     return bool(video_id) and video_id.startswith(".u")
+
+
+def is_text(video_id: str | None) -> bool:
+    """Статья, пост или документ — текст, а не видео: конспект по тексту, скачивать нечего."""
+    return bool(video_id) and video_id[:2] in (".a", ".m", ".e")
+
+
+def has_link(video_id: str | None) -> bool:
+    """Есть ссылка на оригинал (у пересланного поста, документа и файла — нет)."""
+    return not (bool(video_id) and video_id[:2] in (".u", ".m", ".e"))
 
 
 def name_of(video_id: str) -> str:

@@ -41,6 +41,8 @@ HELP = (
     "Другие площадки — " + platforms.SUPPORTED + ": скачаю видео, а конспект и текст сделаю, распознав речь.\n"
     "Голосовое, кружок, запись созвона, видео или аудиофайл — пришлите или перешлите сюда: распознаю речь, "
     "пришлю текст и конспект.\n"
+    "Статья на сайте, пост в X или Telegram-канале, документ (PDF, Word, TXT), пересланный длинный пост — "
+    "пришлите ссылку, файл или перешлите сообщение: сделаю конспект текста.\n"
     "Лимиты — отдельно на конспекты и скачивания за неделю; повторно открыть свой конспект, разобрать его часть "
     "или скачать то же видео в другом качестве — бесплатно. "
     "Можно прислать сразу несколько ссылок — до 10 за раз.\n\n"
@@ -223,6 +225,8 @@ async def _enqueue_download(o, settings: Settings, sessionmaker, arq: ArqRedis,
 
 def _what(vid: str) -> str:
     """Что обрабатываем — для сообщения «⏳ Конспект: …»."""
+    if platforms.is_text(vid) or vid.startswith(".x"):
+        return {"a": "статья", "m": "пост", "e": "документ", "x": "пост в X"}[vid[1]]
     if platforms.is_file(vid):
         return "файл (распознаю речь)"
     if platforms.is_ext(vid):
@@ -665,7 +669,8 @@ async def _open_summary(bot, chat_id: int, user, settings: Settings, sessionmake
     await send_article(bot, chat_id, render.summary_blocks(meta, d, note, await pick_thumbnail(video_id), tag),
                        render.summary_html(meta, d, tag),
                        reply_markup=kb.summary_actions(video_id, dl, extras, share=share,
-                                                       compare=user.id in settings.owner_ids))
+                                                       compare=user.id in settings.owner_ids,
+                                                       text=str(v.transcript_source or "").startswith("text")))
 
 
 async def _video_card(sessionmaker, settings: Settings, user_id: int, vid: str, meta: VideoMeta | None = None,
@@ -896,6 +901,64 @@ async def playlist_manage_cb(c: CallbackQuery, settings: Settings, sessionmaker)
         pass
 
 
+# ---------- статьи и тексты (app/reading.py) ----------
+
+POST_MIN = 400      # пересланный пост или сообщение длиннее — делаем конспект текста
+POST_LONG = 1500    # такой длинный текст — конспект самого текста, даже если в нём есть ссылки
+ARTICLES_MAX = 3    # статей по ссылкам из одного сообщения
+
+
+def _post_title(m: Message, body: str) -> tuple[str, str | None]:
+    """Название и автор для пересланного поста: первая строка и канал или человек, от кого переслано."""
+    o = m.forward_origin
+    author = None
+    if o is not None:
+        for attr in ("chat", "sender_chat", "sender_user"):
+            x = getattr(o, attr, None)
+            if x is not None:
+                author = getattr(x, "title", None) or getattr(x, "full_name", None)
+                break
+        author = author or getattr(o, "sender_user_name", None)
+    first = body.strip().split("\n", 1)[0].strip()
+    return ((first[:90] + "…") if len(first) > 90 else first) or "Текст", author
+
+
+async def _text_summary(m: Message, settings: Settings, sessionmaker, arq: ArqRedis, text: str) -> bool:
+    """Статья по ссылке или длинный текст (пересланный пост, сообщение) — сразу конспект. False — не наш случай."""
+    import hashlib
+    from app.services import articles
+    body = articles.strip_urls(m.text or m.caption or "")
+    urls = articles.find_urls(text)
+    o = Origin.from_msg(m)
+    if len(body) >= POST_LONG or (not urls and len(body) >= POST_MIN):
+        vid = platforms.ext_id("message", hashlib.sha1(body.encode()).hexdigest())
+        title, author = _post_title(m, body)
+        async with sessionmaker() as s:
+            await repo.upsert_user(s, m.from_user)
+            if await s.get(ExtVideo, vid) is None:
+                s.add(ExtVideo(id=vid, platform="message", url="", title=title[:500], author=author))
+            if (await s.get(Video, vid)) is None or (await s.get(Video, vid)).segments is None:
+                t = articles.to_transcript(vid, articles.Article(title, author, body), "text:post")
+                await repo.save_transcript(s, VideoMeta(vid, title, author, link=""), t)
+            await s.commit()
+        await _enqueue_summary(o, settings, sessionmaker, arq, vid)
+        return True
+    if not urls:
+        return False
+    async with sessionmaker() as s:
+        await repo.upsert_user(s, m.from_user)
+        vids = []
+        for url in urls[:ARTICLES_MAX]:
+            vid = platforms.ext_id("article", url)
+            if await s.get(ExtVideo, vid) is None:
+                s.add(ExtVideo(id=vid, platform="article", url=url))
+            vids.append(vid)
+        await s.commit()
+    for vid in vids:
+        await _enqueue_summary(o, settings, sessionmaker, arq, vid)
+    return True
+
+
 # ---------- ссылки (последним: ловит любой текст) ----------
 
 async def _send_ext_card(send, chat_id: int, user_id: int, settings: Settings, sessionmaker, arq, vid: str,
@@ -945,6 +1008,8 @@ async def on_text(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
         ref = extract_channel_ref(text)
         if ref:
             await _start_follow(m, arq, sessionmaker, m.from_user, m.chat.id, channel_url=ref)
+            return
+        if await _text_summary(m, settings, sessionmaker, arq, text):   # статья по ссылке, пост, длинный текст
             return
         async with sessionmaker() as s:
             rt = await runtime.load(s, settings)

@@ -19,8 +19,8 @@ def _ext(video_id: str) -> bool:
 
 
 def _file(video_id: str) -> bool:
-    """Файл, присланный боту: скачивать нечего — он и так в чате."""
-    return video_id.startswith(".u")
+    """Файл, присланный боту, или текст (статья, пост, документ): скачивать нечего."""
+    return video_id[:2] in (".u", ".a", ".m", ".e")
 
 
 def video_actions(video_id: str, dl, extras=()) -> InlineKeyboardMarkup:
@@ -223,13 +223,13 @@ def video_card(video_id: str, dl, extras=(), has_summary: bool = False,
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def after_transcript(video_id: str, dl, has_summary: bool = False) -> InlineKeyboardMarkup:
-    """Под текстом видео — что ещё можно сделать с этим видео (уже без лимита)."""
+def after_transcript(video_id: str, dl, has_summary: bool = False, media: bool = True) -> InlineKeyboardMarkup:
+    """Под текстом видео — что ещё можно сделать с этим видео (уже без лимита). media=False — это текст (пост X)."""
     first = [B(text="📝 Открыть конспект" if has_summary else "📝 Конспект", callback_data=f"s:{video_id}")]
     if not _ext(video_id):
         first.append(channel_button(video_id))
     rows = [first]
-    if not _file(video_id):
+    if media and not _file(video_id):
         rows.append([_dl_buttons(video_id, dl)[0]])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -243,12 +243,17 @@ def after_video(video_id: str) -> InlineKeyboardMarkup:
 
 
 def summary_actions(video_id: str, dl, extras=(), share: str | None = None,
-                    compare: bool = False) -> InlineKeyboardMarkup:
-    """Под конспектом. share — ссылка t.me/share с личной ссылкой на конспект (кнопка «Поделиться»)."""
+                    compare: bool = False, text: bool = False) -> InlineKeyboardMarkup:
+    """Под конспектом. share — ссылка t.me/share с личной ссылкой на конспект (кнопка «Поделиться»).
+    text — конспект текста (статья, пост, документ, пост X без видео): ни скачивания, ни частей по таймкодам."""
     main, more = _dl_buttons(video_id, dl, extras)
     last = [B(text="📚 Библиотека", callback_data="lib:a:0")]
     if share:
         last.insert(0, B(text="📤 Поделиться", url=share))
+    if text:
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [B(text="⚡ Коротко", callback_data=f"sh:{video_id}"), B(text="📄 Весь текст", callback_data=f"tr:{video_id}")],
+            last])
     text_btn = B(text="📄 Текст видео", callback_data=f"tr:{video_id}")
     rows = [[B(text="⚡ Коротко", callback_data=f"sh:{video_id}"),
              B(text="🔍 Подробнее о части", callback_data=f"dp:{video_id}")]]

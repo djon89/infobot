@@ -71,6 +71,20 @@ def _points(vid: str, pts) -> InputRichBlockList:
     return _list([[p["text"], *_tail(vid, p.get("t"))] for p in pts])
 
 
+def _txt(d: dict) -> bool:
+    """Конспект текста (статья, пост, документ), а не видео: без таймкодов, «читать», а не «смотреть»."""
+    return d.get("kind") == "text"
+
+
+def _words(d: dict) -> dict:
+    t = _txt(d)
+    return {"contents": "🧭 Содержание по порядку" if t else "🧭 Содержание видео по порядку",
+            "advice": "Читать ли целиком: " if t else "Смотреть ли целиком: ",
+            "advice_short": "Читать ли: " if t else "Смотреть ли: ",
+            "foot": "Нажмите на идею, чтобы раскрыть подробности." if t
+            else "Нажмите на идею, чтобы раскрыть подробности; ▶ — открыть видео на этом месте."}
+
+
 def idea_title(title: str) -> str:
     """Заголовок идеи с точкой в конце: «Точка спокойствия исчезла.» — дальше суть отдельным предложением."""
     title = title.strip()
@@ -167,16 +181,16 @@ def summary_blocks(meta: VideoMeta, d: dict, transcript_note: str = "", cover_ur
     if d.get("critique"):
         b.append(_details(RichTextBold(type="bold", text="⚠️ Критический взгляд"), [_list(d["critique"])]))
     if d.get("sections"):
-        b.append(_details(RichTextBold(type="bold", text="🧭 Содержание видео по порядку"), [_list([
+        b.append(_details(RichTextBold(type="bold", text=_words(d)["contents"]), [_list([
             [RichTextBold(type="bold", text=s["title"]), " — ", s["summary"], *_tail(vid, s["start"])]
             for s in d["sections"]])]))
 
     b += [_h("🎯 Вывод", 2), _p(d["conclusion"])]
     if d.get("watch_advice"):
-        b.append(_p([RichTextBold(type="bold", text="Смотреть ли целиком: "), d["watch_advice"]]))
+        b.append(_p([RichTextBold(type="bold", text=_words(d)["advice"]), d["watch_advice"]]))
     b.append(InputRichBlockDivider(type="divider"))
-    b.append(InputRichBlockFooter(type="footer", text=f"Конспект по тексту видео{transcript_note}. "
-                                                      "Нажмите на идею, чтобы раскрыть подробности; ▶ — открыть видео на этом месте."))
+    head = "Конспект текста" if _txt(d) else f"Конспект по тексту видео{transcript_note}"
+    b.append(InputRichBlockFooter(type="footer", text=f"{head}. {_words(d)['foot']}"))
     return b
 
 
@@ -187,7 +201,7 @@ def short_blocks(meta: VideoMeta, d: dict, cover_url: str | None = None) -> list
     b.append(_list([[RichTextBold(type="bold", text=pt["title"]), " — ", pt["text"]] for pt in sh["points"]]))
     b += [_h("🎯 Итог", 3), _p(sh["bottom_line"])]
     if d.get("watch_advice"):
-        b.append(_p([RichTextItalic(type="italic", text="Смотреть ли: "), d["watch_advice"]]))
+        b.append(_p([RichTextItalic(type="italic", text=_words(d)["advice_short"]), d["watch_advice"]]))
     b.append(InputRichBlockFooter(type="footer", text="Это короткая версия. Полный конспект с подробностями — в сообщении выше."))
     return b
 
@@ -254,7 +268,7 @@ def summary_html(meta: VideoMeta, d: dict, tag: str | None = None) -> str:
                 "<blockquote expandable>" + "\n".join(f"• {_e(x)}" for x in d["critique"]) + "</blockquote>"]
     out += ["", "<b>🎯 Вывод</b>", _e(d["conclusion"])]
     if d.get("watch_advice"):
-        out += ["", f"<b>Смотреть ли целиком:</b> {_e(d['watch_advice'])}"]
+        out += ["", f"<b>{_words(d)['advice'].strip()}</b> {_e(d['watch_advice'])}"]
     return "\n".join(out)
 
 
@@ -265,7 +279,7 @@ def short_html(meta: VideoMeta, d: dict) -> str:
     out += [f"• <b>{_e(pt['title'])}</b> — {_e(pt['text'])}" for pt in sh["points"]]
     out += ["", f"<b>🎯 Итог:</b> {_e(sh['bottom_line'])}"]
     if d.get("watch_advice"):
-        out += ["", f"<i>Смотреть ли:</i> {_e(d['watch_advice'])}"]
+        out += ["", f"<i>{_words(d)['advice_short'].strip()}</i> {_e(d['watch_advice'])}"]
     return "\n".join(out)
 
 
@@ -335,12 +349,12 @@ def summary_web(vid: str, d: dict) -> str:
     if d.get("critique"):
         out.append(_wdetails("<b>⚠️ Критический взгляд</b>", _wlist([_e(x) for x in d["critique"]])))
     if d.get("sections"):
-        out.append(_wdetails("<b>🧭 Содержание видео по порядку</b>", _wlist([
+        out.append(_wdetails(f"<b>{_words(d)['contents']}</b>", _wlist([
             f"<b>{_e(x['title'])}</b> — {_e(x['summary'])}{_wt(vid, x.get('start'))}" for x in d["sections"]])))
     out.append(f"<h3>🎯 Вывод</h3><p>{_e(d['conclusion'])}</p>")
     if d.get("watch_advice"):
-        out.append(f"<p><b>Смотреть ли целиком:</b> {_e(d['watch_advice'])}</p>")
-    out.append('<p class="foot">Нажмите на идею, чтобы раскрыть подробности; ▶ — открыть видео на этом месте.</p>')
+        out.append(f"<p><b>{_words(d)['advice'].strip()}</b> {_e(d['watch_advice'])}</p>")
+    out.append(f'<p class="foot">{_words(d)["foot"]}</p>')
     return "".join(out)
 
 
@@ -354,7 +368,7 @@ def short_web(vid: str, d: dict) -> str | None:
            _wlist([f"<b>{_e(p['title'])}</b> — {_e(p['text'])}" for p in sh["points"]]),
            f"<h3>🎯 Итог</h3><p>{_e(sh['bottom_line'])}</p>"]
     if d.get("watch_advice"):
-        out.append(f"<p><i>Смотреть ли:</i> {_e(d['watch_advice'])}</p>")
+        out.append(f"<p><i>{_words(d)['advice_short'].strip()}</i> {_e(d['watch_advice'])}</p>")
     return "".join(out)
 
 
@@ -390,9 +404,9 @@ def summary_markdown(meta: VideoMeta, d: dict) -> str:
         if d.get(key):
             out += ["", f"## {title}", ""] + [f"- {x}" for x in d[key]]
     if d.get("sections"):
-        out += ["", "## 🧭 Содержание видео", ""]
+        out += ["", "## 🧭 Содержание" + ("" if _txt(d) else " видео"), ""]
         out += [f"- **{s_['title']}** — {s_['summary']}{tl(s_['start'])}" for s_ in d["sections"]]
     out += ["", "## 🎯 Вывод", "", d["conclusion"]]
     if d.get("watch_advice"):
-        out += ["", f"**Смотреть ли целиком:** {d['watch_advice']}"]
+        out += ["", f"**{_words(d)['advice'].strip()}** {d['watch_advice']}"]
     return "\n".join(out) + "\n"

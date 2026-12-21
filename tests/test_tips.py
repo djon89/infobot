@@ -42,7 +42,7 @@ async def test_link_hidden_in_words_is_found(sm, monkeypatch):
 
 
 async def test_unknown_message_lists_everything_bot_can_do(sm):
-    for text, head in (("привет", "Не нашёл в сообщении ссылку"), ("https://example.com/page", "Эту ссылку я не узнаю")):
+    for text, head in (("привет", "Не нашёл в сообщении ссылку"), ("https://t.me/some_channel", "Эту ссылку я не узнаю")):
         m = msg(text, uid=2)
         m.entities = m.caption_entities = m.link_preview_options = None
         m.bot.me = AsyncMock(return_value=MagicMock(username="infobot", first_name="Инфобот"))

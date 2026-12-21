@@ -82,7 +82,7 @@ async def video_meta(s: AsyncSession, video_id: str, video: Video | None = None)
         row = await s.get(ExtVideo, video_id)
         title = (row and row.title) or (video and video.title != video_id and video.title) \
             or f"Видео · {platforms.name_of(video_id)}"
-        link = "" if platforms.is_file(video_id) or row is None else row.url
+        link = row.url if row is not None and platforms.has_link(video_id) else ""
         return VideoMeta(video_id, title, (row and row.author) or (video and video.author), link=link)
     return VideoMeta(video_id, video.title, video.author) if video else None
 
@@ -91,6 +91,8 @@ def source_note(transcript_source: str | None, is_generated: bool | None) -> str
     """Откуда текст видео — для подписи к конспекту и файлу: «распознано по речи», «авто-субтитры»…"""
     if str(transcript_source or "").startswith("stt"):
         return "распознано по речи"
+    if str(transcript_source or "").startswith("text"):
+        return "текст"
     return "авто-субтитры" if is_generated else "субтитры автора"
 
 

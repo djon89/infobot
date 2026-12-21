@@ -14,6 +14,8 @@ dependencies = [
   "yt-dlp[default]==2026.11.23",
   "bgutil-ytdlp-pot-provider==2.0.2",
   "tzdata",
+  "trafilatura==2.4.0",   # основной текст статьи со страницы (конспекты статей)
+  "pypdf==7.4.2",         # текст из PDF
 ]
 
 [project.optional-dependencies]

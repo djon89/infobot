@@ -5,6 +5,7 @@
 - Голосовые и кружки — сразу текстом (это обычно и нужно: «что там говорят»), дальше — кнопка «Конспект».
 - Видео, звук и документы — карточка с кнопками «📝 Конспект» и «📄 Текст».
 - Если в подписи есть ссылка на видео — работаем со ссылкой (пересланный пост с видео и ссылкой).
+- Документы с текстом (PDF, DOCX, TXT, MD, HTML…) — сразу конспект документа (app/reading.py, номер «.e…»).
 Ограничения: облачный Bot API отдаёт ботам файлы до 20 МБ (свой сервер Bot API — до 2 ГБ); длительность — потолок
 тарифа (stt_free_minutes / stt_premium_minutes).
 """
@@ -72,16 +73,53 @@ def _has_link(m: Message) -> bool:
     return bool(extract_video_ids(text) or platforms.extract_links(text))
 
 
+def text_document(m: Message):
+    """Документ с текстом (PDF, Word, TXT…) — для конспекта документа; иначе None."""
+    from app.services.articles import TEXT_EXT
+    d = m.document
+    if d is None:
+        return None
+    mime = (d.mime_type or "").lower()
+    ext = os.path.splitext(d.file_name or "")[1].lower()
+    if ext in TEXT_EXT or mime in ("application/pdf", "text/plain", "text/markdown", "text/html") \
+            or "officedocument.wordprocessing" in mime:
+        return d
+    return None
+
+
+async def _document(m: Message, d, settings: Settings, sessionmaker, arq: ArqRedis) -> None:
+    from app.bot import handlers
+    owner = m.from_user.id in settings.owner_ids
+    if not settings.telegram_api_url and (d.file_size or 0) > speech.CLOUD_FILE_LIMIT:
+        await m.answer("Файл больше 20 МБ — Telegram не отдаёт ботам такие файлы. Пришлите файл поменьше."
+                       + ("\nДля владельца: с собственным сервером Bot API (localapi) можно до 2 ГБ." if owner else ""))
+        return
+    vid = platforms.ext_id("document", d.file_unique_id)
+    async with sessionmaker() as s:
+        await repo.upsert_user(s, m.from_user)
+        row = await s.get(ExtVideo, vid)
+        if row is None:
+            s.add(ExtVideo(id=vid, platform="document", url=f"tg:{d.file_id}", title=(d.file_name or "Документ")[:500],
+                           author=_author(m)))
+        else:
+            row.url = f"tg:{d.file_id}"
+        await s.commit()
+    await handlers._enqueue_summary(handlers.Origin.from_msg(m), settings, sessionmaker, arq, vid)
+
+
 @router.message(F.voice | F.video_note | F.audio | F.video | F.document)
 async def on_media(m: Message, settings: Settings, sessionmaker, arq: ArqRedis):
     from app.bot import handlers
+    if (doc := text_document(m)) is not None and not (m.caption and _has_link(m)):
+        await _document(m, doc, settings, sessionmaker, arq)
+        return
     found = media_of(m)
     if found is None or (m.caption and _has_link(m)):
         if m.caption:                      # документ не со звуком или подпись со ссылкой — как обычное сообщение
             await handlers.on_text(m, settings, sessionmaker, arq)
         elif found is None:
             await m.answer("Такой файл не разберу. Пришлите видео, звук, голосовое или кружок — распознаю речь "
-                           "и сделаю текст и конспект. Или ссылку на видео.")
+                           "и сделаю текст и конспект; документ (PDF, Word, TXT) — сделаю конспект. Или ссылку.")
         return
     f, icon, title, duration = found
     owner = m.from_user.id in settings.owner_ids
