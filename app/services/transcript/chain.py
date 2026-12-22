@@ -1,5 +1,7 @@
 import logging
 
+from app.services.errors import BUG
+
 from .base import Blocked, NoTranscript, Transcript, TranscriptError, TranscriptProvider
 
 log = logging.getLogger(__name__)
@@ -28,4 +30,4 @@ class TranscriptChain:
                 last = e
         if isinstance(last, TranscriptError):
             raise last
-        raise TranscriptError("Не удалось получить расшифровку.") from last
+        raise TranscriptError("Не удалось получить расшифровку.", retry=BUG) from last

@@ -65,13 +65,14 @@ def public_ready(s: Settings, overrides: dict | None = None) -> bool:
 def build_provider(name: str, s: Settings, model: str | None = None) -> LLMProvider:
     if name == "anthropic":
         if not s.anthropic_api_key:
-            raise LLMError("конспекты для этого пользователя пока не настроены (нет ключа Claude API или OpenRouter).")
+            raise LLMError("конспекты для этого пользователя пока не настроены (нет ключа Claude API или OpenRouter).",
+                           retry=None)
         return AnthropicProvider(s.anthropic_api_key, model or s.anthropic_model, s.anthropic_effort)
     if name == "claude_cli":
         return ClaudeCliProvider(model or s.claude_cli_model, s.claude_cli_timeout)
     if name == "openrouter":
         if not s.openrouter_api_key:
-            raise LLMError("нет ключа OpenRouter — как добавить, написано в /models.")
+            raise LLMError("нет ключа OpenRouter — как добавить, написано в /models.", retry=None)
         return OpenRouterProvider(s.openrouter_api_key, model)
     raise ValueError(f"Неизвестный LLM-провайдер: {name}")
 

@@ -21,6 +21,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
+from app.services.errors import SHORT
 from app.services.transcript.base import Segment, Transcript, TranscriptError
 
 log = logging.getLogger(__name__)
@@ -85,7 +86,8 @@ async def fetch(url: str, client: httpx.AsyncClient | None = None, check_host=No
                 if r.status_code == 404:
                     raise ArticleError("Страница не найдена — проверьте ссылку.")
                 if r.status_code >= 400:
-                    raise ArticleError(f"Сайт ответил ошибкой {r.status_code}.")
+                    raise ArticleError(f"Сайт ответил ошибкой {r.status_code}.",
+                                       retry=SHORT if r.status_code == 429 or r.status_code >= 500 else None)
                 if int(r.headers.get("content-length") or 0) > MAX_BYTES:
                     raise ArticleError("Страница или файл слишком большие (больше 20 МБ).")
                 body = bytearray()
@@ -98,7 +100,7 @@ async def fetch(url: str, client: httpx.AsyncClient | None = None, check_host=No
                 return r
         raise ArticleError("Слишком много переадресаций.")
     except httpx.HTTPError as e:
-        raise ArticleError("Сайт не ответил — попробуйте позже.") from e
+        raise ArticleError("Сайт не ответил — попробуйте позже.", retry=SHORT) from e
     finally:
         if own:
             await client.aclose()
@@ -259,7 +261,7 @@ async def x_post(status_id: str, client: httpx.AsyncClient | None = None) -> Art
     try:
         data = json.loads(r.content)
     except ValueError as e:
-        raise ArticleError("X не отдал текст поста — попробуйте позже.") from e
+        raise ArticleError("X не отдал текст поста — попробуйте позже.", retry=SHORT) from e
     return parse_x(data)
 
 

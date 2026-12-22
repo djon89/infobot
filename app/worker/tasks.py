@@ -26,12 +26,12 @@ from app.services.splitter import split_media
 from app.services.llm import catalog
 from app.services.llm.factory import RANK_OWNER, use_tiers
 from app import byo_prompt, captions, downloads, library, limits, llm_usage, plans, referrals, render, runtime, texts
-from app import reading, speech, tips
+from app import reading, repair, speech, tips
 from app.services.summarizer import deep_dive as llm_deep_dive
 from app.services import judge
 from app.services.summarizer import is_text as is_text_source
 from app.services.summarizer import load_summary, summarize, summarize_text
-from app.services.transcript.base import Blocked, NoTranscript, TranscriptError
+from app.services.transcript.base import NoTranscript, TranscriptError
 from app.services.youtube import VideoMeta, fetch_meta, pick_thumbnail
 from app.telegram_format import nice_name, safe_filename, split_message
 from app.telegram_send import send_article
@@ -143,9 +143,12 @@ async def _share_nudge(ctx, user_id: int, chat_id: int, video_id: str, title: st
         log.exception("share nudge failed")
 
 
-async def _cancelled(ctx, job_id: int, chat_id: int, status_message_id: int):
-    """Воркер останавливают посреди задачи (обновление бота, таймаут): задача не должна ни висеть
-    «в очереди», ни тратить лимит, а человек должен понять, что делать."""
+async def _cancelled(ctx, task: str, again: dict):
+    """Воркер останавливают посреди задачи (обновление бота, таймаут): закончим сами после обновления (app/repair.py),
+    а если и повторы не помогли — задача не должна ни висеть «в очереди», ни тратить лимит."""
+    if await repair.postpone(ctx, task, RuntimeError("прервано перезапуском"), policy=repair.RESTART, **again):
+        return
+    job_id, chat_id, status_message_id = again["job_id"], again["chat_id"], again["status_message_id"]
     try:
         async with ctx["sessionmaker"]() as db:
             await repo.finish_job(db, job_id, False, None, "прервано перезапуском")
@@ -215,8 +218,14 @@ async def _get_transcript(ctx, video_id: str, user_id: int | None = None, status
         transcript = repo.video_transcript(video)
         meta = await repo.video_meta(db, video_id, video) if video or platforms.is_ext(video_id) else None
     if transcript is None:
+        no_text = None          # пост X: текст временно не прочитать — пробуем как видео, а не вышло — скажем об этом
         if platforms.is_ext(video_id) and reading.is_text_kind(video_id):
-            transcript = await reading.transcript(ctx, video_id, status)   # None — пост X с видео: дальше речь
+            try:
+                transcript = await reading.transcript(ctx, video_id, status)   # None — пост X с видео: дальше речь
+            except TranscriptError as e:
+                if platforms.is_text(video_id) or not e.retry:
+                    raise
+                no_text = e
         if transcript is not None:
             async with sm() as db:
                 meta = await repo.video_meta(db, video_id)      # название — из текста
@@ -224,9 +233,14 @@ async def _get_transcript(ctx, video_id: str, user_id: int | None = None, status
             if user_id is None:
                 raise NoTranscript("Текст этого видео можно получить в личке с ботом.")
             if not speech.available(ctx["settings"]):
-                raise NoTranscript("Конспект и текст таких видео пока не делаются: на сервере не включено "
-                                   "распознавание речи.")
-            transcript = await speech.transcribe(ctx, video_id, user_id, status)
+                raise no_text or NoTranscript("Конспект и текст таких видео пока не делаются: на сервере не включено "
+                                              "распознавание речи.")
+            try:
+                transcript = await speech.transcribe(ctx, video_id, user_id, status)
+            except TranscriptError as e:
+                if no_text is not None and e.retry is None:
+                    raise no_text from e
+                raise
             async with sm() as db:
                 meta = await repo.video_meta(db, video_id)   # название могло появиться при скачивании звука
         else:
@@ -234,11 +248,19 @@ async def _get_transcript(ctx, video_id: str, user_id: int | None = None, status
                 meta = await fetch_meta(video_id, ctx["settings"].generic_proxy_url or None)
             try:
                 transcript = await ctx["transcripts"].get(video_id)
-            except (NoTranscript, Blocked) as e:
-                if user_id is None or not speech.available(ctx["settings"]):
+            except TranscriptError as e:
+                # субтитров нет или их сейчас не отдают (ограничение запросов, сбой) — распознаём речь сами;
+                # «видео приватное», «удалено» и т.п. (retry=None) — сразу говорим человеку
+                if not (isinstance(e, NoTranscript) or e.retry) or user_id is None \
+                        or not speech.available(ctx["settings"]):
                     raise
                 log.info("no subtitles for %s (%s) — speech recognition", video_id, e)
-                transcript = await speech.transcribe(ctx, video_id, user_id, status)
+                try:
+                    transcript = await speech.transcribe(ctx, video_id, user_id, status)
+                except speech.TooLong as long:
+                    if e.retry:          # субтитры есть, просто сейчас не отдали: дождёмся их, речь распознавать нельзя
+                        raise e from long
+                    raise
         async with sm() as db:
             await repo.save_transcript(db, meta, transcript)
             await db.commit()
@@ -272,6 +294,8 @@ async def make_transcript(ctx, *, job_id: int, user_id: int, chat_id: int, video
     """Только расшифровка: файл с текстом видео и таймкодами + промпт для своей нейросети."""
     bot: Bot = ctx["bot"]
     sm = ctx["sessionmaker"]
+    again = dict(job_id=job_id, user_id=user_id, chat_id=chat_id, video_id=video_id,
+                 status_message_id=status_message_id, reply_to=reply_to)
 
     async def finish(ok: bool, err: str | None = None):
         async with sm() as db:
@@ -289,19 +313,23 @@ async def make_transcript(ctx, *, job_id: int, user_id: int, chat_id: int, video
         markup = kb.after_transcript(video_id, dl, has_summary, media=not is_text_source(transcript))
         if not await _send_short_text(bot, chat_id, meta, transcript, tag, reply_to, markup):
             await _send_transcript(bot, chat_id, meta.title, data, name, reply_to, tag=tag, reply_markup=markup)
+        await finish(True)      # сразу после отправки: сорвётся что-то дальше — второй раз не присылаем (repair.py)
         try:
             await bot.delete_message(chat_id, status_message_id)
         except TelegramBadRequest:
             pass
-        await finish(True)
         await _referral_activated(ctx, user_id)
     except asyncio.CancelledError:
-        await asyncio.shield(_cancelled(ctx, job_id, chat_id, status_message_id))
+        await asyncio.shield(_cancelled(ctx, "make_transcript", again))
         raise
     except TranscriptError as e:
+        if await repair.postpone(ctx, "make_transcript", e, **again):
+            return
         await _status(bot, chat_id, status_message_id, f"❌ {e}\nЛимит не потрачен.")
         await finish(False, repr(e))
     except Exception as e:  # noqa: BLE001
+        if await repair.postpone(ctx, "make_transcript", e, **again):
+            return
         log.exception("transcript job %s failed", job_id)
         await _status(bot, chat_id, status_message_id, "❌ Не получилось получить текст видео. Попробуйте позже.")
         await finish(False, repr(e))
@@ -609,6 +637,8 @@ async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video
     sm = ctx["sessionmaker"]
     llm_name = None
     meta = transcript = None
+    again = dict(job_id=job_id, user_id=user_id, chat_id=chat_id, video_id=video_id,
+                 status_message_id=status_message_id, reply_to=reply_to)
 
     async def fail(text: str, err: str):
         await _status(bot, chat_id, status_message_id, f"❌ {text}",
@@ -643,23 +673,27 @@ async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video
                            render.summary_html(meta, summary, tag),
                            reply_markup=await _download_kb(ctx, user_id, video_id, summary=True),
                            reply_to=reply_to)
+        async with sm() as db:  # сразу после отправки: сорвётся что-то дальше — второй раз не присылаем (repair.py)
+            await repo.finish_job(db, job_id, True, llm_name)
+            await db.commit()
         try:
             await bot.delete_message(chat_id, status_message_id)
         except TelegramBadRequest:
             pass
-        async with sm() as db:
-            await repo.finish_job(db, job_id, True, llm_name)
-            await db.commit()
         await _first_summary_tip(ctx, user_id, chat_id, video_id)
         await _referral_activated(ctx, user_id)
         await _share_nudge(ctx, user_id, chat_id, video_id, meta.title)
         await tips.maybe_tip(ctx, user_id, chat_id, video_id, "summary")
     except asyncio.CancelledError:
-        await asyncio.shield(_cancelled(ctx, job_id, chat_id, status_message_id))
+        await asyncio.shield(_cancelled(ctx, "process_youtube", again))
         raise
     except TranscriptError as e:
+        if await repair.postpone(ctx, "process_youtube", e, **again):
+            return
         await fail(f"{e}\nВ лимит эта попытка не засчитана — пришлите другую ссылку.", repr(e))
     except LLMError as e:
+        if await repair.postpone(ctx, "process_youtube", e, **again):
+            return
         # конспект не получился — отдаём хотя бы расшифровку: её можно разобрать в своей нейросети
         sent = False
         if transcript is not None:
@@ -673,6 +707,8 @@ async def process_youtube(ctx, *, job_id: int, user_id: int, chat_id: int, video
                                                     "по промпту из подписи." if sent else "")
                    + "\nЛимит не потрачен.", repr(e))
     except Exception as e:  # noqa: BLE001
+        if await repair.postpone(ctx, "process_youtube", e, **again):
+            return
         log.exception("job %s failed", job_id)
         await fail("Что-то пошло не так. Попробуйте ещё раз позже.", repr(e))
 
@@ -1193,6 +1229,8 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
     settings = ctx["settings"]
     label = QUALITY_LABELS.get(quality, quality)
     other_site = platforms.is_ext(video_id)   # RuTube, VK, Instagram: без библиотеки и кнопки «Конспект»
+    again = dict(job_id=job_id, user_id=user_id, chat_id=chat_id, video_id=video_id, quality=quality, audio=audio,
+                 status_message_id=status_message_id)
     site = platforms.name_of(video_id)
     after = None if platforms.is_file(video_id) else kb.after_video(video_id)   # у других площадок — без «канала»
 
@@ -1224,8 +1262,8 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
         except TelegramBadRequest:
             log.warning("cached file_id for %s is invalid, downloading again", video_id)
         else:
-            await drop_status()
             await finish(True)
+            await drop_status()
             await _log_download(ctx, user_id=user_id, video_id=video_id, quality=quality,
                                 bytes=cached.size or 0, cached=True)
             await _referral_activated(ctx, user_id)
@@ -1304,25 +1342,29 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
                     start += part.duration
                     os.remove(named)  # освобождаем диск по ходу отправки
             stored = json.dumps(sent)
+        await finish(True)      # сразу после отправки: сорвётся что-то дальше — второй раз не присылаем (repair.py)
         async with sm() as db:
             db.add(VideoFile(video_id=video_id, quality=quality, audio=audio, is_audio=f.is_audio, size=f.size,
                              file_id=stored))
             await db.commit()
         await drop_status()
-        await finish(True)
         await _log_download(ctx, user_id=user_id, video_id=video_id, quality=quality, bytes=f.size,
                             via_proxy=f.via_proxy, direct_blocked=f.direct_blocked)
         await _referral_activated(ctx, user_id)
         await tips.maybe_tip(ctx, user_id, chat_id, video_id, "download")
     except asyncio.CancelledError:
-        await asyncio.shield(_cancelled(ctx, job_id, chat_id, status_message_id))
+        await asyncio.shield(_cancelled(ctx, "download_video", again))
         raise
     except DownloadError as e:
-        await _status(bot, chat_id, status_message_id, f"❌ {e}")
-        await finish(False, repr(e))
         await _log_download(ctx, user_id=user_id, video_id=video_id, quality=quality, ok=False,
                             direct_blocked=getattr(e, "direct_blocked", False))
+        if await repair.postpone(ctx, "download_video", e, **again):
+            return
+        await _status(bot, chat_id, status_message_id, f"❌ {e}")
+        await finish(False, repr(e))
     except Exception as e:  # noqa: BLE001
+        if await repair.postpone(ctx, "download_video", e, **again):
+            return
         log.exception("download %s failed", video_id)
         await _status(bot, chat_id, status_message_id, "❌ Не удалось скачать или отправить видео.")
         await finish(False, repr(e))
@@ -1335,6 +1377,8 @@ async def download_video(ctx, *, job_id: int, user_id: int, chat_id: int, video_
 async def deep_dive(ctx, *, job_id: int, user_id: int, chat_id: int, video_id: str, idx: int,
                     status_message_id: int):
     bot, sm = ctx["bot"], ctx["sessionmaker"]
+    again = dict(job_id=job_id, user_id=user_id, chat_id=chat_id, video_id=video_id, idx=idx,
+                 status_message_id=status_message_id)
 
     async def finish(ok: bool, err: str | None = None, provider: str | None = None):
         async with sm() as db:
@@ -1384,18 +1428,22 @@ async def deep_dive(ctx, *, job_id: int, user_id: int, chat_id: int, video_id: s
         await send_article(bot, chat_id, render.deep_blocks(meta, summary, sec, idx, deep),
                            render.deep_html(meta, sec, idx, deep),
                            reply_markup=kb.sections_picker(video_id, summary["sections"]))
+        await finish(True, provider=provider)
         try:
             await bot.delete_message(chat_id, status_message_id)
         except TelegramBadRequest:
             pass
-        await finish(True, provider=provider)
     except asyncio.CancelledError:
-        await asyncio.shield(_cancelled(ctx, job_id, chat_id, status_message_id))
+        await asyncio.shield(_cancelled(ctx, "deep_dive", again))
         raise
     except LLMError as e:
+        if await repair.postpone(ctx, "deep_dive", e, **again):
+            return
         await _status(bot, chat_id, status_message_id, f"❌ Не получилось разобрать часть: {e}")
         await finish(False, repr(e), provider)
     except Exception as e:  # noqa: BLE001
+        if await repair.postpone(ctx, "deep_dive", e, **again):
+            return
         log.exception("deep dive %s/%s failed", video_id, idx)
         await _status(bot, chat_id, status_message_id, "❌ Не получилось разобрать часть.")
         await finish(False, repr(e), provider)

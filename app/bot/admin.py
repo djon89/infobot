@@ -19,7 +19,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton as B, InlineKeyboa
 from arq.connections import ArqRedis
 from sqlalchemy import func, select
 
-from app import billing, campaigns, card_pay, costs, plans, pulse, referrals, retention, runtime, texts, yt_connect
+from app import billing, campaigns, card_pay, costs, plans, pulse, referrals, repair, retention, runtime, texts, yt_connect
 from app.bot import elsewhere
 from app.changelog import VERSION
 from app.config import Settings
@@ -134,6 +134,8 @@ async def admin_view(s, settings: Settings, owner_id: int, bot=None):
         + ("" if yt_connect.ready(settings) else " — нет ключей Google, как настроить: /import"),
         _big_files_line(settings),
         _speech_line(settings, rt),
+        *([f"🛠 Сейчас чинятся сами: {n} — люди предупреждены, результат придёт им, когда получится"]
+          if (n := await repair.waiting(s)) else []),
         (f"✅ Приложение внутри Telegram: {html.escape(settings.webapp_url)} — кнопка «Приложение» слева от поля ввода"
          if settings.webapp_url else "⚠️ Приложение внутри Telegram не включено — на сервере: "
          "<code>cd /opt/infobot && bash deploy/enable-app.sh</code>"),

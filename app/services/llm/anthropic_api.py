@@ -83,9 +83,9 @@ class AnthropicProvider:
                              getattr(u, "output_tokens", 0) or 0, getattr(u, "cache_read_input_tokens", 0) or 0,
                              getattr(u, "cache_creation_input_tokens", 0) or 0, provider=self.name)
         if msg.stop_reason == "max_tokens":
-            raise LLMError("Ответ модели не поместился в лимит.")
+            raise LLMError("Ответ модели не поместился в лимит.", retry=None)
         if msg.stop_reason == "refusal":
-            raise LLMError("Модель отказалась обрабатывать этот текст.")
+            raise LLMError("Модель отказалась обрабатывать этот текст.", retry=None)
         text = "".join(b.text for b in msg.content if b.type == "text").strip()
         if not text:
             raise LLMError("Модель вернула пустой ответ.")

@@ -1,7 +1,9 @@
 """Субтитры через youtube-transcript-api (+ резидентный прокси против банов YouTube)."""
 import asyncio
 import logging
+from xml.etree.ElementTree import ParseError
 
+from requests.exceptions import RequestException
 from youtube_transcript_api import (
     AgeRestricted,
     IpBlocked,
@@ -11,6 +13,7 @@ from youtube_transcript_api import (
     TranscriptsDisabled,
     VideoUnavailable,
     VideoUnplayable,
+    YouTubeRequestFailed,
     YouTubeTranscriptApi,
 )
 from youtube_transcript_api.proxies import GenericProxyConfig, WebshareProxyConfig
@@ -86,7 +89,11 @@ class YTATranscriptProvider:
         except (TranscriptsDisabled, NoTranscriptFound):
             raise NoTranscript("У этого видео нет субтитров.")
         except (IpBlocked, RequestBlocked, PoTokenRequired):
-            raise Blocked("YouTube заблокировал запрос (IP сервера).")
+            raise Blocked("YouTube временно ограничил запросы с сервера.")
+        except (RequestException, YouTubeRequestFailed, ParseError) as e:
+            # сеть и прокси: «слишком много запросов» (429, страница google.com/sorry), обрыв, таймаут, пустой ответ
+            log.warning("youtube subtitles for %s: %s", video_id, str(e)[:300])
+            raise Blocked("YouTube временно ограничил запросы с сервера.") from e
         except AgeRestricted:
             raise TranscriptError("Видео с возрастным ограничением — субтитры недоступны.")
         except VideoUnavailable:

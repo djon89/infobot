@@ -448,3 +448,20 @@ class LibraryState(Base):
     video_id: Mapped[str] = mapped_column(String(16), ForeignKey("videos.id"), primary_key=True)
     watched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class PendingRetry(Base):
+    """Задача, которая сорвалась по нашей вине или временно: бот повторит её сам и пришлёт результат (app/repair.py).
+    state: waiting — ждёт повтора, done — получилось, gave_up — не вышло, cancelled — человек не стал ждать."""
+    __tablename__ = "pending_retries"
+    job_id: Mapped[int] = mapped_column(Integer, ForeignKey("jobs.id"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    task: Mapped[str] = mapped_column(String(32))
+    kwargs: Mapped[dict] = mapped_column(JSON)          # с чем запускать задачу заново
+    attempts: Mapped[int] = mapped_column(Integer, default=0)      # сколько раз уже повторяли
+    state: Mapped[str] = mapped_column(String(16), default="waiting", index=True)
+    next_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # None — ждём новую версию бота
+    version: Mapped[str] = mapped_column(String(16))    # на какой версии пробовали последний раз
+    alerted: Mapped[str | None] = mapped_column(String(16))   # на какой версии владельцу уже написали об этом сбое
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

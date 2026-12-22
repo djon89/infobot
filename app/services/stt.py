@@ -26,6 +26,8 @@ import httpx
 
 from app import llm_usage
 
+from app.services.errors import TEMP
+
 from .transcript.base import Segment, Transcript, TranscriptError
 
 log = logging.getLogger(__name__)
@@ -160,7 +162,7 @@ class OpenRouterStt:
                 async with httpx.AsyncClient(timeout=TIMEOUT) as c:
                     r = await c.post(OPENROUTER_URL, json=body, headers=headers)
         except httpx.HTTPError as e:
-            raise SttError("Сервис распознавания речи не ответил.") from e
+            raise SttError("Сервис распознавания речи не ответил.", retry=TEMP) from e
         try:
             res = r.json()
         except ValueError:
@@ -170,8 +172,8 @@ class OpenRouterStt:
             msg = str((err or {}).get("message") if isinstance(err, dict) else err or r.text[:200])
             log.error("openrouter stt %s: %s %s", self.model, r.status_code, msg[:300])
             if r.status_code == 402:
-                raise SttError("На счёте OpenRouter закончились деньги — распознать речь не получилось.")
-            raise SttError("Не получилось распознать речь.")
+                raise SttError("На счёте OpenRouter закончились деньги — распознать речь не получилось.", retry=TEMP)
+            raise SttError("Не получилось распознать речь.", retry=TEMP)
         u = res.get("usage") or {}
         llm_usage.report(self.model, int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0),
                          cost_usd=float(u.get("cost") or 0.0), provider="openrouter")
@@ -203,10 +205,10 @@ class WhisperStt:
                 async with httpx.AsyncClient(timeout=TIMEOUT) as c:
                     r = await c.post(self.url, data=data, files=files, headers=headers)
         except httpx.HTTPError as e:
-            raise SttError("Сервис распознавания речи не ответил.") from e
+            raise SttError("Сервис распознавания речи не ответил.", retry=TEMP) from e
         if r.status_code >= 400:
             log.error("whisper stt %s: %s %s", self.model, r.status_code, r.text[:300])
-            raise SttError("Не получилось распознать речь.")
+            raise SttError("Не получилось распознать речь.", retry=TEMP)
         res = r.json()
         llm_usage.report(self.model, cost_usd=self.usd_per_hour * length / 3600, provider="whisper")
         segs = [Segment(offset + float(s.get("start") or 0), str(s.get("text") or "").strip())

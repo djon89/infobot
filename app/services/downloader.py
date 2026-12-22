@@ -15,6 +15,7 @@ from typing import Callable
 import yt_dlp
 
 from app.services import ytdlp_fixes
+from app.services.errors import BUG, SHORT, TEMP, Retryable
 
 log = logging.getLogger(__name__)
 ytdlp_fixes.apply()   # заплатки к ошибкам yt-dlp, которые ещё не исправлены в нём самом
@@ -25,13 +26,13 @@ QUALITY_LABELS = {"360": "360p", "480": "480p", "720": "720p", "1080": "1080p",
 AUDIO_DEFAULTS = {"orig": "Оригинал", "ru": "Русская", "en": "Английская"}
 
 
-class DownloadError(Exception):
+class DownloadError(Retryable):
     """Ошибка, которую можно показать пользователю."""
     direct_blocked: bool = False
 
 
 class Blocked(DownloadError):
-    pass
+    retry = TEMP
 
 
 class PlaylistGone(DownloadError):
@@ -383,7 +384,7 @@ class Downloader:
             path = req.get("filepath") or req.get("_filename")
             if not path or not os.path.exists(path):
                 release_space(reserved)
-                raise DownloadError("Файл не скачался.")
+                raise DownloadError("Файл не скачался.", retry=TEMP)
             size = os.path.getsize(path)
             if size > self.max_bytes:
                 os.remove(path)
@@ -450,7 +451,7 @@ def check_space(path: str, need: float, reserve: bool = False, own: int = 0) -> 
         if free - others < need:
             log.error("Мало места на диске для скачивания: нужно ~%s, свободно %s, обещано другим скачиваниям %s",
                       human_size(int(need)), human_size(free), human_size(others))
-            raise DownloadError(NO_SPACE)
+            raise DownloadError(NO_SPACE, retry=TEMP)
         if not reserve:
             return 0
         _reserved += int(need)
@@ -494,9 +495,10 @@ def _other_site_error(msg: str, site: str) -> DownloadError:
     if site in STRICT_SITES and any(w in low for w in ("login", "log in", "rate-limit", "rate limit", "not available",
                                                        "cookies", "401", "403", "ip address", "blocked")):
         return Blocked(f"{site} не отдал это видео: закрытый профиль или {site} просит войти в аккаунт. "
-                       "Попробуйте позже или другое видео.")
+                       "Попробуйте позже или другое видео.", retry=SHORT)
     if "registered users" in low or "login" in low or "sign in" in low or "authoriz" in low:
-        return Blocked(f"Это видео доступно только после входа в аккаунт ({site}) — скачать не получится.")
+        return Blocked(f"Это видео доступно только после входа в аккаунт ({site}) — скачать не получится.",
+                       retry=None)
     if "private" in low or ("access" in low and "denied" in low):
         return DownloadError("Видео закрыто автором — скачать нельзя.")
     if "live" in low and "not" not in low:
@@ -505,7 +507,7 @@ def _other_site_error(msg: str, site: str) -> DownloadError:
         return DownloadError("Видео не найдено — удалено или закрыто.")
     if "geo" in low or "country" in low:
         return DownloadError(f"Это видео недоступно в стране, где работает бот ({site}).")
-    return DownloadError(f"Не удалось скачать видео ({site}). Попробуйте позже.")
+    return DownloadError(f"Не удалось скачать видео ({site}). Попробуйте позже.", retry=BUG)
 
 
 def _user_error(e: Exception, url: str | None = None) -> DownloadError:
@@ -513,14 +515,14 @@ def _user_error(e: Exception, url: str | None = None) -> DownloadError:
     if url:
         return _other_site_error(msg, site_name(url))
     if "Sign in to confirm" in msg or "bot" in msg.lower() or "403" in msg:
-        return Blocked("YouTube заблокировал скачивание с сервера. Нужен прокси.")
+        return Blocked("YouTube временно не отдаёт это видео серверу.")
     if "Private video" in msg or "unavailable" in msg.lower():
         return DownloadError("Видео недоступно (удалено или приватное).")
     if "age" in msg.lower() and "confirm" in msg.lower():
         return DownloadError("Видео с возрастным ограничением — скачать нельзя.")
     if "live" in msg.lower():
         return DownloadError("Прямые эфиры скачивать нельзя — дождитесь записи.")
-    return DownloadError("Не удалось скачать видео.")
+    return DownloadError("Не удалось скачать видео.", retry=BUG)
 
 
 def human_size(n: int) -> str:

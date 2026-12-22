@@ -18,6 +18,7 @@ import subprocess
 from dataclasses import dataclass
 
 from app.services.downloader import DownloadError
+from app.services.errors import BUG
 
 log = logging.getLogger(__name__)
 
@@ -176,7 +177,7 @@ def _segment(path: str, out_dir: str, maps: list[str], args: list[str]) -> list[
     files = sorted(glob.glob(os.path.join(out_dir, "part_*")))
     if res.returncode != 0 or not files:
         log.error("ffmpeg split failed: %s", res.stderr[-500:])
-        raise DownloadError("Не удалось разделить видео на части.")
+        raise DownloadError("Не удалось разделить видео на части.", retry=BUG)
     return files
 
 
@@ -235,7 +236,7 @@ def _split_by_time(path: str, out_dir: str, part_bytes: int, duration: float, is
         files = sorted(glob.glob(os.path.join(out_dir, "part_*")))
         if res.returncode != 0 or not files:
             log.error("ffmpeg split failed: %s", res.stderr[-500:])
-            raise DownloadError("Не удалось разделить видео на части.")
+            raise DownloadError("Не удалось разделить видео на части.", retry=BUG)
         if all(os.path.getsize(f) <= part_bytes for f in files):
             return [Part(f, int(round(_duration(f))), os.path.getsize(f)) for f in files]
         if seg <= 2.0:

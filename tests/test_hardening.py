@@ -182,7 +182,10 @@ async def test_failed_enqueue_does_not_burn_quota(sm):
         assert await limits.available(s, ST, 2, "summary") == 2
 
 
-async def test_cancelled_worker_job_is_released_and_user_is_told(sm):
+async def test_job_interrupted_by_update_is_finished_later(sm):
+    """Бот обновляется посреди задачи: человеку не нужно присылать ссылку ещё раз — закончим сами (app/repair.py)."""
+    from app import repair
+    from app.db.models import PendingRetry
     async with sm() as s:
         assert await limits.reserve(s, ST, 2, "summary", VID) is None
         job = await repo.create_job(s, 2, VID)
@@ -201,6 +204,16 @@ async def test_cancelled_worker_job_is_released_and_user_is_told(sm):
     task.cancel()                                                 # так arq останавливает задачу при обновлении бота
     with pytest.raises(asyncio.CancelledError):
         await task
+    async with sm() as s:
+        assert (await s.get(Job, job.id)).status == "queued"
+        assert (await s.get(PendingRetry, job.id)).state == "waiting"
+    assert "Бот обновляется" in bot.edit_message_text.await_args.args[0]
+
+    async with sm() as s:                                         # перезапуски не помогли — отпускаем и говорим как есть
+        (await s.get(PendingRetry, job.id)).attempts = len(repair.DELAYS[repair.RESTART])
+        await s.commit()
+    await tasks._cancelled(ctx, "process_youtube", dict(job_id=job.id, user_id=2, chat_id=10, video_id=VID,
+                                                        status_message_id=5, reply_to=None))
     async with sm() as s:
         assert (await s.get(Job, job.id)).status == "failed"
         assert await limits.available(s, ST, 2, "summary") == 2

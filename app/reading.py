@@ -56,7 +56,9 @@ async def transcript(ctx, video_id: str, status=None) -> Transcript | None:
             a = await articles.x_post(m.group(1))
         except articles.ArticleError as e:
             log.info("x post %s: %s", video_id, e)
-            return None                       # не вышло прочитать текст — попробуем как видео
+            if e.retry:
+                raise                         # сервис временно не ответил: вызывающий попробует как видео
+            return None                       # текста нет — попробуем как видео
         if a.has_video and len(a.text) < X_TEXT_WITH_VIDEO:
             return None
         source = "text:x"

@@ -1,8 +1,11 @@
 from typing import Protocol
 
+from app.services.errors import TEMP, Retryable
 
-class LLMError(Exception):
-    pass
+
+class LLMError(Retryable):
+    """Модель не ответила как надо. Обычно это временно (перегрузка, сеть, лимит); окончательное — retry=None."""
+    retry = TEMP
 
 
 class LLMProvider(Protocol):

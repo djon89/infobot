@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from typing import Protocol
 
+from app.services.errors import TEMP, Retryable
+
 
 @dataclass
 class Segment:
@@ -30,7 +32,7 @@ class Transcript:
         return "\n".join(lines)
 
 
-class TranscriptError(Exception):
+class TranscriptError(Retryable):
     """Ошибка, которую можно показать пользователю."""
 
 
@@ -39,7 +41,8 @@ class NoTranscript(TranscriptError):
 
 
 class Blocked(TranscriptError):
-    pass
+    """Субтитры, скорее всего, есть, но сейчас их не отдали (ограничение запросов, сеть)."""
+    retry = TEMP
 
 
 class TranscriptProvider(Protocol):

@@ -296,6 +296,18 @@ async def _enqueue_transcript(o: Origin, settings: Settings, sessionmaker, arq: 
         raise
 
 
+@router.callback_query(F.data.startswith("rx:"))
+async def stop_waiting_cb(c: CallbackQuery, sessionmaker):
+    """«✖️ Не ждать» под «🛠 уже чиню»: больше не повторять."""
+    from app import repair
+    async with sessionmaker() as s:
+        ok = await repair.cancel(s, c.from_user.id, int(c.data.split(":", 1)[1]))
+        await s.commit()
+    await c.answer("Хорошо, больше не пробую." if ok else "Это уже закончилось.")
+    if ok:
+        await c.message.edit_text("✖️ Отменено — больше не пробую. Лимит не потрачен.")
+
+
 @router.callback_query(F.data.startswith("s3:"))
 async def compare_cb(c: CallbackQuery, settings: Settings, sessionmaker, arq: ArqRedis):
     """«🧪 Сравнить модели» (только владельцу): один и тот же конспект от каждой модели из /models."""

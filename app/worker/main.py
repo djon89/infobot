@@ -16,6 +16,7 @@ from app.telegram_client import make_bot
 from app.card_pay import tick as card_tick
 from app.playlists import tick as playlists_tick
 from app.pulse import tick as pulse_tick
+from app.repair import tick as repair_tick
 from app.retention import tick as retention_tick
 
 from .maintenance import send_backup
@@ -69,10 +70,12 @@ class WorkerSettings:
         cron(notify_limit_resets, minute=set(range(2, 60, 5)), timeout=280),  # «лимиты обновились»
         cron(sync_youtube_subs, hour={4}, minute={20}, timeout=1800),
         cron(send_backup, weekday={0}, hour={5}, minute={40}, timeout=600),  # копия базы владельцу
-        cron(retention_tick, minute={17}, timeout=1500),       # автосообщения для удержания и отчёт по понедельникам
-        cron(pulse_tick, minute={7}, timeout=600),             # утренний «Пульс» владельцу
-        cron(card_tick, minute=set(range(1, 60, 2)), timeout=110),  # пришла ли оплата картой (CloudPayments)
-        cron(playlists_tick, minute=set(range(60)), timeout=300),  # плейлисты для автозагрузки (app/playlists.py)
+        # name обязателен: arq ищет задачу по имени, а у всех tick() оно одинаковое — работала бы только последняя
+        cron(retention_tick, name="retention", minute={17}, timeout=1500),       # автосообщения для удержания и отчёт по понедельникам
+        cron(pulse_tick, name="pulse", minute={7}, timeout=600),             # утренний «Пульс» владельцу
+        cron(card_tick, name="card_pay", minute=set(range(1, 60, 2)), timeout=110),  # пришла ли оплата картой (CloudPayments)
+        cron(playlists_tick, name="playlists", minute=set(range(60)), timeout=300),  # плейлисты для автозагрузки (app/playlists.py)
+        cron(repair_tick, name="repair", minute=set(range(60)), second=30, timeout=55),  # «уже чиню — пришлю сам» (app/repair.py)
     ]
     on_startup = startup
     on_shutdown = shutdown

@@ -20,6 +20,7 @@ from app import downloads, llm_usage, plans, runtime
 from app.db.models import ExtVideo
 from app.services import platforms, stt
 from app.services.downloader import DownloadError, release_space
+from app.services.errors import BUG, TEMP
 from app.services.transcript.base import NoTranscript, Transcript, TranscriptError
 
 log = logging.getLogger(__name__)
@@ -82,13 +83,13 @@ async def _from_tgfiles(base_url: str, local: str, dest: str, http: httpx.AsyncC
     try:
         async with client.stream("GET", url) as r:
             if r.status_code != 200:
-                raise TranscriptError("Не получилось получить файл — пришлите его ещё раз.")
+                raise TranscriptError("Не получилось получить файл — пришлите его ещё раз.", retry=TEMP)
             with open(dest, "wb") as out:
                 async for chunk in r.aiter_bytes(1 << 20):
                     out.write(chunk)
     except httpx.HTTPError as e:
         log.error("tgfiles %s: %s", url.split("/")[-1], e)
-        raise TranscriptError("Не получилось получить файл — пришлите его ещё раз.") from e
+        raise TranscriptError("Не получилось получить файл — пришлите его ещё раз.", retry=TEMP) from e
     finally:
         if http is None:
             await client.aclose()
@@ -115,7 +116,7 @@ async def _telegram_file(bot, file_id: str, workdir: str, files_url: str | None 
             await _from_tgfiles(files_url, local, path, http)
             return path
         log.error("local Bot API file is not readable and TGFILES_URL is not set: %s", os.path.basename(local))
-        raise TranscriptError("Не получилось прочитать файл на сервере — владельцу пришло сообщение.")
+        raise TranscriptError("Не получилось прочитать файл на сервере — владельцу пришло сообщение.", retry=BUG)
     await bot.download_file(f.file_path, path, timeout=600)
     return path
 
@@ -166,14 +167,14 @@ async def transcribe(ctx, video_id: str, user_id: int | None, status=None) -> Tr
                 try:
                     known = (await ctx["downloader"].probe(video_id, url=url)).duration or None
                 except DownloadError as e:
-                    raise TranscriptError(str(e)) from e
+                    raise TranscriptError(str(e), retry=e.retry) from e
             if known:
                 check(known, cap, plan, rt)
             await _say(status, "🎧 Субтитров нет — достаю звук из видео…" if not url else "🎧 Достаю звук из видео…")
             try:
                 downloaded = await ctx["downloader"].download(video_id, "audio", "orig", url=url)
             except DownloadError as e:
-                raise TranscriptError(str(e)) from e
+                raise TranscriptError(str(e), retry=e.retry) from e
             src = downloaded.path
             if url:
                 await _remember(ctx, video_id, downloaded.title, downloaded.author)

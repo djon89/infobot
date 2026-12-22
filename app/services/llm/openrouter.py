@@ -26,6 +26,7 @@ JSON_HINT = ("\n\nОтветь одним JSON-объектом строго п�
 
 class Unsupported(LLMError):
     """Модель не приняла запрос в таком виде (нет строгого JSON-режима, неверное имя и т. п.)."""
+    retry = None
 
 
 def parse_json(text: str) -> dict:
@@ -140,9 +141,9 @@ class OpenRouterProvider:
             raise _error(200, {"error": choice["error"]})
         reason = choice.get("finish_reason")
         if reason == "length":
-            raise LLMError("Ответ модели не поместился в лимит.")
+            raise LLMError("Ответ модели не поместился в лимит.", retry=None)
         if reason == "content_filter":
-            raise LLMError("Модель отказалась обрабатывать этот текст.")
+            raise LLMError("Модель отказалась обрабатывать этот текст.", retry=None)
         content = (choice.get("message") or {}).get("content")
         if isinstance(content, list):
             content = "".join(p.get("text", "") for p in content if isinstance(p, dict))

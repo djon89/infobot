@@ -33,6 +33,11 @@ def video_actions(video_id: str, dl, extras=()) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[main], *more, tail])
 
 
+def stop_waiting(job_id: int) -> InlineKeyboardMarkup:
+    """Под «🛠 уже чиню»: если результат больше не нужен."""
+    return InlineKeyboardMarkup(inline_keyboard=[[B(text="✖️ Не ждать", callback_data=f"rx:{job_id}")]])
+
+
 def file_card(video_id: str) -> InlineKeyboardMarkup:
     """Файл, звук или голосовое, присланные боту: конспект или текст (по речи)."""
     return InlineKeyboardMarkup(inline_keyboard=[[B(text="📝 Конспект", callback_data=f"s:{video_id}"),
