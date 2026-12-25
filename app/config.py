@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     playlist_minutes_free: int = 15   # как часто проверять плейлист, минут
     playlist_minutes_premium: int = 5
     price_stars: int = 200          # цена Премиума за 30 дней в Telegram Stars (подписка)
-    price_rub: int = 390            # сколько это примерно в рублях — только для показа
+    price_rub: int = 390            # цена в рублях: показываем рядом со звёздами и берём при оплате картой
     sale_stars: int = 150           # тот же месяц со скидкой — по особому предложению (app/offers.py)
     sale_rub: int = 290
     week_stars: int = 50            # неделя — разово, по предложению «один раз» (app/offers.py)
@@ -148,6 +148,10 @@ class Settings(BaseSettings):
     usd_rub: float = 90.0           # курс доллара — только чтобы показывать цены в рублях
     # Приложение внутри Telegram (Mini App, app/web): адрес https — его пишет deploy/enable-app.sh
     webapp_url: str | None = None
+    # ЮKassa — оплата картой прямо в Telegram (app/yookassa_pay.py): токен от @BotFather → Payments
+    payment_token: str | None = None
+    receipt_vat: int = 7             # код ставки НДС в чеке: 1 — без НДС, 7 — 5%, 8 — 7%, 11 — 22%
+    receipt_tax_system: int = 2      # 1 — ОСН, 2 — УСН «доходы», 3 — УСН «доходы минус расходы», 6 — патент
     # CloudPayments — оплата Премиума банковской картой (личный кабинет → Сайты → Настройки: Public ID и пароль для API)
     cloudpayments_public_id: str | None = None
     cloudpayments_api_secret: str | None = None

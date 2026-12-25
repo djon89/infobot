@@ -1,14 +1,19 @@
-"""Премиум: витрина тарифа, оплата звёздами Telegram, отключение автопродления, условия и поддержка."""
+"""Премиум: витрина тарифа, оплата звёздами Telegram и картой (ЮKassa или CloudPayments), отключение автопродления,
+условия и поддержка."""
 import html
 import logging
 
 from aiogram import Bot, F, Router
+from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (BotSubscriptionUpdated, CallbackQuery, InlineKeyboardButton as B, InlineKeyboardMarkup,
                            Message, PreCheckoutQuery)
 
-from app import billing, card_pay, limits, offers, plans, runtime, texts
+from app import billing, card_pay, limits, offers, plans, runtime, texts, yookassa_pay
+from app.bot import keyboards as kb
 from app.config import Settings
 from app.db import repo
 from app.db.models import CardOrder, Subscription
@@ -24,6 +29,7 @@ async def premium_view(bot: Bot, s, settings: Settings, user_id: int):
     sub = await plans.active_subscription(s, user_id)
     rows = []
     active = await offers.active(s, user_id)
+    in_chat = await yookassa_pay.available(s, settings, user_id)      # карта счётом в чате; иначе — CloudPayments
     if sub and sub.auto_renew and sub.charge_id:
         rows.append([B(text="Отключить автопродление", callback_data="prem:cancel")])
     else:
@@ -41,14 +47,18 @@ async def premium_view(bot: Bot, s, settings: Settings, user_id: int):
             rows.append([B(text=f"⭐ Год — {rt.year_rub} ₽" + (f" (−{saving}%)" if saving else ""), url=link)])
         except TelegramAPIError as e:
             log.error("cannot create invoice link: %s", e)
-        if card_pay.ready(settings):
+        if in_chat:
+            test = " (тест)" if yookassa_pay.is_test(settings) else ""
+            rows.append([B(text=f"💳 Картой — от {rt.price_rub} ₽ за месяц{test}", callback_data="prem:card")])
+        elif card_pay.ready(settings):
             rows.append([B(text=f"💳 Картой — {rt.price_rub} ₽ за 30 дней", callback_data="prem:card")])
         if sub and sub.charge_id and sub.source == "stars":
             rows.append([B(text="Вернуть автопродление", callback_data="prem:resume")])
     rows.append([B(text="📄 Условия", callback_data="prem:terms")])
     tiers = factory.tier_overrides(rt)
     stronger = factory.tier_model(settings, "premium", tiers) != factory.tier_model(settings, "free", tiers)
-    text = texts.premium_pitch(rt, u, sub, settings.default_tz, stronger_model=stronger, card=card_pay.ready(settings),
+    card = "месяц или год" if in_chat else f"{rt.price_rub} ₽ за 30 дней" if card_pay.ready(settings) else None
+    text = texts.premium_pitch(rt, u, sub, settings.default_tz, stronger_model=stronger, card=card,
                                offers={} if sub else active)
     if not sub and len(rows) == 1:
         text += "\n\n⚠️ Оплата временно недоступна — попробуйте позже."
@@ -150,24 +160,30 @@ async def _may_buy(s, settings: Settings, rt, user_id: int) -> bool:
 
 @router.pre_checkout_query()
 async def pre_checkout(q: PreCheckoutQuery, settings: Settings, sessionmaker):
+    """Последняя проверка перед списанием (Telegram ждёт ответ 10 секунд): всё в порядке — ok=True."""
+    rub = q.currency == yookassa_pay.CURRENCY
+    kept = "Деньги не списаны." if rub else "Звёзды не списаны."
     async with sessionmaker() as s:
         rt = await runtime.load(s, settings)
         allowed = await _may_buy(s, settings, rt, q.from_user.id)
-    err = billing.check_pre_checkout(q, rt)
+        err = await yookassa_pay.check_pre_checkout(s, settings, rt, q) if rub else billing.check_pre_checkout(q, rt)
     if err is None and not allowed:
-        err = "Бот временно закрыт — оплата сейчас не принимается. Звёзды не списаны."
-    product = billing.product_of(q.invoice_payload)
+        err = f"Бот временно закрыт — оплата сейчас не принимается. {kept}"
+    product = yookassa_pay.parse_payload(q.invoice_payload)[0] if rub else billing.product_of(q.invoice_payload)
     if err is None and product and product.offer:
         async with sessionmaker() as s:
             ok = await offers.usable(s, q.from_user.id, product.offer)
         if not ok:
-            err = "Это предложение уже не действует. Откройте /premium — там актуальные цены. Звёзды не списаны."
+            err = f"Это предложение уже не действует. Откройте /premium — там актуальные цены. {kept}"
     await q.answer(ok=err is None, error_message=err)
 
 
 @router.message(F.successful_payment)
 async def paid(m: Message, settings: Settings, sessionmaker):
     sp = m.successful_payment
+    if sp.currency == yookassa_pay.CURRENCY:
+        await _paid_by_card(m, settings, sessionmaker)
+        return
     try:
         async with sessionmaker() as s:
             await repo.upsert_user(s, m.from_user)
@@ -209,7 +225,182 @@ async def paid(m: Message, settings: Settings, sessionmaker):
         log.warning("payment thanks to %s failed: %s", m.from_user.id, e)
 
 
-# ---------- оплата картой (CloudPayments) ----------
+# ---------- оплата картой счётом в чате (ЮKassa) ----------
+
+class CardEmail(StatesGroup):
+    email = State()            # ждём email для чека; в данных — product: какой тариф оплачивают
+
+
+ASK_EMAIL = ("🧾 <b>На какой email прислать чек?</b>\n\nНапишите адрес одним сообщением, например "
+             "<code>ivan@mail.ru</code>.\n\n<i>Адрес нужен только для чека, рассылок не будет.</i>")
+CARD_OFF = "Оплата картой сейчас недоступна. Откройте /premium."
+
+
+async def _card_products(s, rt, user_id: int) -> list[tuple[billing.Product, str]]:
+    """Что можно оплатить картой сейчас: (тариф, подпись кнопки) — с учётом действующих предложений."""
+    active, sub = await offers.active(s, user_id), await plans.active_subscription(s, user_id)
+    out = []
+    if "week" in active and not sub:
+        out.append((billing.PRODUCTS["week"], f"🔥 Неделя — {rt.week_rub} ₽"))
+    out.append((billing.PRODUCTS["sale"], f"Месяц — {rt.sale_rub} ₽ вместо {rt.price_rub}") if "sale" in active
+               else (billing.PRODUCTS["month"], f"Месяц — {rt.price_rub} ₽"))
+    saving = texts.year_saving(rt)
+    out.append((billing.PRODUCTS["year"], f"Год — {rt.year_rub} ₽" + (f" (−{saving}%)" if saving else "")))
+    return out
+
+
+async def _choose_card_product(c: CallbackQuery, s, settings: Settings, rt) -> None:
+    rows = [[B(text=label, callback_data=f"prem:yk:{p.key}")] for p, label in await _card_products(s, rt, c.from_user.id)]
+    text = ("💳 <b>Оплата картой</b>\n\nВыберите срок — пришлю счёт прямо сюда. Платёж разовый, без автопродления, "
+            "чек придёт на email.")
+    if yookassa_pay.is_test(settings):
+        text += ("\n\n🧪 <b>Тестовый режим.</b> Деньги не списываются. Карта <code>5555 5555 5555 4477</code>, срок — любой "
+                 "будущий, CVC — любой. Этот раздел видите только вы и тестовые аккаунты.")
+    await c.answer()
+    await c.message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def _bill(bot: Bot, chat_id: int, user, key: str, settings: Settings, sessionmaker,
+                email: str | None = None) -> str | None:
+    """Выставить счёт на тариф key. "email" — сначала нужен адрес для чека; иной текст — почему нельзя; None — счёт ушёл.
+    email — новый адрес: сохраняем."""
+    product = billing.PRODUCTS.get(key)
+    async with sessionmaker() as s:
+        await repo.upsert_user(s, user)
+        rt = await runtime.load(s, settings)
+        if product is None or not await yookassa_pay.available(s, settings, user.id):
+            return CARD_OFF
+        if not await _may_buy(s, settings, rt, user.id):
+            return "Бот временно закрыт — оплата сейчас не принимается."
+        if product.offer and not await offers.usable(s, user.id, product.offer):
+            return "Это предложение уже не действует. Актуальные цены — /premium."
+        if email:
+            await yookassa_pay.save_email(s, user.id, email)
+        email = email or await yookassa_pay.email_of(s, user.id)
+        await s.commit()
+    if not email:
+        return "email"
+    try:
+        await yookassa_pay.send_invoice(bot, chat_id, settings, rt, product, user.id, email)
+    except TelegramAPIError as e:
+        log.error("ЮKassa: Telegram не принял счёт (%s). Проверьте подключение: /cardpay", e)
+        return "Не получилось создать счёт. Попробуйте через пару минут или оплатите звёздами: /premium"
+    return None
+
+
+async def _ask_email(m: Message, state: FSMContext, key: str, saved: str | None = None) -> None:
+    await state.set_state(CardEmail.email)
+    await state.set_data({"product": key})
+    rows = [[B(text="✖️ Отмена", callback_data="prem:ykx")]]
+    text = ASK_EMAIL
+    if saved:
+        text += f"\n\nСейчас чеки приходят на {html.escape(saved)}."
+        rows.insert(0, [B(text="🗑 Удалить мой email", callback_data="prem:ykforget")])
+    await m.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@router.callback_query(F.data.startswith("prem:yk:"))
+async def card_product_cb(c: CallbackQuery, state: FSMContext, settings: Settings, sessionmaker):
+    """Выбран срок: есть email — сразу счёт, нет — сначала спрашиваем адрес."""
+    key = c.data.split(":", 2)[2]
+    err = await _bill(c.bot, c.message.chat.id, c.from_user, key, settings, sessionmaker)
+    if err == "email":
+        await c.answer()
+        await _ask_email(c.message, state, key)
+    elif err:
+        await c.answer(err, show_alert=True)
+    else:
+        await c.answer()
+
+
+@router.callback_query(F.data.startswith("prem:ykmail:"))
+async def card_email_cb(c: CallbackQuery, state: FSMContext, sessionmaker):
+    """«Чек на другой email» под счётом."""
+    async with sessionmaker() as s:
+        saved = await yookassa_pay.email_of(s, c.from_user.id)
+    await c.answer()
+    await _ask_email(c.message, state, c.data.split(":", 2)[2], saved)
+
+
+@router.callback_query(F.data.in_({"prem:ykx", "prem:ykforget"}))
+async def card_cancel_cb(c: CallbackQuery, state: FSMContext, sessionmaker):
+    await state.clear()
+    text = "✖️ Отменено. Тарифы — /premium"
+    if c.data == "prem:ykforget":
+        async with sessionmaker() as s:
+            await yookassa_pay.forget_email(s, c.from_user.id)
+            await s.commit()
+        text = "🗑 Email удалён. При следующей оплате картой спрошу его снова."
+    await c.answer()
+    try:
+        await c.message.edit_text(text)
+    except TelegramAPIError:
+        pass
+
+
+@router.message(CardEmail.email, F.text)
+async def card_email_given(m: Message, state: FSMContext, settings: Settings, sessionmaker):
+    text = m.text.strip()
+    if "/" in text or text in kb.MENU_TEXTS:   # передумал: команда, ссылка или кнопка меню — бот работает как обычно
+        await state.clear()
+        raise SkipHandler
+    email = yookassa_pay.clean_email(text)
+    if email is None:
+        await m.answer("❌ Это не похоже на email. Проверьте адрес: латинские буквы, «@» и точка, например "
+                       "<code>ivan@mail.ru</code>. Отправьте ещё раз.",
+                       reply_markup=InlineKeyboardMarkup(inline_keyboard=[[B(text="✖️ Отмена", callback_data="prem:ykx")]]))
+        return
+    key = (await state.get_data()).get("product") or "month"
+    await state.clear()
+    err = await _bill(m.bot, m.chat.id, m.from_user, key, settings, sessionmaker, email)
+    if err:
+        await m.answer(err)
+
+
+async def _paid_by_card(m: Message, settings: Settings, sessionmaker) -> None:
+    """Деньги за счёт ЮKassa списаны: выдать Премиум, поблагодарить, сообщить владельцу."""
+    sp, uid = m.successful_payment, m.from_user.id
+    product = yookassa_pay.parse_payload(sp.invoice_payload)[0]
+    rub = sp.total_amount // 100
+    try:
+        async with sessionmaker() as s:
+            await repo.upsert_user(s, m.from_user)
+            sub = await yookassa_pay.apply_payment(s, settings, uid, sp)
+            if sub is not None and product and product.offer:
+                await offers.mark_paid(s, uid, product.offer)
+            email = await yookassa_pay.email_of(s, uid)
+            rt = await runtime.load(s, settings)
+            await s.commit()
+    except Exception:
+        # деньги уже списаны: владелец должен узнать сразу (лог уходит ему в Telegram) и выдать Премиум вручную
+        log.exception("ОПЛАТА КАРТОЙ НЕ УЧТЕНА: пользователь %s, платёж ЮKassa %s, %s ₽. Выдайте Премиум: /grant %s %s",
+                      uid, sp.provider_payment_charge_id, rub, uid, product.days if product else 30)
+        raise
+    if sub is None:
+        return  # повторная доставка того же платежа
+    test = yookassa_pay.is_test(settings)
+    tail = "<i>Платёж разовый, без автопродления. Продлить — /premium, вопросы по оплате — /paysupport.</i>"
+    if test:
+        tail = "🧪 <b>Это тестовый платёж:</b> деньги не списаны, чек на почту не придёт.\n" + tail
+    elif email:
+        tail = f"🧾 Чек придёт на {html.escape(email)}.\n" + tail
+    try:
+        await m.answer(texts.payment_thanks(sub, rt, settings.default_tz) + "\n\n" + tail)
+    except TelegramAPIError as e:
+        log.warning("card payment thanks to %s failed: %s", uid, e)
+    who = f"@{m.from_user.username}" if m.from_user.username else str(uid)
+    for owner in settings.owner_ids:
+        try:
+            await m.bot.send_message(
+                owner, f"💳 {'🧪 Тестовая оплата' if test else 'Новая оплата'} картой: {html.escape(who)} "
+                       f"(<code>{uid}</code>) — {rub} ₽, {yookassa_pay.title(product).lower() if product else 'премиум'}\n"
+                       f"Платёж в ЮKassa: <code>{html.escape(str(sp.provider_payment_charge_id))}</code>",
+                disable_notification=True)
+        except TelegramAPIError:
+            pass
+
+
+# ---------- оплата картой по ссылке (CloudPayments) ----------
 
 CARD_TEXT = ("💳 <b>Оплата картой</b>\n\n"
              "Премиум на 30 дней — <b>{amount} ₽</b>, разовый платёж без автопродления.\n\n"
@@ -220,7 +411,11 @@ CARD_TEXT = ("💳 <b>Оплата картой</b>\n\n"
 
 @router.callback_query(F.data == "prem:card")
 async def card_cb(c: CallbackQuery, settings: Settings, sessionmaker):
-    """Счёт на оплату картой: ссылка на страницу CloudPayments и кнопка «Я оплатил»."""
+    """«💳 Картой»: ЮKassa подключена — выбор срока и счёт в чате; иначе — ссылка на страницу CloudPayments."""
+    async with sessionmaker() as s:
+        if await yookassa_pay.available(s, settings, c.from_user.id):
+            await _choose_card_product(c, s, settings, await runtime.load(s, settings))
+            return
     if not card_pay.ready(settings):
         await c.answer("Оплата картой сейчас недоступна.", show_alert=True)
         return

@@ -11,6 +11,7 @@ if ! [[ "$key" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
   case "$key" in
     sk-or-*) guess="OPENROUTER_API_KEY" ;;
     sk-ant-*) guess="ANTHROPIC_API_KEY" ;;
+    *:TEST:*|*:LIVE:*) guess="PAYMENT_TOKEN" ;;
     *) guess="ИМЯ_НАСТРОЙКИ" ;;
   esac
   echo "Похоже, вы вставили само значение вместо имени настройки — ничего не сохранено."
@@ -40,6 +41,9 @@ case "$key:$val" in
   OPENROUTER_API_KEY:sk-or-*|ANTHROPIC_API_KEY:sk-ant-*) ;;
   OPENROUTER_API_KEY:*) echo "Ключ OpenRouter должен начинаться с sk-or- — проверьте, что скопировали его целиком. Ничего не сохранено."; exit 1 ;;
   ANTHROPIC_API_KEY:*) echo "Ключ Claude API должен начинаться с sk-ant- — проверьте, что скопировали его целиком. Ничего не сохранено."; exit 1 ;;
+  PAYMENT_TOKEN:live_*|PAYMENT_TOKEN:test_*) echo "Это секретный ключ из кабинета ЮKassa, а нужен токен от @BotFather (Payments → ЮKassa), вида 123456:TEST:… или 123456:LIVE:… Ничего не сохранено."; exit 1 ;;
+  PAYMENT_TOKEN:|PAYMENT_TOKEN:[0-9]*:TEST:?*|PAYMENT_TOKEN:[0-9]*:LIVE:?*) ;;
+  PAYMENT_TOKEN:*) echo "Токен оплаты выглядит как 123456:TEST:… или 123456:LIVE:… — проверьте, что скопировали его из @BotFather (Payments → ЮKassa) целиком. Ничего не сохранено."; exit 1 ;;
 esac
 [ -f .env ] || { echo "Нет файла .env — сначала установите бота (install.sh)"; exit 1; }
 KEY="$key" VAL="$val" python3 - <<'PY'

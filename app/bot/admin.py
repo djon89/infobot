@@ -20,7 +20,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton as B, InlineKeyboa
 from arq.connections import ArqRedis
 from sqlalchemy import func, select
 
-from app import billing, card_pay, costs, plans, pulse, repair, retention, runtime, texts, yt_connect
+from app import billing, card_pay, costs, plans, pulse, repair, retention, runtime, texts, yookassa_pay, yt_connect
 from app.bot import elsewhere
 from app.bot.commands import marketer_menu
 from app.changelog import VERSION
@@ -45,6 +45,15 @@ def _speech_line(settings, rt) -> str:
                 "без конспектов. Нужен ключ OpenRouter (/models)")
     return (f"✅ Распознавание речи: {how} · бесплатно — видео до {rt.stt_free_minutes} мин, "
             f"в Премиуме — до {rt.stt_premium_minutes} мин (/set stt_free_minutes)")
+
+
+def _card_line(settings: Settings) -> str:
+    if yookassa_pay.ready(settings):
+        return ("⚠️ Оплата картой (ЮKassa): тестовый режим — видите только вы и тестовые аккаунты. Проверить: /cardpay"
+                if yookassa_pay.is_test(settings) else "✅ Оплата картой (ЮKassa) подключена. Проверить: /cardpay")
+    if card_pay.ready(settings):
+        return "✅ Оплата картой (CloudPayments) — подключена, проверить: /cardpay"
+    return "⚠️ Оплата картой — не подключена, как подключить: /cardpay"
 
 
 def _big_files_line(settings: Settings) -> str:
@@ -146,8 +155,7 @@ async def admin_view(s, settings: Settings, owner_id: int, bot=None):
         f"{_mark(demo_ok, warn=True)} Видео-пример для новичков" + ("" if demo_ok else " — задайте: /demo ссылка"),
         f"{_mark(bool(rt.support_contact), warn=True)} Контакт поддержки" + (f": {html.escape(rt.support_contact)}" if rt.support_contact else " — /set support_contact @ваш_ник"),
         "⭐ Оплата звёздами: настройка не нужна, но проверьте её тестовой покупкой — /as free, затем /premium",
-        f"{_mark(card_pay.ready(settings), warn=True)} Оплата картой (CloudPayments)"
-        + (" — подключена, проверить: /cardpay" if card_pay.ready(settings) else " — не подключена, как подключить: /cardpay"), "",
+        _card_line(settings), "",
         "<b>Тарифы</b> (лимиты за " + texts.period(rt.limit_days) + "; повтор с тем же видео — бесплатно; "
         f"бонусы живут {texts.n_days(rt.bonus_days)})",
         f"🆓 Бесплатный: {texts.amounts(rt.free_summaries, rt.free_downloads)} (+ скрыто: "
@@ -163,7 +171,7 @@ async def admin_view(s, settings: Settings, owner_id: int, bot=None):
         "/set — изменить лимиты и цену",
         "/grant id [дней] · /revoke id — Премиум вручную",
         "/refund id — вернуть звёзды · /reply id текст — ответить",
-        "/cardpay — оплата картой (CloudPayments): подключить и проверить",
+        "/cardpay — оплата картой (ЮKassa или CloudPayments): подключить и проверить",
         "/demo ссылка — видео-пример · /testapi — проверить модели",
         "/as free | premium | me — посмотреть глазами тарифа",
         "/pulse — пульс за вчера: новые, воронка, источники, когорты, деньги (приходит каждое утро)",
@@ -381,7 +389,8 @@ async def refund_cmd(m: Message, command: CommandObject, settings: Settings, ses
         charge_id = args[1] if len(args) > 1 else (pay.charge_id if pay else None)
         if not user or not charge_id:
             await m.answer("Не нашёл оплат звёздами у этого пользователя. Формат: <code>/refund 123456789</code>\n"
-                           "Оплату картой возвращают в личном кабинете CloudPayments, затем <code>/revoke id</code>.")
+                           "Оплату картой возвращают в личном кабинете ЮKassa (или CloudPayments), затем "
+                           "<code>/revoke id</code>.")
             return
         sub = await s.get(Subscription, user.id)
         stopped = await _stop_renewal(m.bot, user.id, sub)  # сначала выключаем автопродление, чтобы не списалось снова
@@ -656,6 +665,53 @@ async def models_cb(c: CallbackQuery, settings: Settings, sessionmaker):
         pass
 
 
+YK_CHECK = (
+    "<b>Как проверить (тестовый токен)</b>\n"
+    "1. /premium → «💳 Картой (тест)» → «Месяц».\n"
+    "2. Напишите email — придёт счёт.\n"
+    "3. «Заплатить» → карта <code>5555 5555 5555 4477</code>, срок — любой будущий, CVC — любой.\n"
+    "4. Придёт «Премиум подключён», а вам — «Тестовая оплата».\n"
+    "5. Чек: кабинет ЮKassa → тестовый магазин → платёж → чек. Ставка НДС должна быть {vat}. На почту тестовый чек "
+    "не приходит. Если чека нет, включите проверку чеков: «Настройки» → «Онлайн-касса».\n"
+    "6. Снять тестовый Премиум: <code>/revoke ваш_ID</code>"
+)
+YK_SETUP = (
+    "<b>Как подключить ЮKassa</b>\n"
+    "1. @BotFather → /mybots → ваш бот → Payments → ЮKassa → сначала <b>Test</b>. Он проведёт по шагам и пришлёт токен.\n"
+    "2. На сервере: команду скопируйте целиком, токен в неё не вставляйте — скрипт сам его попросит:\n"
+    "<code>cd /opt/infobot && bash deploy/setenv.sh PAYMENT_TOKEN</code>\n"
+    "3. Проверьте оплату (шаги покажет /cardpay).\n"
+    "4. Затем в @BotFather выберите <b>Live</b> и той же командой сохраните боевой токен — кнопку увидят все.\n\n"
+    "⚠️ <b>Риск.</b> Правила Telegram (п. 6.2 условий для разработчиков) разрешают продавать цифровые услуги в ботах только "
+    "за звёзды. За оплату картой Telegram может прислать предупреждение, скрыть бота в мобильных приложениях или "
+    "удалить его."
+)
+VAT_NAMES = {1: "без НДС", 2: "0%", 3: "10%", 4: "20%", 5: "10/110", 6: "20/120", 7: "5%", 8: "7%", 9: "5/105",
+             10: "7/107", 11: "22%", 12: "22/122"}
+
+
+async def _yookassa_report(bot, s, settings: Settings, rt, user_id: int) -> str:
+    """Состояние оплаты через ЮKassa: принимает ли Telegram токен, какие чеки, сколько оплат, как проверить."""
+    test = yookassa_pay.is_test(settings)
+    try:
+        await yookassa_pay.ping(bot, settings, rt, user_id)
+        text = "✅ ЮKassa подключена, Telegram принимает токен."
+    except TelegramAPIError as e:
+        text = (f"❌ Токен есть, но Telegram ответил: {html.escape(str(e))}\nОбычно это значит, что токен скопирован не "
+                "целиком или ЮKassa ещё не одобрила магазин.")
+    vat = VAT_NAMES.get(rt.receipt_vat, "?")
+    text += ("\nРежим: " + ("🧪 тестовый — деньги не списываются, кнопку видите только вы и тестовые аккаунты (/tester)"
+                            if test else "боевой — кнопку «💳 Картой» видят все")
+             + f"\nЧек: услуга, НДС {vat} (<code>/set receipt_vat</code>), налоги — код {rt.receipt_tax_system} "
+             "(<code>/set receipt_tax_system</code>)")
+    paid, rub = (await s.execute(select(func.count(), func.coalesce(func.sum(Payment.amount), 0)).where(
+        Payment.currency == (yookassa_pay.TEST_CURRENCY if test else "RUB"), Payment.refunded.is_(False),
+        Payment.created_at >= utcnow() - timedelta(days=30)))).one()
+    text += f"\nЗа 30 дней {'тестовых ' if test else ''}оплат картой: {paid} на {int(rub)} ₽\n\n"
+    return text + (YK_CHECK.format(vat=vat) if test else
+                   "Возврат денег — в кабинете ЮKassa (чек возврата уйдёт сам), затем <code>/revoke id</code>.")
+
+
 CARD_SETUP = (
     "💳 <b>Оплата картой через CloudPayments</b>\n\n"
     "Как подключить (один раз):\n"
@@ -677,12 +733,20 @@ CARD_SETUP = (
 
 
 @router.message(Command("cardpay"))
-async def cardpay_cmd(m: Message, settings: Settings, sessionmaker):
-    """Оплата картой: подключена ли, принимает ли CloudPayments ключи, сколько оплат; как подключить."""
+async def cardpay_cmd(m: Message, settings: Settings, sessionmaker, command: CommandObject | None = None):
+    """Оплата картой: подключена ли, работает ли токен или ключи, сколько оплат; как подключить и проверить.
+    /cardpay cloud — про CloudPayments (запасной вариант)."""
     if not _is_owner(settings, m.from_user.id):
         return
+    if yookassa_pay.ready(settings):
+        async with sessionmaker() as s:
+            text = await _yookassa_report(m.bot, s, settings, await runtime.load(s, settings), m.from_user.id)
+        await m.answer(text)
+        return
     if not card_pay.ready(settings):
-        await m.answer("❌ Оплата картой не подключена.\n\n" + CARD_SETUP)
+        cloud = bool(command and (command.args or "").strip().lower() == "cloud")
+        await m.answer("❌ Оплата картой не подключена.\n\n" + (CARD_SETUP if cloud else YK_SETUP + "\n\n<i>Другой вариант — "
+                       "CloudPayments, оплата по ссылке: /cardpay cloud (CLOUDPAYMENTS_PUBLIC_ID).</i>"))
         return
     try:
         await card_pay.ping(settings)

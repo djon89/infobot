@@ -2,6 +2,7 @@ import asyncio
 import logging
 
 from aiogram import Dispatcher
+from aiogram.fsm.storage.redis import RedisStorage
 from arq import create_pool
 from arq.connections import RedisSettings
 
@@ -56,7 +57,9 @@ async def main():
     bot = make_bot(s)
     alerts.install(bot, s.owner_ids, "бот")
     sessionmaker = make_sessionmaker(engine)
-    dp = Dispatcher(settings=s, sessionmaker=sessionmaker, arq=arq)
+    # что бот ждёт от человека (email для чека, название ссылки), — в Redis: обновление бота не сбивает
+    storage = RedisStorage(arq, state_ttl=86400, data_ttl=86400)
+    dp = Dispatcher(storage=storage, settings=s, sessionmaker=sessionmaker, arq=arq)
     for observer in (dp.message, dp.callback_query, dp.inline_query, dp.chosen_inline_result, dp.guest_message):
         observer.middleware(AccessMiddleware(s))
     # порядок важен: основной router последним — в нём обработчик «любой текст»

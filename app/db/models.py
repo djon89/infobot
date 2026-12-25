@@ -369,6 +369,14 @@ class RetentionSend(Base):
     ok: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
+class BuyerEmail(Base):
+    """Email покупателя для чека по 54-ФЗ (оплата картой через ЮKassa, app/yookassa_pay.py). Больше ни для чего."""
+    __tablename__ = "buyer_emails"
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), primary_key=True)
+    email: Mapped[str] = mapped_column(String(254))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class CardOrder(Base):
     """Счёт на оплату Премиума картой через CloudPayments (app/card_pay.py). status: new — ждём оплату,
     paid — оплачен и Премиум выдан, expired — за сутки не оплатили (по кнопке «Я оплатил» всё равно проверим)."""

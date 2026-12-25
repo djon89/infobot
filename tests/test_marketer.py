@@ -1,21 +1,14 @@
 """Роль маркетолога: назначение, инструкция, ссылки и подарки кнопками, границы прав."""
-import re
-from datetime import datetime, timezone
 from html.parser import HTMLParser
-from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock
 
 import pytest
-from aiogram import Bot, Dispatcher, Router
-from aiogram.exceptions import TelegramForbiddenError
-from aiogram.methods import EditMessageText, SendMessage, SetMyCommands, DeleteMyCommands
-from aiogram.types import CallbackQuery, Chat, Message, SharedUser, Update, User as TgUser, UsersShared
+from aiogram.methods import DeleteMyCommands, EditMessageText, SendMessage, SetMyCommands
+from aiogram.types import SharedUser, UsersShared
 
 from app import campaigns, plans, runtime, texts
-from app.bot.middlewares import AccessMiddleware
 from app.config import Settings
 from app.db.models import CampaignAuthor, Subscription, UserProfile
-from tests.helpers import make_db
+from tests.helpers import World, button, make_db, plain
 
 OWNER, MARK, NEW, OTHER = 1, 2, 3, 4
 ST = Settings(bot_token="1:x", owner_ids=[OWNER], free_summaries=2, free_downloads=3)
@@ -28,69 +21,6 @@ async def sm():
     await engine.dispose()
 
 
-class World:
-    """Бот с настоящим диспетчером и роутерами; вместо Telegram — список того, что он отправил."""
-
-    def __init__(self, sm, monkeypatch, settings=ST):
-        from app.bot import admin, marketing, onboarding
-        self.sm, self.sent, self.blocked, self.n = sm, [], set(), 0
-        self.bot = Bot("1:x")
-        world = self
-
-        async def call(bot, method, request_timeout=None):
-            if isinstance(method, SendMessage) and method.chat_id in world.blocked:
-                raise TelegramForbiddenError(method=method, message="bot can't initiate conversation with a user")
-            world.sent.append(method)
-            if isinstance(method, SendMessage):
-                return world.message(method.text, method.chat_id)
-            return True
-        monkeypatch.setattr(Bot, "__call__", call)
-        monkeypatch.setattr(Bot, "me", AsyncMock(return_value=NS(username="seven_bot", first_name="7 идей")))
-        self.dp = Dispatcher(settings=settings, sessionmaker=sm, arq=AsyncMock())
-        for obs in (self.dp.message, self.dp.callback_query):
-            obs.middleware(AccessMiddleware(settings))
-        self.rest = []                       # что дошло до обычных обработчиков бота
-        for r in (admin.router, marketing.router, onboarding.router):
-            r._parent_router = None
-        last = Router()                      # как в боте: «любой текст» — последним
-        last.message.register(self._rest)
-        self.dp.include_routers(admin.router, marketing.router, onboarding.router, last)
-
-    async def _rest(self, m):
-        self.rest.append(m.text)
-
-    def message(self, text, uid, **kw):
-        self.n += 1
-        return Message(message_id=self.n, date=datetime.now(timezone.utc), chat=Chat(id=uid, type="private"),
-                       from_user=TgUser(id=uid, is_bot=False, first_name=f"U{uid}", username=f"user{uid}"),
-                       text=text, **kw)
-
-    async def _feed(self, **kw):
-        self.n += 1
-        before = len(self.sent)
-        await self.dp.feed_update(self.bot, Update(update_id=self.n, **kw))
-        return [x for x in self.sent[before:] if isinstance(x, (SendMessage, EditMessageText))]
-
-    async def say(self, text, uid, **kw):
-        return await self._feed(message=self.message(text, uid, **kw))
-
-    async def press(self, data, uid, on=None):
-        """Нажать кнопку под сообщением on (отправленным ранее ботом)."""
-        text = plain(on.text) if on else "сообщение"
-        return await self._feed(callback_query=CallbackQuery(
-            id=str(self.n), chat_instance="x", data=data, message=self.message(text, uid),
-            from_user=TgUser(id=uid, is_bot=False, first_name=f"U{uid}", username=f"user{uid}")))
-
-
-def plain(t):
-    from html import unescape
-    return unescape(re.sub(r"<[^>]+>", "", t))
-
-
-def button(method, label):
-    return next(b for row in method.reply_markup.inline_keyboard for b in row if label in b.text)
-
-
 def plus_for(ed, label):
     """Кнопка «➕» в строке мастера с этой подписью."""
     return next(row[2] for row in ed.reply_markup.inline_keyboard if len(row) == 3 and label in row[1].text)
@@ -98,7 +28,7 @@ def plus_for(ed, label):
 
 @pytest.fixture
 def w(sm, monkeypatch):
-    return World(sm, monkeypatch)
+    return World(sm, monkeypatch, ST)
 
 
 async def appoint(w, uid=MARK):
