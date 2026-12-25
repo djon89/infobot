@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import select
 
 from app import campaigns, limits, plans
-from app.bot import admin, onboarding
+from app.bot import marketing, onboarding
 from app.config import Settings
 from app.db import repo
 from app.db.models import BonusPack, Payment, Subscription, UserProfile, utcnow
@@ -34,7 +34,7 @@ async def _cmd(sm, handler, text, uid=1):
     m = msg(text, uid=uid)
     m.bot = named_bot()
     args = text.partition(" ")[2] or None
-    if handler is admin.links_cmd:
+    if handler is marketing.links_cmd:
         await handler(m, ST, sm)
     else:
         await handler(m, NS(args=args), ST, sm)
@@ -60,20 +60,20 @@ def test_parse_new():
 
 
 async def test_owner_creates_link_and_sees_it(sm):
-    assert await _cmd(sm, admin.link_cmd, "/link new ivan s=5 d=3 days=14 premium=7", uid=2) is None   # не владелец
-    text = await _cmd(sm, admin.link_cmd, "/link new ivan s=5 d=3 days=14 premium=7 Блог Ивана")
+    assert await _cmd(sm, marketing.link_cmd, "/link new ivan s=5 d=3 days=14 premium=7", uid=2) is None   # не владелец
+    text = await _cmd(sm, marketing.link_cmd, "/link new ivan s=5 d=3 days=14 premium=7 Блог Ивана")
     assert "Ссылка создана" in text and "https://t.me/seven_ideas_bot?start=c_ivan" in text
     assert "🎁 5 конспектов и 3 скачивания на 14 дней · ⭐ Премиум 7 дней" in text
-    assert "уже есть" in await _cmd(sm, admin.link_cmd, "/link new ivan")
-    await _cmd(sm, admin.link_cmd, "/link new tg_post Пост в канале")
-    text = await _cmd(sm, admin.links_cmd, "/links")
+    assert "уже есть" in await _cmd(sm, marketing.link_cmd, "/link new ivan")
+    await _cmd(sm, marketing.link_cmd, "/link new tg_post Пост в канале")
+    text = await _cmd(sm, marketing.links_cmd, "/links")
     assert "Блог Ивана" in text and "Пост в канале" in text and "без подарков" in text
     assert "пришли 0 → пользуются 0 → оплатили 0" in text
-    assert "Не нашёл" in await _cmd(sm, admin.link_cmd, "/link off nope")
+    assert "Не нашёл" in await _cmd(sm, marketing.link_cmd, "/link off nope")
 
 
 async def test_new_user_gets_gifts_once_and_funnel_counts(sm):
-    await _cmd(sm, admin.link_cmd, "/link new ivan s=5 d=3 days=14 premium=7 Блог Ивана")
+    await _cmd(sm, marketing.link_cmd, "/link new ivan s=5 d=3 days=14 premium=7 Блог Ивана")
     text = await _start(sm, 3, "c_IVAN")                                   # регистр не важен
     assert "Подарок для вас:</b> ещё 5 конспектов и 3 скачивания сверх бесплатного лимита — действуют 14 дней" in text
     assert "Премиум уже включён" in text and "10 конспектов и 30 скачиваний в неделю" in text
@@ -97,7 +97,7 @@ async def test_new_user_gets_gifts_once_and_funnel_counts(sm):
         assert len((await s.execute(select(BonusPack))).scalars().all()) == 2
         assert (await s.get(UserProfile, 2)).source is None                  # и в воронку блогера не попал
 
-    await _cmd(sm, admin.link_cmd, "/link off ivan")                       # выключили — приходят без подарков
+    await _cmd(sm, marketing.link_cmd, "/link off ivan")                       # выключили — приходят без подарков
     text = await _start(sm, 4, "c_ivan")
     assert "Подарок" not in text and "Премиум уже включён" not in text
     async with sm() as s:
@@ -110,13 +110,13 @@ async def test_new_user_gets_gifts_once_and_funnel_counts(sm):
         await repo.finish_job(s, j.id, True, "m")
         s.add(Payment(user_id=3, currency="XTR", amount=150, payload="p", charge_id="ch1"))
         await s.commit()
-    text = await _cmd(sm, admin.links_cmd, "/links")
+    text = await _cmd(sm, marketing.links_cmd, "/links")
     assert "⏸ <b>Блог Ивана</b>" in text and "(выключено)" in text
     assert "пришли 2 → пользуются 1 → оплатили 1 (150 ⭐)" in text and "бонусов потрачено 0 из 8" in text
 
 
 async def test_link_without_gifts_is_just_a_label(sm):
-    await _cmd(sm, admin.link_cmd, "/link new tg_post")
+    await _cmd(sm, marketing.link_cmd, "/link new tg_post")
     text = await _start(sm, 3, "c_tg_post")
     assert "Подарок" not in text and "Здравствуйте" in text
     async with sm() as s:

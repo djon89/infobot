@@ -349,6 +349,13 @@ class Campaign(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class CampaignAuthor(Base):
+    """Кто создал рекламную ссылку: маркетолог видит и меняет только свои, владелец — все. Нет записи — владелец."""
+    __tablename__ = "campaign_authors"
+    campaign_id: Mapped[int] = mapped_column(Integer, ForeignKey("campaigns.id"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+
+
 class RetentionSend(Base):
     """Автосообщение для удержания (app/retention.py): кому, какой сценарий, когда, что подарили.
     ok=False — не доставлено (человек заблокировал бота). Вернулся ли человек и заплатил ли — считается в отчёте

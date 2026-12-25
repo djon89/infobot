@@ -13,7 +13,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton as B, InlineKeyboa
 from arq.connections import ArqRedis
 
 from app import campaigns, library, limits, plans, referrals, runtime, texts
-from app.bot import keyboards as kb
+from app.bot import keyboards as kb, marketing
 from app.changelog import VERSION
 from app.config import Settings
 from app.db import repo
@@ -37,6 +37,8 @@ async def _demo_ready(s, rt) -> bool:
 async def start(m: Message, command: CommandObject, settings: Settings, sessionmaker, arq: ArqRedis | None = None):
     uid = m.from_user.id
     source, inviter, shared = referrals.parse_start(command.args)
+    if source == marketing.START_ARG:      # ссылка для будущего маркетолога, а не источник рекламы
+        source = None
     async with sessionmaker() as s:
         known = await s.get(User, uid) is not None  # уже пользовался ботом — приглашением не считается
         await repo.upsert_user(s, m.from_user)
@@ -86,6 +88,7 @@ async def start(m: Message, command: CommandObject, settings: Settings, sessionm
                        reply_markup=kb.main_menu(settings.webapp_url))
     if shared and arq is not None:  # конспекта этого видео ещё нет — делаем (по обычному лимиту)
         await _enqueue_summary(Origin.from_msg(m), settings, sessionmaker, arq, shared)
+    await marketing.greet(m, settings, sessionmaker)   # назначен маркетологом, но бота запустил только сейчас
 
 
 @router.callback_query(F.data == "demo")

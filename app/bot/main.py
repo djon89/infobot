@@ -2,7 +2,6 @@ import asyncio
 import logging
 
 from aiogram import Dispatcher
-from aiogram.types import BotCommand
 from arq import create_pool
 from arq.connections import RedisSettings
 
@@ -11,8 +10,9 @@ from app.config import get_settings
 from app.db.session import init_db, make_engine, make_sessionmaker
 from app.telegram_client import make_bot
 
-from . import admin, elsewhere, inline, invite, onboarding, premium
+from . import admin, elsewhere, inline, invite, marketing, onboarding, premium
 from .announce import announce_update
+from .commands import COMMANDS, marketer_menu
 from . import files
 from .handlers import router
 from .middlewares import AccessMiddleware
@@ -60,7 +60,7 @@ async def main():
     for observer in (dp.message, dp.callback_query, dp.inline_query, dp.chosen_inline_result, dp.guest_message):
         observer.middleware(AccessMiddleware(s))
     # порядок важен: основной router последним — в нём обработчик «любой текст»
-    dp.include_routers(admin.router, premium.router, onboarding.router, invite.router, inline.router, files.router, router)
+    dp.include_routers(admin.router, marketing.router, premium.router, onboarding.router, invite.router, inline.router, files.router, router)
     if s.webapp_url:   # приложение внутри Telegram — кнопкой слева от поля ввода (deploy/enable-app.sh)
         try:
             from aiogram.types import MenuButtonWebApp, WebAppInfo
@@ -68,17 +68,11 @@ async def main():
                                                                          web_app=WebAppInfo(url=s.webapp_url)))
         except Exception:  # noqa: BLE001 — без кнопки бот работает как раньше
             logging.exception("cannot set the app menu button")
-    await bot.set_my_commands([BotCommand(command="digest", description="Что нового на каналах"),
-                               BotCommand(command="library", description="Мои конспекты"),
-                               BotCommand(command="channels", description="За кем я слежу"),
-                               BotCommand(command="playlists", description="Плейлисты для автозагрузки"),
-                               BotCommand(command="premium", description="Тариф и лимиты"),
-                               BotCommand(command="invite", description="Пригласить друга — бонусы"),
-                               BotCommand(command="settings", description="Настройки"),
-                               BotCommand(command="help", description="Что умеет бот"),
-                               BotCommand(command="menu", description="Показать меню кнопок"),
-                               BotCommand(command="terms", description="Условия"),
-                               BotCommand(command="paysupport", description="Помощь с оплатой")])
+    await bot.set_my_commands(COMMANDS)
+    async with sessionmaker() as db:
+        marketers = await runtime.marketer_ids(db)
+    for uid in marketers:      # у маркетологов — свои команды сверху
+        await marketer_menu(bot, uid, True)
     try:  # экран, который человек видит до нажатия «Старт»: заполняем, если владелец не задал своё описание
         if not (await bot.get_my_description()).description:
             await bot.set_my_description(description=texts.BOT_DESCRIPTION)

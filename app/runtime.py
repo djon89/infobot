@@ -13,6 +13,7 @@ from app.db.models import BotMeta
 
 PREFIX = "cfg:"
 ALLOW_PREFIX = "allow:"  # кого пускать в закрытый бот, кроме ALLOWLIST_IDS из .env — владелец добавляет командой /allow
+MARKETER_PREFIX = "marketer:"  # маркетологи: рекламные ссылки и подарки (команда /marketer)
 TESTER_PREFIX = "tester:"  # тестовые аккаунты владельца: конспекты им делает модель владельца (команда /tester)
 QUALITY_CAPS = ("360", "480", "720", "1080", "best")
 
@@ -67,6 +68,9 @@ OPTIONS: dict[str, Opt] = {
     "model_free": Opt("model", "Модель конспектов на бесплатном тарифе (- — как в настройках сервера)"),
     "model_premium": Opt("model", "Модель конспектов в Премиуме (- — как в настройках сервера)"),
     "compare_models": Opt("models", "Модели для «🧪 Сравнить модели» через запятую (удобнее — кнопками в /models)"),
+    "marketer_premium_days": Opt("int", "Маркетолог: дней Премиума в подарке — не больше", 0, 365),
+    "marketer_summaries": Opt("int", "Маркетолог: конспектов в подарке — не больше", 0, 365),
+    "marketer_downloads": Opt("int", "Маркетолог: скачиваний в подарке — не больше", 0, 365),
     "auto_download_mb": Opt("int", "Сразу скачивать ролики по ссылке до N МБ (рилсы, TikTok, X, Shorts); 0 — спрашивать",
                             0, 2000),
     "short_free": Opt("int", "Бесплатно: коротких роликов (скачиваются сразу) за окно сверх лимита скачиваний", 0, 1000),
@@ -185,10 +189,10 @@ async def allowed_ids(s) -> set[int]:
 
 
 async def is_allowed(s, settings: Settings, user_id: int) -> bool:
-    """Владелец, ALLOWLIST_IDS из .env или добавлен командой /allow."""
+    """Владелец, ALLOWLIST_IDS из .env, добавлен командой /allow или маркетолог."""
     if user_id in settings.owner_ids or user_id in settings.allowlist_ids:
         return True
-    return await s.get(BotMeta, f"{ALLOW_PREFIX}{user_id}") is not None
+    return await s.get(BotMeta, f"{ALLOW_PREFIX}{user_id}") is not None or await is_marketer(s, user_id)
 
 
 async def allow(s, user_id: int, note: str = "") -> bool:
@@ -205,6 +209,41 @@ async def disallow(s, user_id: int) -> bool:
     if not row:
         return False
     await s.delete(row)
+    await s.flush()
+    return True
+
+
+# ---------- маркетологи: рекламные ссылки и подарки новичкам (app/bot/marketing.py) ----------
+
+GUIDE_PENDING, GUIDE_SENT = "pending", "sent"     # дошла ли инструкция (Telegram не даёт боту писать первым)
+
+
+async def marketer_ids(s) -> list[int]:
+    rows = (await s.execute(select(BotMeta.key).where(BotMeta.key.like(MARKETER_PREFIX + "%")))).scalars()
+    return sorted(int(k[len(MARKETER_PREFIX):]) for k in rows if k[len(MARKETER_PREFIX):].isdigit())
+
+
+async def is_marketer(s, user_id: int) -> bool:
+    return await s.get(BotMeta, f"{MARKETER_PREFIX}{user_id}") is not None
+
+
+async def marketer_guide(s, user_id: int) -> str | None:
+    """GUIDE_PENDING — назначен, но инструкцию ещё не получил; None — не маркетолог."""
+    row = await s.get(BotMeta, f"{MARKETER_PREFIX}{user_id}")
+    return row.value if row else None
+
+
+async def set_marketer(s, user_id: int, on: bool, guide: str = GUIDE_PENDING) -> bool:
+    """True — что-то изменилось."""
+    row = await s.get(BotMeta, f"{MARKETER_PREFIX}{user_id}")
+    if on and not row:
+        s.add(BotMeta(key=f"{MARKETER_PREFIX}{user_id}", value=guide))
+    elif on and row.value != guide:
+        row.value = guide
+    elif not on and row:
+        await s.delete(row)
+    else:
+        return False
     await s.flush()
     return True
 

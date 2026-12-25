@@ -130,6 +130,10 @@ class Settings(BaseSettings):
     compare_models: str = "claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5"
     # Распознавание речи (видео без субтитров, другие площадки, файлы): по умолчанию — Gemini через OpenRouter.
     # Модель задаётся настройкой stt_model (/set); пусто — новейшая Gemini Flash со звуком.
+    # Маркетолог (/marketer): какие подарки новичкам можно заложить в рекламную ссылку; у владельца пределов нет
+    marketer_premium_days: int = 30
+    marketer_summaries: int = 50
+    marketer_downloads: int = 100
     auto_download_mb: int = 10      # короткий ролик по ссылке (рилс, TikTok, X, Shorts) до N МБ — скачать сразу; 0 — нет
     short_free: int = 3             # бесплатно: столько коротких роликов (скачанных сразу) за окно — сверх лимита
     stt_model: str = ""
